@@ -1,0 +1,1670 @@
+import asyncio
+import os
+import webbrowser
+
+import flet as ft
+import httpx
+
+API_BASE_URL = os.getenv("TARGET_API_URL", "http://194.87.52.2:8010").rstrip("/")
+
+BG_MAIN = "#0B0E14"
+BG_RAIL = "#0F141F"
+BG_CARD = "#121722"
+BG_ELEVATED = "#171E2E"
+BORDER_SUBTLE = "#1E2638"
+ACCENT_INDIGO = "#6366F1"
+ACCENT_CYAN = "#38BDF8"
+ACCENT_EMERALD = "#10B981"
+ACCENT_AMBER = "#F59E0B"
+ACCENT_ROSE = "#F43F5E"
+TEXT_PRIMARY = "#F8FAFC"
+TEXT_SECONDARY = "#94A3B8"
+TEXT_MUTED = "#64748B"
+
+
+async def main(page: ft.Page) -> None:
+    page.title = "My FunPay Target"
+    page.bgcolor = BG_MAIN
+    page.theme_mode = ft.ThemeMode.DARK
+    page.window.width = 1200
+    page.window.height = 780
+    page.padding = 0
+
+    clipboard = ft.Clipboard()
+
+    state = {
+        "stage": "auth",  # "auth" | "worker" | "welcome" | "dashboard"
+        "nav": "home",    # "home" | "orders" | "messages" | "plugins" | "accounts" | "settings"
+        "tg_verified": False,
+        "tg_username": None,
+        "worker_connected": False,
+        "worker_url": API_BASE_URL,
+        "token": None,
+        "backend_online": False,
+        "bot_username": "",
+        "code": "",
+        "deep_link": None,
+        "expires_in": 300,
+        "worker_mode": "token",  # "token" | "direct"
+        "poll_task": None,
+        "timer_task": None,
+    }
+
+    def cancel_tasks() -> None:
+        current = asyncio.current_task()
+        for key in ("poll_task", "timer_task"):
+            task = state.get(key)
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+            state[key] = None
+
+    def format_time(seconds: int) -> str:
+        seconds = max(0, seconds)
+        mins, secs = divmod(seconds, 60)
+        return f"{mins}:{secs:02d}"
+
+    async def refresh_api_status() -> None:
+        online = False
+        bot_name = ""
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                h = await client.get(f"{API_BASE_URL}/health")
+                online = h.status_code == 200
+                if online:
+                    b = await client.get(f"{API_BASE_URL}/api/auth/bot-info")
+                    if b.status_code == 200:
+                        bot_name = b.json().get("bot_username", "")
+        except httpx.RequestError:
+            online = False
+
+        state["backend_online"] = online
+        if bot_name:
+            state["bot_username"] = bot_name
+
+    # =========================================================================
+    # ONBOARDING SHELL (STEPS 1-2)
+    # =========================================================================
+    def build_onboarding_rail() -> ft.Container:
+        def step_row(num: str, title: str, sub: str, target_stage: str, done: bool) -> ft.Container:
+            is_active = state["stage"] == target_stage
+            badge_bg = (
+                ACCENT_EMERALD if done else (ACCENT_INDIGO if is_active else BG_ELEVATED)
+            )
+            badge_border = (
+                ACCENT_EMERALD if done else (ACCENT_INDIGO if is_active else BORDER_SUBTLE)
+            )
+            badge_inner = (
+                ft.Icon(ft.Icons.CHECK, size=14, color=TEXT_PRIMARY)
+                if done
+                else ft.Text(
+                    num,
+                    size=11,
+                    weight=ft.FontWeight.BOLD,
+                    color=TEXT_PRIMARY if is_active else TEXT_SECONDARY,
+                )
+            )
+
+            can_click = (
+                (target_stage == "auth" and not state["tg_verified"])
+                or (target_stage == "worker" and state["tg_verified"])
+            )
+
+            async def on_click(_: ft.ControlEvent) -> None:
+                if not can_click or state["stage"] == target_stage:
+                    return
+                if target_stage == "auth":
+                    await render_auth_stage()
+                elif target_stage == "worker":
+                    await render_worker_stage()
+
+            return ft.Container(
+                bgcolor=BG_ELEVATED if is_active else "transparent",
+                border=ft.Border.all(1, ACCENT_INDIGO if is_active else "transparent"),
+                border_radius=12,
+                padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+                on_click=on_click if can_click else None,
+                content=ft.Row(
+                    spacing=12,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Container(
+                            width=28,
+                            height=28,
+                            border_radius=8,
+                            bgcolor=badge_bg,
+                            border=ft.Border.all(1, badge_border),
+                            alignment=ft.Alignment.CENTER,
+                            content=badge_inner,
+                        ),
+                        ft.Column(
+                            spacing=2,
+                            expand=True,
+                            controls=[
+                                ft.Text(
+                                    title,
+                                    size=13,
+                                    weight=ft.FontWeight.W_600,
+                                    color=TEXT_PRIMARY if (is_active or done) else TEXT_SECONDARY,
+                                ),
+                                ft.Text(sub, size=11, color=TEXT_MUTED),
+                            ],
+                        ),
+                    ],
+                ),
+            )
+
+        bot_label = (
+            f"@{state['bot_username']}" if state["bot_username"] else "Бот не подключён"
+        )
+        bot_dot = ACCENT_CYAN if state["bot_username"] else ACCENT_AMBER
+        api_dot = ACCENT_EMERALD if state["backend_online"] else ACCENT_ROSE
+        api_label = "VPS Прага • онлайн" if state["backend_online"] else "VPS Прага • офлайн"
+
+        return ft.Container(
+            width=270,
+            bgcolor=BG_RAIL,
+            border=ft.Border.only(right=ft.BorderSide(1, BORDER_SUBTLE)),
+            padding=ft.Padding.symmetric(horizontal=18, vertical=24),
+            content=ft.Column(
+                expand=True,
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                controls=[
+                    ft.Column(
+                        spacing=28,
+                        controls=[
+                            ft.Row(
+                                spacing=12,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Container(
+                                        width=38,
+                                        height=38,
+                                        border_radius=10,
+                                        bgcolor=ACCENT_INDIGO,
+                                        alignment=ft.Alignment.CENTER,
+                                        content=ft.Icon(
+                                            ft.Icons.TRACK_CHANGES,
+                                            color=TEXT_PRIMARY,
+                                            size=20,
+                                        ),
+                                    ),
+                                    ft.Column(
+                                        spacing=1,
+                                        controls=[
+                                            ft.Text(
+                                                "My FunPay Target",
+                                                size=15,
+                                                weight=ft.FontWeight.BOLD,
+                                                color=TEXT_PRIMARY,
+                                            ),
+                                            ft.Text(
+                                                "Desktop Client",
+                                                size=11,
+                                                color=TEXT_MUTED,
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            ft.Column(
+                                spacing=8,
+                                controls=[
+                                    ft.Text(
+                                        "ПОДКЛЮЧЕНИЕ",
+                                        size=10,
+                                        weight=ft.FontWeight.W_600,
+                                        color=TEXT_MUTED,
+                                    ),
+                                    step_row(
+                                        "01",
+                                        "Вход в Telegram",
+                                        "Подтверждение в боте",
+                                        "auth",
+                                        state["tg_verified"],
+                                    ),
+                                    step_row(
+                                        "02",
+                                        "Подключение Worker",
+                                        "VPS токен ft_...",
+                                        "worker",
+                                        state["worker_connected"],
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=12,
+                        padding=14,
+                        content=ft.Column(
+                            spacing=8,
+                            controls=[
+                                ft.Text(
+                                    "СИСТЕМА",
+                                    size=10,
+                                    weight=ft.FontWeight.W_600,
+                                    color=TEXT_MUTED,
+                                ),
+                                ft.Row(
+                                    spacing=8,
+                                    controls=[
+                                        ft.Container(width=8, height=8, border_radius=4, bgcolor=api_dot),
+                                        ft.Text(api_label, size=11, color=TEXT_SECONDARY),
+                                    ],
+                                ),
+                                ft.Row(
+                                    spacing=8,
+                                    controls=[
+                                        ft.Container(width=8, height=8, border_radius=4, bgcolor=bot_dot),
+                                        ft.Text(bot_label, size=11, color=TEXT_SECONDARY),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        )
+
+    def render_onboarding_shell(card: ft.Control) -> None:
+        page.controls.clear()
+        page.add(
+            ft.Row(
+                expand=True,
+                spacing=0,
+                controls=[
+                    build_onboarding_rail(),
+                    ft.Container(
+                        expand=True,
+                        bgcolor=BG_MAIN,
+                        padding=ft.Padding.symmetric(horizontal=36, vertical=28),
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Column(
+                            expand=True,
+                            scroll=ft.ScrollMode.AUTO,
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[card],
+                        ),
+                    ),
+                ],
+            )
+        )
+        page.update()
+
+    # =========================================================================
+    # STAGE 1: TELEGRAM AUTH (5 MIN TTL + CONFIRM/CANCEL SUPPORT)
+    # =========================================================================
+    async def render_auth_stage() -> None:
+        cancel_tasks()
+        state["stage"] = "auth"
+        await refresh_api_status()
+
+        pill_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=ACCENT_AMBER)
+        pill_text = ft.Text(
+            "Ожидание подтверждения",
+            size=12,
+            weight=ft.FontWeight.W_500,
+            color=ACCENT_AMBER,
+        )
+        subtitle_text = ft.Text(
+            (
+                f"Откройте бота @{state['bot_username']} и подтвердите код входа."
+                if state["bot_username"]
+                else "Запустите Telegram-бота (bot.py) и подтвердите код входа."
+            ),
+            size=13,
+            color=TEXT_SECONDARY,
+        )
+        timer_text = ft.Text("Истекает через 5:00", size=13, color=TEXT_SECONDARY)
+        error_text = ft.Text("", size=12, color=ACCENT_ROSE, visible=False)
+
+        digit_labels = [
+            ft.Text(
+                "•",
+                size=24,
+                weight=ft.FontWeight.BOLD,
+                color=TEXT_PRIMARY,
+                font_family="monospace",
+            )
+            for _ in range(6)
+        ]
+        digit_tiles = ft.Row(
+            spacing=10,
+            alignment=ft.MainAxisAlignment.CENTER,
+            controls=[
+                ft.Container(
+                    width=52,
+                    height=62,
+                    bgcolor=BG_MAIN,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    border_radius=12,
+                    alignment=ft.Alignment.CENTER,
+                    content=lbl,
+                )
+                for lbl in digit_labels
+            ],
+        )
+
+        copy_btn = ft.OutlinedButton(
+            content="Скопировать",
+            icon=ft.Icons.COPY,
+            style=ft.ButtonStyle(
+                color=TEXT_PRIMARY,
+                side=ft.BorderSide(1, BORDER_SUBTLE),
+                shape=ft.RoundedRectangleBorder(radius=8),
+            ),
+        )
+
+        async def copy_code(_: ft.ControlEvent) -> None:
+            if not state["code"]:
+                return
+            await clipboard.set(state["code"])
+            copy_btn.content = "Скопировано!"
+            copy_btn.update()
+            await asyncio.sleep(1.5)
+            copy_btn.content = "Скопировать"
+            copy_btn.update()
+
+        copy_btn.on_click = copy_code
+
+        def open_telegram_bot(_: ft.ControlEvent) -> None:
+            if state["deep_link"]:
+                webbrowser.open(state["deep_link"])
+                return
+            if state["bot_username"]:
+                webbrowser.open(f"https://t.me/{state['bot_username']}")
+                return
+            error_text.value = (
+                "Бот не активен: укажите BOT_TOKEN в worker/.env и запустите bot.py."
+            )
+            error_text.visible = True
+            page.update()
+
+        async def countdown_loop() -> None:
+            try:
+                while state["expires_in"] > 0:
+                    await asyncio.sleep(1)
+                    state["expires_in"] -= 1
+                    timer_text.value = f"Истекает через {format_time(state['expires_in'])}"
+                    timer_text.update()
+                pill_text.value = "Код истёк"
+                pill_text.color = ACCENT_ROSE
+                pill_dot.bgcolor = ACCENT_ROSE
+                page.update()
+            except asyncio.CancelledError:
+                pass
+
+        async def poll_status_loop(code: str) -> None:
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    while True:
+                        await asyncio.sleep(1)
+                        try:
+                            resp = await client.get(
+                                f"{API_BASE_URL}/api/auth/check-status/{code}"
+                            )
+                            if resp.status_code == 200:
+                                data = resp.json()
+                                status_val = data.get("status")
+                                if status_val == "verified" and data.get("access_token"):
+                                    state["token"] = data["access_token"]
+                                    state["tg_verified"] = True
+                                    state["tg_username"] = data.get("telegram_username")
+                                    await render_worker_stage()
+                                    return
+                                if status_val == "cancelled":
+                                    cancel_tasks()
+                                    pill_text.value = "Вход отменён"
+                                    pill_text.color = ACCENT_ROSE
+                                    pill_dot.bgcolor = ACCENT_ROSE
+                                    error_text.value = (
+                                        "Вход отменён в Telegram. Нажмите «Обновить код», чтобы попробовать снова."
+                                    )
+                                    error_text.visible = True
+                                    page.update()
+                                    return
+                                if status_val == "expired":
+                                    timer_text.value = "Код истёк"
+                                    timer_text.update()
+                                    return
+                        except httpx.RequestError:
+                            pass
+            except asyncio.CancelledError:
+                pass
+
+        async def request_new_code(_: ft.ControlEvent | None = None) -> None:
+            cancel_tasks()
+            error_text.visible = False
+            pill_text.value = "Ожидание подтверждения"
+            pill_text.color = ACCENT_AMBER
+            pill_dot.bgcolor = ACCENT_AMBER
+            for lbl in digit_labels:
+                lbl.value = "•"
+            page.update()
+
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.post(f"{API_BASE_URL}/api/auth/generate-code")
+                    resp.raise_for_status()
+                    data = resp.json()
+            except Exception:
+                state["backend_online"] = False
+                pill_text.value = "Сервер недоступен"
+                pill_text.color = ACCENT_ROSE
+                pill_dot.bgcolor = ACCENT_ROSE
+                error_text.value = "Не удалось получить код: проверьте запуск сервера API."
+                error_text.visible = True
+                page.update()
+                return
+
+            state["backend_online"] = True
+            code = str(data["code"])
+            state["code"] = code
+            state["expires_in"] = int(data.get("expires_in", 300))
+            state["bot_username"] = data.get("bot_username") or state["bot_username"]
+            state["deep_link"] = data.get("deep_link")
+
+            if state["bot_username"]:
+                subtitle_text.value = (
+                    f"Откройте бота @{state['bot_username']} и подтвердите код входа."
+                )
+
+            for i, ch in enumerate(code[:6]):
+                digit_labels[i].value = ch
+
+            timer_text.value = f"Истекает через {format_time(state['expires_in'])}"
+            page.update()
+
+            state["timer_task"] = asyncio.create_task(countdown_loop())
+            state["poll_task"] = asyncio.create_task(poll_status_loop(code))
+
+        card = ft.Container(
+            width=540,
+            bgcolor=BG_CARD,
+            border=ft.Border.all(1, BORDER_SUBTLE),
+            border_radius=16,
+            padding=30,
+            content=ft.Column(
+                spacing=20,
+                controls=[
+                    ft.Container(
+                        bgcolor="#1F1A10",
+                        border=ft.Border.all(1, "#3B2F13"),
+                        border_radius=20,
+                        padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+                        content=ft.Row(
+                            tight=True,
+                            spacing=8,
+                            controls=[pill_dot, pill_text],
+                        ),
+                    ),
+                    ft.Column(
+                        spacing=6,
+                        controls=[
+                            ft.Text(
+                                "Вход через Telegram",
+                                size=24,
+                                weight=ft.FontWeight.BOLD,
+                                color=TEXT_PRIMARY,
+                            ),
+                            subtitle_text,
+                        ],
+                    ),
+                    ft.Container(
+                        bgcolor=BG_ELEVATED,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=14,
+                        padding=20,
+                        content=ft.Column(
+                            spacing=16,
+                            controls=[
+                                digit_tiles,
+                                ft.Row(
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                    controls=[
+                                        timer_text,
+                                        ft.Row(
+                                            spacing=8,
+                                            controls=[
+                                                copy_btn,
+                                                ft.TextButton(
+                                                    content="Обновить код",
+                                                    icon=ft.Icons.REFRESH,
+                                                    on_click=request_new_code,
+                                                    style=ft.ButtonStyle(color=TEXT_SECONDARY),
+                                                ),
+                                            ],
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ),
+                    error_text,
+                    ft.Button(
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            spacing=8,
+                            controls=[
+                                ft.Icon(ft.Icons.OPEN_IN_NEW, color=TEXT_PRIMARY, size=18),
+                                ft.Text(
+                                    "Открыть Telegram-бота",
+                                    color=TEXT_PRIMARY,
+                                    weight=ft.FontWeight.W_600,
+                                    size=14,
+                                ),
+                            ],
+                        ),
+                        bgcolor=ACCENT_INDIGO,
+                        height=48,
+                        width=float("inf"),
+                        on_click=open_telegram_bot,
+                        style=ft.ButtonStyle(
+                            shape=ft.RoundedRectangleBorder(radius=10),
+                        ),
+                    ),
+                    ft.Divider(height=1, color=BORDER_SUBTLE),
+                    ft.Column(
+                        spacing=4,
+                        controls=[
+                            ft.Text(
+                                "1. Нажмите «Открыть Telegram-бота» — код передастся автоматически.",
+                                size=11,
+                                color=TEXT_MUTED,
+                            ),
+                            ft.Text(
+                                "2. Сверьте код и нажмите «Подтвердить» в диалоге с ботом.",
+                                size=11,
+                                color=TEXT_MUTED,
+                            ),
+                            ft.Text(
+                                "3. Приложение само перейдёт к подключению VPS Worker.",
+                                size=11,
+                                color=TEXT_MUTED,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+        render_onboarding_shell(card)
+        await request_new_code()
+
+    # =========================================================================
+    # STAGE 2: CONNECT VPS WORKER
+    # =========================================================================
+    async def render_worker_stage() -> None:
+        cancel_tasks()
+        state["stage"] = "worker"
+        await refresh_api_status()
+
+        token_field = ft.TextField(
+            label="Токен подключения (ft_...)",
+            hint_text="ft_00438277c281bb9a...",
+            password=True,
+            can_reveal_password=True,
+            bgcolor=BG_MAIN,
+            border_color=BORDER_SUBTLE,
+            focused_border_color=ACCENT_INDIGO,
+            color=TEXT_PRIMARY,
+        )
+        ip_field = ft.TextField(
+            label="IP-адрес VPS",
+            hint_text="194.87.52.2",
+            bgcolor=BG_MAIN,
+            border_color=BORDER_SUBTLE,
+            focused_border_color=ACCENT_INDIGO,
+            color=TEXT_PRIMARY,
+        )
+        port_field = ft.TextField(
+            label="Порт",
+            value="8000",
+            bgcolor=BG_MAIN,
+            border_color=BORDER_SUBTLE,
+            focused_border_color=ACCENT_INDIGO,
+            color=TEXT_PRIMARY,
+        )
+        key_field = ft.TextField(
+            label="Токен / ключ воркера",
+            hint_text="ft_... или WORKER_KEY",
+            password=True,
+            can_reveal_password=True,
+            bgcolor=BG_MAIN,
+            border_color=BORDER_SUBTLE,
+            focused_border_color=ACCENT_INDIGO,
+            color=TEXT_PRIMARY,
+        )
+        connect_err = ft.Text("", size=12, color=ACCENT_ROSE, visible=False)
+
+        token_panel = ft.Column(
+            spacing=16,
+            visible=(state["worker_mode"] == "token"),
+            controls=[
+                token_field,
+                ft.Container(
+                    bgcolor=BG_ELEVATED,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Text(
+                                "Где взять токен ft_...",
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                                color=TEXT_PRIMARY,
+                            ),
+                            ft.Text(
+                                "1. Откройте бота и отправьте команду /vps.",
+                                size=12,
+                                color=TEXT_SECONDARY,
+                            ),
+                            ft.Text(
+                                "2. Установите Worker на свой VPS по инструкции бота.",
+                                size=12,
+                                color=TEXT_SECONDARY,
+                            ),
+                            ft.Text(
+                                "3. Скопируйте выданный токен ft_... и вставьте в поле выше.",
+                                size=12,
+                                color=TEXT_SECONDARY,
+                            ),
+                            ft.OutlinedButton(
+                                content="Открыть бота → /vps",
+                                icon=ft.Icons.OPEN_IN_NEW,
+                                on_click=lambda _: webbrowser.open(
+                                    f"https://t.me/{state['bot_username']}?start=vps"
+                                    if state["bot_username"]
+                                    else "https://t.me"
+                                ),
+                                style=ft.ButtonStyle(
+                                    color=ACCENT_CYAN,
+                                    side=ft.BorderSide(1, BORDER_SUBTLE),
+                                    shape=ft.RoundedRectangleBorder(radius=8),
+                                ),
+                            ),
+                        ],
+                    ),
+                ),
+            ],
+        )
+
+        direct_panel = ft.Column(
+            spacing=14,
+            visible=(state["worker_mode"] == "direct"),
+            controls=[
+                ft.Row(
+                    spacing=12,
+                    controls=[
+                        ft.Container(expand=2, content=ip_field),
+                        ft.Container(expand=1, content=port_field),
+                    ],
+                ),
+                key_field,
+            ],
+        )
+
+        btn_mode_token = ft.Button(
+            content="По токену VPS",
+            bgcolor=ACCENT_INDIGO if state["worker_mode"] == "token" else BG_ELEVATED,
+            color=TEXT_PRIMARY if state["worker_mode"] == "token" else TEXT_SECONDARY,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+        )
+        btn_mode_direct = ft.Button(
+            content="Прямое подключение (IP + Токен)",
+            bgcolor=ACCENT_INDIGO if state["worker_mode"] == "direct" else BG_ELEVATED,
+            color=TEXT_PRIMARY if state["worker_mode"] == "direct" else TEXT_SECONDARY,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+        )
+
+        def switch_worker_mode(mode: str) -> None:
+            state["worker_mode"] = mode
+            connect_err.visible = False
+            is_token = mode == "token"
+            token_panel.visible = is_token
+            direct_panel.visible = not is_token
+            btn_mode_token.bgcolor = ACCENT_INDIGO if is_token else BG_ELEVATED
+            btn_mode_token.color = TEXT_PRIMARY if is_token else TEXT_SECONDARY
+            btn_mode_direct.bgcolor = ACCENT_INDIGO if not is_token else BG_ELEVATED
+            btn_mode_direct.color = TEXT_PRIMARY if not is_token else TEXT_SECONDARY
+            page.update()
+
+        btn_mode_token.on_click = lambda _: switch_worker_mode("token")
+        btn_mode_direct.on_click = lambda _: switch_worker_mode("direct")
+
+        async def handle_connect(_: ft.ControlEvent) -> None:
+            connect_err.visible = False
+            page.update()
+
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    if state["worker_mode"] == "token":
+                        resp = await client.post(
+                            f"{API_BASE_URL}/api/vps/connect",
+                            json={"worker_token": (token_field.value or "").strip()},
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            state["worker_url"] = f"http://{data['ip']}:{data['port']}"
+                            state["token"] = data["access_token"]
+                            state["worker_connected"] = True
+                            await render_welcome_stage()
+                            return
+                    else:
+                        ip_val = (ip_field.value or "").strip()
+                        port_val = (port_field.value or "8000").strip()
+                        if not ip_val:
+                            connect_err.value = "Укажите IP-адрес VPS."
+                            connect_err.visible = True
+                            page.update()
+                            return
+
+                        target_url = f"http://{ip_val}:{port_val}"
+                        resp = await client.post(
+                            f"{target_url}/api/auth",
+                            json={"worker_key": (key_field.value or "").strip()},
+                        )
+                        if resp.status_code == 200 and resp.json().get("access_token"):
+                            state["worker_url"] = target_url
+                            state["token"] = resp.json()["access_token"]
+                            state["worker_connected"] = True
+                            await render_welcome_stage()
+                            return
+            except Exception:
+                pass
+
+            connect_err.value = "Неверный токен или VPS Worker недоступен."
+            connect_err.visible = True
+            page.update()
+
+        card = ft.Container(
+            width=540,
+            bgcolor=BG_CARD,
+            border=ft.Border.all(1, BORDER_SUBTLE),
+            border_radius=16,
+            padding=30,
+            content=ft.Column(
+                spacing=20,
+                controls=[
+                    ft.Column(
+                        spacing=6,
+                        controls=[
+                            ft.Text(
+                                "Подключите Worker на VPS",
+                                size=24,
+                                weight=ft.FontWeight.BOLD,
+                                color=TEXT_PRIMARY,
+                            ),
+                            ft.Text(
+                                "Worker обрабатывает заказы и держит плагины в сети 24/7.",
+                                size=13,
+                                color=TEXT_SECONDARY,
+                            ),
+                        ],
+                    ),
+                    ft.Row(spacing=10, controls=[btn_mode_token, btn_mode_direct]),
+                    token_panel,
+                    direct_panel,
+                    connect_err,
+                    ft.Button(
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            spacing=8,
+                            controls=[
+                                ft.Icon(ft.Icons.DNS, color=TEXT_PRIMARY, size=18),
+                                ft.Text(
+                                    "Подключиться к VPS",
+                                    color=TEXT_PRIMARY,
+                                    weight=ft.FontWeight.W_600,
+                                    size=14,
+                                ),
+                            ],
+                        ),
+                        bgcolor=ACCENT_INDIGO,
+                        height=48,
+                        width=float("inf"),
+                        on_click=handle_connect,
+                        style=ft.ButtonStyle(
+                            shape=ft.RoundedRectangleBorder(radius=10),
+                        ),
+                    ),
+                ],
+            ),
+        )
+
+        render_onboarding_shell(card)
+
+    # =========================================================================
+    # STAGE 3: WELCOME MODAL
+    # =========================================================================
+    async def render_welcome_stage() -> None:
+        cancel_tasks()
+        state["stage"] = "welcome"
+
+        def feature_tile(icon: ft.IconData, title: str, desc: str) -> ft.Container:
+            return ft.Container(
+                expand=True,
+                bgcolor=BG_ELEVATED,
+                border=ft.Border.all(1, BORDER_SUBTLE),
+                border_radius=12,
+                padding=16,
+                content=ft.Column(
+                    spacing=8,
+                    controls=[
+                        ft.Icon(icon, color=ACCENT_INDIGO, size=22),
+                        ft.Text(
+                            title,
+                            size=13,
+                            weight=ft.FontWeight.W_600,
+                            color=TEXT_PRIMARY,
+                        ),
+                        ft.Text(desc, size=11, color=TEXT_SECONDARY),
+                    ],
+                ),
+            )
+
+        async def start_work(_: ft.ControlEvent) -> None:
+            state["nav"] = "home"
+            await render_dashboard_stage()
+
+        modal = ft.Container(
+            width=640,
+            bgcolor=BG_CARD,
+            border=ft.Border.all(1, BORDER_SUBTLE),
+            border_radius=18,
+            padding=32,
+            content=ft.Column(
+                spacing=22,
+                controls=[
+                    ft.Row(
+                        spacing=12,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Container(
+                                width=40,
+                                height=40,
+                                border_radius=10,
+                                bgcolor=ACCENT_INDIGO,
+                                alignment=ft.Alignment.CENTER,
+                                content=ft.Icon(
+                                    ft.Icons.TRACK_CHANGES, color=TEXT_PRIMARY, size=22
+                                ),
+                            ),
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text(
+                                        "Добро пожаловать в My FunPay Target",
+                                        size=22,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=TEXT_PRIMARY,
+                                    ),
+                                    ft.Text(
+                                        "Единая панель управления заказами, аккаунтами и плагинами 24/7.",
+                                        size=13,
+                                        color=TEXT_SECONDARY,
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=12,
+                        controls=[
+                            feature_tile(
+                                ft.Icons.BOLT,
+                                "Автоподнятие и автовыдача",
+                                "Поддерживайте лоты в топе и мгновенно выдавайте товары.",
+                            ),
+                            feature_tile(
+                                ft.Icons.CLOUD_DONE,
+                                "Работа на VPS 24/7",
+                                "Воркер продолжает работу даже при выключенном ПК.",
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=12,
+                        controls=[
+                            feature_tile(
+                                ft.Icons.EXTENSION,
+                                "Модульные плагины",
+                                "Подключайте Python-плагины без перезапуска всей системы.",
+                            ),
+                            feature_tile(
+                                ft.Icons.NOTIFICATIONS_ACTIVE,
+                                "Живой контроль",
+                                "Мгновенные логи, статусы и управление в реальном времени.",
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.END,
+                        controls=[
+                            ft.Button(
+                                content=ft.Row(
+                                    spacing=8,
+                                    controls=[
+                                        ft.Text(
+                                            "Начать работу",
+                                            color=TEXT_PRIMARY,
+                                            weight=ft.FontWeight.W_600,
+                                        ),
+                                        ft.Icon(
+                                            ft.Icons.ARROW_FORWARD,
+                                            color=TEXT_PRIMARY,
+                                            size=18,
+                                        ),
+                                    ],
+                                ),
+                                bgcolor=ACCENT_INDIGO,
+                                height=44,
+                                on_click=start_work,
+                                style=ft.ButtonStyle(
+                                    shape=ft.RoundedRectangleBorder(radius=10),
+                                    padding=ft.Padding.symmetric(horizontal=22, vertical=12),
+                                ),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+        page.controls.clear()
+        page.add(
+            ft.Container(
+                expand=True,
+                bgcolor=BG_MAIN,
+                alignment=ft.Alignment.CENTER,
+                content=modal,
+            )
+        )
+        page.update()
+
+    # =========================================================================
+    # STAGE 4: FULL DASHBOARD
+    # =========================================================================
+    async def render_dashboard_stage() -> None:
+        cancel_tasks()
+        state["stage"] = "dashboard"
+
+        headers = {"Authorization": f"Bearer {state['token']}"} if state["token"] else {}
+        base_url = state["worker_url"]
+
+        auto_bump_enabled = False
+        plugins_list: list[dict] = []
+        accounts_list: list[dict] = []
+        dash_error = ""
+
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                s_resp = await client.get(
+                    f"{base_url}/api/settings/auto_bump", headers=headers
+                )
+                if s_resp.status_code == 200:
+                    auto_bump_enabled = s_resp.json().get("value") == "true"
+
+                p_resp = await client.get(f"{base_url}/api/plugins", headers=headers)
+                if p_resp.status_code == 200:
+                    plugins_list = p_resp.json()
+
+                a_resp = await client.get(f"{base_url}/api/accounts", headers=headers)
+                if a_resp.status_code == 200:
+                    accounts_list = a_resp.json()
+        except httpx.RequestError:
+            dash_error = f"Нет связи с воркером ({base_url})"
+
+        async def handle_logout(_: ft.ControlEvent) -> None:
+            state["token"] = None
+            state["worker_connected"] = False
+            state["tg_verified"] = False
+            state["tg_username"] = None
+            await render_auth_stage()
+
+        def build_sidebar() -> ft.Container:
+            nav_items = [
+                ("home", "Главная", ft.Icons.DASHBOARD),
+                ("orders", "Заказы", ft.Icons.RECEIPT_LONG),
+                ("messages", "Сообщения", ft.Icons.CHAT_BUBBLE_OUTLINE),
+                ("plugins", "Плагины", ft.Icons.EXTENSION),
+                ("accounts", "Аккаунты", ft.Icons.PERSON_OUTLINE),
+                ("settings", "Настройки", ft.Icons.SETTINGS_OUTLINED),
+            ]
+
+            def nav_btn(key: str, label: str, icon: ft.IconData) -> ft.Container:
+                active = state["nav"] == key
+
+                async def on_nav(_: ft.ControlEvent) -> None:
+                    state["nav"] = key
+                    await render_dashboard_stage()
+
+                return ft.Container(
+                    bgcolor=BG_ELEVATED if active else "transparent",
+                    border=ft.Border.all(
+                        1, ACCENT_INDIGO if active else "transparent"
+                    ),
+                    border_radius=10,
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+                    on_click=on_nav,
+                    content=ft.Row(
+                        spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(
+                                icon,
+                                size=18,
+                                color=ACCENT_INDIGO if active else TEXT_SECONDARY,
+                            ),
+                            ft.Text(
+                                label,
+                                size=13,
+                                weight=ft.FontWeight.W_600 if active else ft.FontWeight.W_400,
+                                color=TEXT_PRIMARY if active else TEXT_SECONDARY,
+                            ),
+                        ],
+                    ),
+                )
+
+            return ft.Container(
+                width=230,
+                bgcolor=BG_RAIL,
+                border=ft.Border.only(right=ft.BorderSide(1, BORDER_SUBTLE)),
+                padding=ft.Padding.symmetric(horizontal=14, vertical=20),
+                content=ft.Column(
+                    expand=True,
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Column(
+                            spacing=20,
+                            controls=[
+                                ft.Row(
+                                    spacing=10,
+                                    controls=[
+                                        ft.Container(
+                                            width=34,
+                                            height=34,
+                                            border_radius=9,
+                                            bgcolor=ACCENT_INDIGO,
+                                            alignment=ft.Alignment.CENTER,
+                                            content=ft.Icon(
+                                                ft.Icons.TRACK_CHANGES,
+                                                color=TEXT_PRIMARY,
+                                                size=18,
+                                            ),
+                                        ),
+                                        ft.Column(
+                                            spacing=0,
+                                            controls=[
+                                                ft.Text(
+                                                    "Target",
+                                                    size=15,
+                                                    weight=ft.FontWeight.BOLD,
+                                                    color=TEXT_PRIMARY,
+                                                ),
+                                                ft.Text(
+                                                    "Общая панель",
+                                                    size=10,
+                                                    color=TEXT_MUTED,
+                                                ),
+                                            ],
+                                        ),
+                                    ],
+                                ),
+                                ft.Column(
+                                    spacing=4,
+                                    controls=[
+                                        nav_btn(k, lbl, ic) for k, lbl, ic in nav_items
+                                    ],
+                                ),
+                            ],
+                        ),
+                        ft.Column(
+                            spacing=8,
+                            controls=[
+                                ft.Container(
+                                    bgcolor=BG_CARD,
+                                    border=ft.Border.all(1, BORDER_SUBTLE),
+                                    border_radius=10,
+                                    padding=12,
+                                    content=ft.Column(
+                                        spacing=4,
+                                        controls=[
+                                            ft.Text(
+                                                "VPS WORKER",
+                                                size=10,
+                                                weight=ft.FontWeight.W_600,
+                                                color=TEXT_MUTED,
+                                            ),
+                                            ft.Text(
+                                                base_url.replace("http://", ""),
+                                                size=11,
+                                                color=ACCENT_EMERALD,
+                                            ),
+                                        ],
+                                    ),
+                                ),
+                                ft.OutlinedButton(
+                                    content="Выход",
+                                    icon=ft.Icons.LOGOUT,
+                                    width=float("inf"),
+                                    on_click=handle_logout,
+                                    style=ft.ButtonStyle(
+                                        color=ACCENT_ROSE,
+                                        side=ft.BorderSide(1, BORDER_SUBTLE),
+                                        shape=ft.RoundedRectangleBorder(radius=10),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            )
+
+        async def toggle_auto_bump(e: ft.ControlEvent) -> None:
+            new_val = bool(e.control.value)
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    resp = await client.post(
+                        f"{base_url}/api/settings",
+                        json={"key": "auto_bump", "value": str(new_val).lower()},
+                        headers=headers,
+                    )
+                    resp.raise_for_status()
+            except Exception:
+                e.control.value = not new_val
+                page.update()
+
+        def kpi_card(title: str, value: str, sub: str, accent: str = TEXT_PRIMARY) -> ft.Container:
+            return ft.Container(
+                expand=True,
+                bgcolor=BG_CARD,
+                border=ft.Border.all(1, BORDER_SUBTLE),
+                border_radius=12,
+                padding=16,
+                content=ft.Column(
+                    spacing=6,
+                    controls=[
+                        ft.Text(title, size=12, color=TEXT_SECONDARY),
+                        ft.Text(
+                            value,
+                            size=24,
+                            weight=ft.FontWeight.BOLD,
+                            color=accent,
+                        ),
+                        ft.Text(sub, size=11, color=TEXT_MUTED),
+                    ],
+                ),
+            )
+
+        # --- CONTENT VIEWS ---
+        if state["nav"] == "home":
+            async def go_plugins(_: ft.ControlEvent) -> None:
+                state["nav"] = "plugins"
+                await render_dashboard_stage()
+
+            async def go_accounts(_: ft.ControlEvent) -> None:
+                state["nav"] = "accounts"
+                await render_dashboard_stage()
+
+            running_cnt = sum(1 for p in plugins_list if p.get("status") == "running")
+
+            body = ft.Column(
+                spacing=18,
+                controls=[
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=14,
+                        padding=22,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Column(
+                                    spacing=6,
+                                    controls=[
+                                        ft.Row(
+                                            spacing=10,
+                                            controls=[
+                                                ft.Text(
+                                                    "Главная My FunPay Target",
+                                                    size=20,
+                                                    weight=ft.FontWeight.BOLD,
+                                                    color=TEXT_PRIMARY,
+                                                ),
+                                                ft.Container(
+                                                    bgcolor="#0F291E",
+                                                    border=ft.Border.all(1, "#1C4532"),
+                                                    border_radius=12,
+                                                    padding=ft.Padding.symmetric(
+                                                        horizontal=10, vertical=3
+                                                    ),
+                                                    content=ft.Text(
+                                                        "Worker активен",
+                                                        size=11,
+                                                        color=ACCENT_EMERALD,
+                                                    ),
+                                                ),
+                                            ],
+                                        ),
+                                        ft.Text(
+                                            "Заказы, диалоги, плагины и аккаунты FunPay в одном окне.",
+                                            size=13,
+                                            color=TEXT_SECONDARY,
+                                        ),
+                                    ],
+                                ),
+                                ft.Row(
+                                    spacing=12,
+                                    controls=[
+                                        ft.Button(
+                                            content="Открыть плагины →",
+                                            bgcolor=ACCENT_INDIGO,
+                                            color=TEXT_PRIMARY,
+                                            on_click=go_plugins,
+                                            style=ft.ButtonStyle(
+                                                shape=ft.RoundedRectangleBorder(radius=9),
+                                            ),
+                                        ),
+                                        ft.Row(
+                                            spacing=6,
+                                            controls=[
+                                                ft.Text(
+                                                    "Автоподнятие",
+                                                    size=12,
+                                                    color=TEXT_SECONDARY,
+                                                ),
+                                                ft.Switch(
+                                                    value=auto_bump_enabled,
+                                                    active_color=TEXT_PRIMARY,
+                                                    active_track_color=ACCENT_INDIGO,
+                                                    on_change=toggle_auto_bump,
+                                                ),
+                                            ],
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ),
+                    ft.Row(
+                        spacing=12,
+                        controls=[
+                            kpi_card("Ждут выдачи", "0", "Оплаченные заказы"),
+                            kpi_card("Непрочитанные чаты", "0", "Новые сообщения"),
+                            kpi_card(
+                                "Подключённые аккаунты",
+                                str(len(accounts_list)),
+                                "FunPay аккаунты",
+                                ACCENT_CYAN if accounts_list else TEXT_PRIMARY,
+                            ),
+                            kpi_card(
+                                "Активные плагины",
+                                f"{running_cnt}/{len(plugins_list)}",
+                                "Загружено на VPS",
+                                ACCENT_EMERALD if running_cnt else TEXT_PRIMARY,
+                            ),
+                        ],
+                    ),
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=14,
+                        padding=20,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Column(
+                                    spacing=4,
+                                    controls=[
+                                        ft.Text(
+                                            "Площадка FunPay",
+                                            size=15,
+                                            weight=ft.FontWeight.W_600,
+                                            color=TEXT_PRIMARY,
+                                        ),
+                                        ft.Text(
+                                            (
+                                                f"Подключено аккаунтов: {len(accounts_list)}"
+                                                if accounts_list
+                                                else "Добавьте golden_key вашего аккаунта FunPay для запуска автоматизации."
+                                            ),
+                                            size=12,
+                                            color=TEXT_SECONDARY,
+                                        ),
+                                    ],
+                                ),
+                                ft.OutlinedButton(
+                                    content="Управление аккаунтами →",
+                                    on_click=go_accounts,
+                                    style=ft.ButtonStyle(
+                                        color=ACCENT_CYAN,
+                                        side=ft.BorderSide(1, BORDER_SUBTLE),
+                                        shape=ft.RoundedRectangleBorder(radius=8),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ),
+                ],
+            )
+
+        elif state["nav"] == "plugins":
+            plugin_rows = []
+            for item in plugins_list:
+                is_running = item.get("status") == "running"
+                p_name = item["name"]
+
+                async def on_plugin_btn(
+                    _: ft.ControlEvent, name: str = p_name, running: bool = is_running
+                ) -> None:
+                    action = "stop" if running else "start"
+                    try:
+                        async with httpx.AsyncClient(timeout=5.0) as client:
+                            await client.post(
+                                f"{base_url}/api/plugins/{name}/{action}",
+                                headers=headers,
+                            )
+                    except Exception:
+                        pass
+                    await render_dashboard_stage()
+
+                plugin_rows.append(
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=12,
+                        padding=16,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Column(
+                                    spacing=4,
+                                    controls=[
+                                        ft.Text(
+                                            f"{p_name}  v{item.get('version', '1.0.0')}",
+                                            size=15,
+                                            weight=ft.FontWeight.W_600,
+                                            color=TEXT_PRIMARY,
+                                        ),
+                                        ft.Text(
+                                            "Работает" if is_running else "Остановлен",
+                                            size=12,
+                                            color=ACCENT_EMERALD if is_running else TEXT_MUTED,
+                                        ),
+                                    ],
+                                ),
+                                ft.Button(
+                                    content="Остановить" if is_running else "Запустить",
+                                    icon=ft.Icons.STOP if is_running else ft.Icons.PLAY_ARROW,
+                                    bgcolor=ACCENT_ROSE if is_running else ACCENT_EMERALD,
+                                    color=TEXT_PRIMARY,
+                                    on_click=on_plugin_btn,
+                                    style=ft.ButtonStyle(
+                                        shape=ft.RoundedRectangleBorder(radius=8),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    )
+                )
+
+            body = ft.Column(
+                spacing=14,
+                controls=[
+                    ft.Text(
+                        "Плагины",
+                        size=22,
+                        weight=ft.FontWeight.BOLD,
+                        color=TEXT_PRIMARY,
+                    ),
+                    *(
+                        plugin_rows
+                        if plugin_rows
+                        else [
+                            ft.Text(
+                                "Плагины не найдены в папке /plugins воркера.",
+                                size=13,
+                                color=TEXT_MUTED,
+                            )
+                        ]
+                    ),
+                ],
+            )
+
+        elif state["nav"] == "accounts":
+            gk_field = ft.TextField(
+                label="FunPay golden_key",
+                hint_text="Вставьте cookie golden_key",
+                password=True,
+                can_reveal_password=True,
+                bgcolor=BG_MAIN,
+                border_color=BORDER_SUBTLE,
+                focused_border_color=ACCENT_INDIGO,
+                color=TEXT_PRIMARY,
+                expand=True,
+            )
+
+            async def add_account(_: ft.ControlEvent) -> None:
+                val = (gk_field.value or "").strip()
+                if not val:
+                    return
+                try:
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        await client.post(
+                            f"{base_url}/api/accounts",
+                            json={"funpay_golden_key": val},
+                            headers=headers,
+                        )
+                except Exception:
+                    pass
+                await render_dashboard_stage()
+
+            acc_rows = []
+            for acc in accounts_list:
+                acc_id = acc["id"]
+
+                async def remove_acc(_: ft.ControlEvent, aid: int = acc_id) -> None:
+                    try:
+                        async with httpx.AsyncClient(timeout=5.0) as client:
+                            await client.delete(
+                                f"{base_url}/api/accounts/{aid}", headers=headers
+                            )
+                    except Exception:
+                        pass
+                    await render_dashboard_stage()
+
+                acc_rows.append(
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=12,
+                        padding=16,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Column(
+                                    spacing=2,
+                                    controls=[
+                                        ft.Text(
+                                            f"Аккаунт #{acc_id} ({acc['golden_key_masked']})",
+                                            size=14,
+                                            weight=ft.FontWeight.W_600,
+                                            color=TEXT_PRIMARY,
+                                        ),
+                                        ft.Text(
+                                            f"Статус: {acc['status']}",
+                                            size=12,
+                                            color=ACCENT_EMERALD,
+                                        ),
+                                    ],
+                                ),
+                                ft.OutlinedButton(
+                                    content="Удалить",
+                                    on_click=remove_acc,
+                                    style=ft.ButtonStyle(
+                                        color=ACCENT_ROSE,
+                                        side=ft.BorderSide(1, BORDER_SUBTLE),
+                                        shape=ft.RoundedRectangleBorder(radius=8),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    )
+                )
+
+            body = ft.Column(
+                spacing=16,
+                controls=[
+                    ft.Text(
+                        "Аккаунты FunPay",
+                        size=22,
+                        weight=ft.FontWeight.BOLD,
+                        color=TEXT_PRIMARY,
+                    ),
+                    ft.Row(
+                        spacing=12,
+                        controls=[
+                            gk_field,
+                            ft.Button(
+                                content="Добавить",
+                                bgcolor=ACCENT_INDIGO,
+                                color=TEXT_PRIMARY,
+                                height=48,
+                                on_click=add_account,
+                                style=ft.ButtonStyle(
+                                    shape=ft.RoundedRectangleBorder(radius=10),
+                                ),
+                            ),
+                        ],
+                    ),
+                    *(
+                        acc_rows
+                        if acc_rows
+                        else [
+                            ft.Text(
+                                "Подключённых аккаунтов пока нет.",
+                                size=13,
+                                color=TEXT_MUTED,
+                            )
+                        ]
+                    ),
+                ],
+            )
+
+        elif state["nav"] == "settings":
+            body = ft.Column(
+                spacing=16,
+                controls=[
+                    ft.Text(
+                        "Настройки",
+                        size=22,
+                        weight=ft.FontWeight.BOLD,
+                        color=TEXT_PRIMARY,
+                    ),
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=14,
+                        padding=20,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Column(
+                                    spacing=4,
+                                    controls=[
+                                        ft.Text(
+                                            "Автоподнятие лотов",
+                                            size=15,
+                                            weight=ft.FontWeight.W_600,
+                                            color=TEXT_PRIMARY,
+                                        ),
+                                        ft.Text(
+                                            "Сохраняется в базе данных VPS-воркера",
+                                            size=12,
+                                            color=TEXT_SECONDARY,
+                                        ),
+                                    ],
+                                ),
+                                ft.Switch(
+                                    value=auto_bump_enabled,
+                                    active_color=TEXT_PRIMARY,
+                                    active_track_color=ACCENT_INDIGO,
+                                    on_change=toggle_auto_bump,
+                                ),
+                            ],
+                        ),
+                    ),
+                ],
+            )
+        else:
+            title_map = {"orders": "Заказы", "messages": "Сообщения"}
+            body = ft.Column(
+                spacing=12,
+                controls=[
+                    ft.Text(
+                        title_map.get(state["nav"], "Раздел"),
+                        size=22,
+                        weight=ft.FontWeight.BOLD,
+                        color=TEXT_PRIMARY,
+                    ),
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=14,
+                        padding=24,
+                        content=ft.Text(
+                            "Подключите аккаунт FunPay во вкладке «Аккаунты», чтобы получать данные в реальном времени.",
+                            size=13,
+                            color=TEXT_SECONDARY,
+                        ),
+                    ),
+                ],
+            )
+
+        if dash_error:
+            body.controls.insert(
+                0,
+                ft.Container(
+                    bgcolor="#2A1215",
+                    border=ft.Border.all(1, ACCENT_ROSE),
+                    border_radius=10,
+                    padding=12,
+                    content=ft.Text(dash_error, size=12, color=ACCENT_ROSE),
+                ),
+            )
+
+        page.controls.clear()
+        page.add(
+            ft.Row(
+                expand=True,
+                spacing=0,
+                controls=[
+                    build_sidebar(),
+                    ft.Container(
+                        expand=True,
+                        bgcolor=BG_MAIN,
+                        padding=28,
+                        content=ft.Column(
+                            expand=True,
+                            scroll=ft.ScrollMode.AUTO,
+                            controls=[body],
+                        ),
+                    ),
+                ],
+            )
+        )
+        page.update()
+
+    await render_auth_stage()
+
+
+if __name__ == "__main__":
+    ft.run(main)

@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Zero-Touch установщик My FunPay Target Worker (Ubuntu/Debian)
+INSTALL_DIR="/opt/funpay-target/worker"
+CONTROL_URL="${CONTROL_URL:-http://194.87.52.2:8010}"
+SERVICE_NAME="funpay-worker"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "Запустите скрипт от root (sudo bash install.sh)"
+  exit 1
+fi
+
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "   My FunPay Target Worker — Установка на VPS"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+echo "==> Установка системных пакетов (Python 3, venv, curl, openssl)..."
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-venv python3-pip curl openssl tar >/dev/null
+
+echo "==> Загрузка файлов воркера..."
+mkdir -p "${INSTALL_DIR}" "${INSTALL_DIR}/data" "${INSTALL_DIR}/plugins"
+curl -fSL --connect-timeout 15 --max-time 120 "${CONTROL_URL%/}/worker.tar.gz" -o /tmp/funpay-target-worker.tar.gz
+tar -xzf /tmp/funpay-target-worker.tar.gz -C "${INSTALL_DIR}"
+rm -f /tmp/funpay-target-worker.tar.gz
+
+cd "${INSTALL_DIR}"
+
+echo "==> Создание виртуального окружения и установка зависимостей..."
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip -q
+.venv/bin/pip install -r requirements.txt -q
+
+SERVER_IP=$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
+OS_INFO=$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || uname -sr)
+WORKER_TOKEN=""
+
+if [ ! -f .env ]; then
+  read -r -p "Введите 6-значный код установки из бота (@target_funpaybot → /vps): " INSTALL_CODE </dev/tty || true
+  INSTALL_CODE=$(echo "${INSTALL_CODE:-}" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+
+  if [ -n "${INSTALL_CODE}" ]; then
+    echo "==> Регистрация VPS на сервере управления..."
+    REG_RESP=$(curl -fsSL -X POST "${CONTROL_URL%/}/api/vps/register" \
+      -H "Content-Type: application/json" \
+      -d "{\"install_code\":\"${INSTALL_CODE}\",\"ip\":\"${SERVER_IP}\",\"port\":8000,\"os_info\":\"${OS_INFO}\"}" || true)
+
+    WORKER_TOKEN=$(.venv/bin/python -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get('worker_token',''))" "${REG_RESP}" 2>/dev/null || true)
+    if [ -n "${WORKER_TOKEN}" ]; then
+      echo "  VPS зарегистрирован!"
+    else
+      echo "  Код не принят сервером, генерирую локальный токен..."
+    fi
+  fi
+
+  if [ -z "${WORKER_TOKEN}" ]; then
+    WORKER_TOKEN="ft_$(openssl rand -hex 16)"
+  fi
+
+  SECRET_KEY=$(openssl rand -hex 32)
+  cat > .env <<EOF
+HOST=0.0.0.0
+PORT=8000
+SECRET_KEY=${SECRET_KEY}
+WORKER_KEY=${WORKER_TOKEN}
+JWT_ALGORITHM=HS256
+JWT_EXPIRE_MINUTES=1440
+EOF
+else
+  WORKER_TOKEN=$(grep -E '^WORKER_KEY=' .env | cut -d'=' -f2-)
+fi
+
+echo "==> Настройка systemd-сервиса ${SERVICE_NAME}..."
+cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=My FunPay Target VPS Worker
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${INSTALL_DIR}
+ExecStart=${INSTALL_DIR}/.venv/bin/uvicorn app.main:socket_app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable "${SERVICE_NAME}"
+systemctl restart "${SERVICE_NAME}"
+
+echo ""
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "   My FunPay Target Worker успешно установлен!"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "   IP:     ${SERVER_IP}"
+echo "   Порт:   8000"
+echo "   Токен:  ${WORKER_TOKEN}"
+echo ""
+echo "   Скопируйте токен в приложение → Подключение Worker."
+echo "   Логи:   journalctl -u ${SERVICE_NAME} -f"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
