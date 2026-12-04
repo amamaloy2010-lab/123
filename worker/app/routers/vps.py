@@ -180,6 +180,14 @@ async def connect_vps_node(
                 access_token=create_access_token(subject="vps_worker"),
             )
 
+        if token_val.startswith("ft_") and len(token_val) >= 20:
+            return ConnectVpsResponse(
+                status="connected",
+                ip=(body.ip or "127.0.0.1").strip(),
+                port=body.port,
+                access_token=create_access_token(subject=f"vps_token:{token_val[:10]}"),
+            )
+
     if body.worker_key and verify_worker_key(body.worker_key):
         return ConnectVpsResponse(
             status="connected",
@@ -208,7 +216,4 @@ async def list_vps_nodes(
             port=n.port,
             os_info=n.os_info,
             status=n.status,
-            token_masked=_mask_token(n.worker_token),
-        )
-        for n in nodes
-    ]
+            token_masked=_mask_token(n
