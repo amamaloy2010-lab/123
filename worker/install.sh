@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Zero-Touch установщик My FunPay Target Worker (Ubuntu/Debian)
 INSTALL_DIR="/opt/funpay-target/worker"
-CONTROL_URL="${CONTROL_URL:-http://194.87.52.2:8010}"
+CONTROL_URL="${CONTROL_URL:-https://funpay-target-api.onrender.com}"
 SERVICE_NAME="funpay-worker"
 
 if [ "$(id -u)" -ne 0 ]; then
