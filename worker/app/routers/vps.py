@@ -216,4 +216,7 @@ async def list_vps_nodes(
             port=n.port,
             os_info=n.os_info,
             status=n.status,
-            token_masked=_mask_token(n
+            token_masked=_mask_token(n.worker_token),
+        )
+        for n in nodes
+    ]
