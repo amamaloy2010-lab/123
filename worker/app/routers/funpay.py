@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -36,6 +37,21 @@ class FunPayProfileResponse(BaseModel):
     active_lots_count: int
     is_active: bool
     last_sync: str | None = None
+    rating: str = ""
+    reviews_count: int = 0
+    avatar_url: str = ""
+
+
+def _parse_rating_and_reviews(html: str) -> tuple[str, int]:
+    rating = ""
+    reviews_count = 0
+    m_rating = re.search(r'class="big"[^>]*>\s*([0-9]+(?:[.,][0-9]+)?)\s*<', html)
+    if m_rating:
+        rating = m_rating.group(1).replace(",", ".")
+    m_rev = re.search(r'(\d+)\s+отзыв', html)
+    if m_rev:
+        reviews_count = int(m_rev.group(1))
+    return rating, reviews_count
 
 
 def fetch_funpay_profile_sync(golden_key: str, user_agent: str) -> dict:
@@ -44,18 +60,38 @@ def fetch_funpay_profile_sync(golden_key: str, user_agent: str) -> dict:
     account = Account(golden_key, user_agent=user_agent)
     account.get()
 
-    lots_count = 0
+    balance_rub = float(getattr(account, "total_balance", 0.0) or 0.0)
     try:
-        lots = account.get_lots()
-        lots_count = len(lots) if lots is not None else 0
+        bal = account.get_balance()
+        if bal is not None and getattr(bal, "total_rub", None) is not None:
+            balance_rub = float(bal.total_rub)
     except Exception:
-        lots_count = 0
+        pass
+
+    lots_count = 0
+    rating = ""
+    reviews_count = 0
+    avatar_url = ""
+    if getattr(account, "id", None):
+        try:
+            user_profile = account.get_user(account.id)
+            lots = user_profile.get_lots()
+            lots_count = len(lots) if lots is not None else 0
+            avatar_url = str(getattr(user_profile, "profile_photo", "") or "")
+            rating, reviews_count = _parse_rating_and_reviews(
+                str(getattr(user_profile, "html", "") or "")
+            )
+        except Exception:
+            pass
 
     return {
         "username": str(getattr(account, "username", "") or ""),
         "id": getattr(account, "id", None),
-        "balance": float(getattr(account, "balance", 0.0) or 0.0),
+        "balance": balance_rub,
         "active_lots_count": lots_count,
+        "rating": rating,
+        "reviews_count": reviews_count,
+        "avatar_url": avatar_url,
     }
 
 
@@ -116,92 +152,10 @@ async def connect_funpay_account(
         active_lots_count=acc.active_lots_count,
         is_active=acc.is_active,
         last_sync=acc.last_sync.isoformat() if acc.last_sync else None,
+        rating=profile["rating"],
+        reviews_count=profile["reviews_count"],
+        avatar_url=profile["avatar_url"],
     )
-
-
-async def _get_active_account(db: AsyncSession) -> FunPayAccount:
-    result = await db.execute(
-        select(FunPayAccount).where(FunPayAccount.worker_key == settings.worker_key)
-    )
-    acc = result.scalar_one_or_none()
-    if acc is None or not acc.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Активный FunPay аккаунт не найден",
-        )
-    return acc
-
-
-def _fetch_sells_sync(golden_key: str, user_agent: str) -> list[dict]:
-    from FunPayAPI import Account  # noqa: PLC0415
-
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    _, sells = account.get_sells()
-    return [
-        {
-            "id": str(getattr(s, "id", "")),
-            "description": str(getattr(s, "description", "")),
-            "price": float(getattr(s, "price", 0.0) or 0.0),
-            "buyer": str(getattr(s, "buyer_username", "")),
-            "status": str(getattr(getattr(s, "status", ""), "name", getattr(s, "status", ""))),
-            "date": str(getattr(s, "date_text", "")),
-        }
-        for s in (sells or [])[:30]
-    ]
-
-
-def _fetch_chats_sync(golden_key: str, user_agent: str) -> list[dict]:
-    from FunPayAPI import Account  # noqa: PLC0415
-
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    chats = account.get_chats()
-    items = chats.values() if isinstance(chats, dict) else (chats or [])
-    return [
-        {
-            "id": str(getattr(c, "id", "")),
-            "name": str(getattr(c, "name", "")),
-            "last_message": str(getattr(c, "last_message_text", "")),
-            "unread": bool(getattr(c, "unread", False)),
-        }
-        for c in list(items)[:30]
-    ]
-
-
-def _fetch_lots_sync(golden_key: str, user_agent: str) -> list[dict]:
-    from FunPayAPI import Account  # noqa: PLC0415
-
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    lots = account.get_lots() or []
-    return [
-        {
-            "id": str(getattr(l, "id", "")),
-            "title": str(getattr(l, "title", "")),
-            "price": float(getattr(l, "price", 0.0) or 0.0),
-            "subcategory": str(getattr(getattr(l, "subcategory", ""), "name", "")),
-        }
-        for l in lots[:50]
-    ]
-
-
-@router.get("/orders")
-async def get_funpay_orders(db: AsyncSession = Depends(get_db)) -> list[dict]:
-    acc = await _get_active_account(db)
-    return await asyncio.to_thread(_fetch_sells_sync, acc.golden_key, acc.user_agent)
-
-
-@router.get("/chats")
-async def get_funpay_chats(db: AsyncSession = Depends(get_db)) -> list[dict]:
-    acc = await _get_active_account(db)
-    return await asyncio.to_thread(_fetch_chats_sync, acc.golden_key, acc.user_agent)
-
-
-@router.get("/lots")
-async def get_funpay_lots(db: AsyncSession = Depends(get_db)) -> list[dict]:
-    acc = await _get_active_account(db)
-    return await asyncio.to_thread(_fetch_lots_sync, acc.golden_key, acc.user_agent)
 
 
 @router.get("/profile", response_model=FunPayProfileResponse)
@@ -218,6 +172,26 @@ async def get_funpay_profile(
             detail="FunPay аккаунт ещё не подключён",
         )
 
+    rating = ""
+    reviews_count = 0
+    avatar_url = ""
+    if acc.is_active:
+        try:
+            profile = await asyncio.to_thread(
+                fetch_funpay_profile_sync, acc.golden_key, acc.user_agent
+            )
+            acc.funpay_username = profile["username"]
+            acc.funpay_id = profile["id"]
+            acc.balance = profile["balance"]
+            acc.active_lots_count = profile["active_lots_count"]
+            acc.last_sync = datetime.now(timezone.utc)
+            rating = profile["rating"]
+            reviews_count = profile["reviews_count"]
+            avatar_url = profile["avatar_url"]
+            await db.commit()
+        except Exception:
+            pass
+
     return FunPayProfileResponse(
         funpay_username=acc.funpay_username,
         funpay_id=acc.funpay_id,
@@ -225,6 +199,9 @@ async def get_funpay_profile(
         active_lots_count=acc.active_lots_count,
         is_active=acc.is_active,
         last_sync=acc.last_sync.isoformat() if acc.last_sync else None,
+        rating=rating,
+        reviews_count=reviews_count,
+        avatar_url=avatar_url,
     )
 
 
@@ -253,7 +230,9 @@ def _fetch_sells_sync(golden_key: str, user_agent: str) -> list[dict]:
             "description": str(getattr(s, "description", "")),
             "price": float(getattr(s, "price", 0.0) or 0.0),
             "buyer": str(getattr(s, "buyer_username", "")),
-            "status": str(getattr(getattr(s, "status", ""), "name", getattr(s, "status", ""))),
+            "status": str(
+                getattr(getattr(s, "status", ""), "name", getattr(s, "status", ""))
+            ),
             "date": str(getattr(s, "date_text", "")),
         }
         for s in (sells or [])[:30]
@@ -265,8 +244,7 @@ def _fetch_chats_sync(golden_key: str, user_agent: str) -> list[dict]:
 
     account = Account(golden_key, user_agent=user_agent)
     account.get()
-    chats = account.get_chats()
-    items = chats.values() if isinstance(chats, dict) else (chats or [])
+    chats = account.request_chats()
     return [
         {
             "id": str(getattr(c, "id", "")),
@@ -274,7 +252,7 @@ def _fetch_chats_sync(golden_key: str, user_agent: str) -> list[dict]:
             "last_message": str(getattr(c, "last_message_text", "")),
             "unread": bool(getattr(c, "unread", False)),
         }
-        for c in list(items)[:30]
+        for c in (chats or [])[:30]
     ]
 
 
@@ -283,7 +261,8 @@ def _fetch_lots_sync(golden_key: str, user_agent: str) -> list[dict]:
 
     account = Account(golden_key, user_agent=user_agent)
     account.get()
-    lots = account.get_lots() or []
+    user_profile = account.get_user(account.id)
+    lots = user_profile.get_lots() or []
     return [
         {
             "id": str(getattr(l, "id", "")),

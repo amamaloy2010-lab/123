@@ -52,13 +52,14 @@ async def main(page: ft.Page) -> None:
         "poll_task": None,
         "timer_task": None,
         "sio_task": None,
+        "sync_task": None,
         "funpay_profile": None,
         "funpay_rebind": False,
     }
 
     def cancel_tasks() -> None:
         current = asyncio.current_task()
-        for key in ("poll_task", "timer_task", "sio_task"):
+        for key in ("poll_task", "timer_task", "sio_task", "sync_task"):
             task = state.get(key)
             if task is not None and task is not current and not task.done():
                 task.cancel()
@@ -1685,6 +1686,29 @@ async def main(page: ft.Page) -> None:
                                                     ],
                                                 ),
                                             ),
+                                            ft.Container(
+                                                expand=True,
+                                                bgcolor=BG_ELEVATED,
+                                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                                border_radius=12,
+                                                padding=16,
+                                                content=ft.Column(
+                                                    spacing=4,
+                                                    controls=[
+                                                        ft.Text("Отзывы", size=12, color=TEXT_SECONDARY),
+                                                        ft.Text(
+                                                            (
+                                                                f"★ {fp_profile.get('rating')} • {fp_profile.get('reviews_count', 0)}"
+                                                                if fp_profile.get("rating")
+                                                                else str(fp_profile.get("reviews_count", 0))
+                                                            ),
+                                                            size=24,
+                                                            weight=ft.FontWeight.BOLD,
+                                                            color=ACCENT_AMBER,
+                                                        ),
+                                                    ],
+                                                ),
+                                            ),
                                         ],
                                     ),
                                     sync_txt,
@@ -2105,6 +2129,20 @@ async def main(page: ft.Page) -> None:
                 pass
 
         state["sio_task"] = asyncio.create_task(listen_funpay_socket())
+
+        async def auto_sync_loop() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(10)
+                    if state["stage"] != "dashboard" or state.get("funpay_rebind"):
+                        continue
+                    if state["nav"] in ("home", "accounts", "orders", "messages"):
+                        await render_dashboard_stage()
+                        return
+            except asyncio.CancelledError:
+                pass
+
+        state["sync_task"] = asyncio.create_task(auto_sync_loop())
 
 
     load_session()

@@ -30,7 +30,7 @@ from app.sockets import emit_log, sio
 logger = logging.getLogger(__name__)
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
-FUNPAY_SYNC_INTERVAL_SECONDS = 300
+FUNPAY_SYNC_INTERVAL_SECONDS = 15
 
 
 async def license_check_loop(fastapi_app: FastAPI) -> None:
@@ -89,6 +89,9 @@ async def funpay_sync_loop() -> None:
                             "active_lots_count": acc.active_lots_count,
                             "is_active": True,
                             "last_sync": acc.last_sync.isoformat(),
+                            "rating": profile.get("rating", ""),
+                            "reviews_count": profile.get("reviews_count", 0),
+                            "avatar_url": profile.get("avatar_url", ""),
                         }
                         await sio.emit("funpay_update", payload)
                         await sio.emit("funpay_profile_update", payload)
