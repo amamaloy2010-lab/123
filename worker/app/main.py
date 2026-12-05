@@ -42,7 +42,7 @@ from app.sockets import emit_log, sio
 logger = logging.getLogger(__name__)
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
-FUNPAY_SYNC_INTERVAL_SECONDS = 15
+FUNPAY_SYNC_INTERVAL_SECONDS = 45
 
 
 async def license_check_loop(fastapi_app: FastAPI) -> None:
@@ -110,14 +110,17 @@ async def funpay_sync_loop() -> None:
                         await sio.emit("funpay_update", payload)
                         await sio.emit("funpay_profile_update", payload)
                     except Exception as exc:
-                        acc.is_active = False
-                        await db.commit()
-                        logger.error("FunPay sync failed for %s: %s", acc.funpay_username, exc)
-                        await emit_log(
-                            "error",
-                            "Требуется переавторизация",
-                            plugin="FunPay",
-                        )
+                        err_name = type(exc).__name__
+                        if "Unauthorized" in err_name:
+                            acc.is_active = False
+                            await db.commit()
+                            await emit_log(
+                                "error",
+                                "Требуется переавторизация",
+                                plugin="FunPay",
+                            )
+                        else:
+                            logger.warning("Transient FunPay sync error (%s): %s", err_name, exc)
         except asyncio.CancelledError:
             break
         except Exception as exc:
