@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     plugins_dir: Path = BASE_DIR / "plugins"
     bot_token: str = ""
     bot_username: str = ""
+    billing_enabled: bool = False
+    control_url: str = ""
 
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),

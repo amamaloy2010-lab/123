@@ -1,25 +1,110 @@
+import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import io
+import logging
 from pathlib import Path
 import tarfile
 
+import httpx
 import socketio
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
+from sqlalchemy import select
 
 from app.config import settings
 from app.core.plugin_manager import PluginManager
-from app.database import engine, init_db
+from app.database import async_session_factory, engine, init_db
+from app.models import FunPayAccount
 from app.routers.accounts import router as accounts_router
 from app.routers.auth import router as auth_router
+from app.routers.funpay import fetch_funpay_profile_sync, router as funpay_router
+from app.routers.license import router as license_router
 from app.routers.plugins import router as plugins_router
 from app.routers.settings import router as settings_router
 from app.routers.vps import router as vps_router
-from app.sockets import sio
+from app.sockets import emit_log, sio
 
+logger = logging.getLogger(__name__)
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
+LICENSE_CHECK_INTERVAL_SECONDS = 600
+FUNPAY_SYNC_INTERVAL_SECONDS = 300
+
+
+async def license_check_loop(fastapi_app: FastAPI) -> None:
+    control_base = (
+        settings.control_url.rstrip("/")
+        if settings.control_url
+        else f"http://127.0.0.1:{settings.port}"
+    )
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(
+                    f"{control_base}/api/license/check",
+                    params={"worker_key": settings.worker_key},
+                )
+                if resp.status_code == 200:
+                    active = bool(resp.json().get("active", True))
+                    plugin_manager.is_licensed = active
+                    fastapi_app.state.is_licensed = active
+                    if not active:
+                        logger.warning("Лицензия истекла")
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.debug("License check skipped: %s", exc)
+
+        await asyncio.sleep(LICENSE_CHECK_INTERVAL_SECONDS)
+
+
+async def funpay_sync_loop() -> None:
+    while True:
+        await asyncio.sleep(FUNPAY_SYNC_INTERVAL_SECONDS)
+        try:
+            async with async_session_factory() as db:
+                result = await db.execute(
+                    select(FunPayAccount).where(FunPayAccount.is_active.is_(True))
+                )
+                accounts = result.scalars().all()
+
+                for acc in accounts:
+                    try:
+                        profile = await asyncio.to_thread(
+                            fetch_funpay_profile_sync, acc.golden_key, acc.user_agent
+                        )
+                        acc.funpay_username = profile["username"]
+                        acc.funpay_id = profile["id"]
+                        acc.balance = profile["balance"]
+                        acc.active_lots_count = profile["active_lots_count"]
+                        acc.last_sync = datetime.now(timezone.utc)
+                        await db.commit()
+
+                        payload = {
+                            "funpay_username": acc.funpay_username,
+                            "funpay_id": acc.funpay_id,
+                            "balance": acc.balance,
+                            "active_lots_count": acc.active_lots_count,
+                            "is_active": True,
+                            "last_sync": acc.last_sync.isoformat(),
+                        }
+                        await sio.emit("funpay_update", payload)
+                        await sio.emit("funpay_profile_update", payload)
+                    except Exception as exc:
+                        acc.is_active = False
+                        await db.commit()
+                        logger.error("FunPay sync failed for %s: %s", acc.funpay_username, exc)
+                        await emit_log(
+                            "error",
+                            "Требуется переавторизация",
+                            plugin="FunPay",
+                        )
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error("FunPay sync loop error: %s", exc)
 
 
 @asynccontextmanager
@@ -27,9 +112,18 @@ async def lifespan(fastapi_app: FastAPI):
     await init_db()
     await plugin_manager.load_plugins()
     await plugin_manager.start_all()
+    fastapi_app.state.is_licensed = True
+    license_task = asyncio.create_task(license_check_loop(fastapi_app))
+    funpay_task = asyncio.create_task(funpay_sync_loop())
     try:
         yield
     finally:
+        for task in (license_task, funpay_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await plugin_manager.stop_all()
         await engine.dispose()
 
@@ -47,6 +141,8 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(accounts_router)
+app.include_router(funpay_router)
+app.include_router(license_router)
 app.include_router(settings_router)
 app.include_router(plugins_router)
 app.include_router(vps_router)

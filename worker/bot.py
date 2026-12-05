@@ -20,7 +20,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
-PUBLIC_URL = os.getenv("PUBLIC_URL", "http://194.87.52.2:8010").rstrip("/")
+PUBLIC_URL = os.getenv("PUBLIC_URL", "https://funpay-target-api.onrender.com").rstrip("/")
 MSK_TZ = timezone(timedelta(hours=3))
 
 logging.basicConfig(level=logging.INFO)
@@ -204,6 +204,70 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
 async def cmd_vps(message: Message) -> None:
     await _register_bot_username(_bot_username_cache)
     await message.answer(_vps_intro_text(), reply_markup=vps_menu_keyboard())
+
+
+@dp.message(Command("pay"))
+async def cmd_pay(message: Message) -> None:
+    user = message.from_user
+    if user is None:
+        return
+
+    worker_key = f"tg_{user.id}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{BACKEND_URL}/api/license/activate",
+                json={
+                    "worker_key": worker_key,
+                    "days": 30,
+                    "user_telegram_id": user.id,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError:
+        await message.answer("⚠️ Не удалось активировать подписку. Сервер недоступен.")
+        return
+
+    expires_raw = str(data.get("expires_at", ""))[:10]
+    await message.answer(
+        f"✅ Оплата прошла (Тестовый режим). Подписка активна до <code>{expires_raw}</code>"
+    )
+
+
+@dp.message(Command("status"))
+async def cmd_status(message: Message) -> None:
+    user = message.from_user
+    if user is None:
+        return
+
+    worker_key = f"tg_{user.id}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{BACKEND_URL}/api/license/check",
+                params={"worker_key": worker_key, "telegram_id": user.id},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError:
+        await message.answer("⚠️ Не удалось проверить статус. Сервер недоступен.")
+        return
+
+    active = data.get("active", False)
+    expires_raw = str(data.get("expires_at") or "—")[:10]
+    msg = data.get("message", "")
+    if active:
+        await message.answer(
+            f"🟢 <b>Подписка активна</b>\n"
+            f"Режим: <code>{msg}</code>\n"
+            f"Действует до: <code>{expires_raw}</code>"
+        )
+    else:
+        await message.answer(
+            "🔴 <b>Подписка не активна</b>\n"
+            "Используйте /pay для тестовой активации на 30 дней."
+        )
 
 
 @dp.callback_query(F.data.startswith("confirm_auth:"))

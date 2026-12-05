@@ -1,11 +1,14 @@
 import asyncio
+import json
 import os
+from pathlib import Path
 import webbrowser
 
 import flet as ft
 import httpx
 
-API_BASE_URL = os.getenv("TARGET_API_URL", "http://194.87.52.2:8010").rstrip("/")
+API_BASE_URL = os.getenv("TARGET_API_URL", "https://funpay-target-api.onrender.com").rstrip("/")
+SESSION_FILE = Path.home() / ".funpay_target_session.json"
 
 BG_MAIN = "#0B0E14"
 BG_RAIL = "#0F141F"
@@ -48,15 +51,55 @@ async def main(page: ft.Page) -> None:
         "worker_mode": "token",  # "token" | "direct"
         "poll_task": None,
         "timer_task": None,
+        "sio_task": None,
+        "funpay_profile": None,
+        "funpay_rebind": False,
     }
 
     def cancel_tasks() -> None:
         current = asyncio.current_task()
-        for key in ("poll_task", "timer_task"):
+        for key in ("poll_task", "timer_task", "sio_task"):
             task = state.get(key)
             if task is not None and task is not current and not task.done():
                 task.cancel()
             state[key] = None
+
+    def save_session() -> None:
+        try:
+            SESSION_FILE.write_text(
+                json.dumps(
+                    {
+                        "tg_verified": state["tg_verified"],
+                        "tg_username": state["tg_username"],
+                        "worker_connected": state["worker_connected"],
+                        "worker_url": state["worker_url"],
+                        "token": state["token"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def load_session() -> None:
+        try:
+            if not SESSION_FILE.is_file():
+                return
+            data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+            state["tg_verified"] = bool(data.get("tg_verified", False))
+            state["tg_username"] = data.get("tg_username")
+            state["worker_connected"] = bool(data.get("worker_connected", False))
+            if data.get("worker_url"):
+                state["worker_url"] = data["worker_url"]
+            state["token"] = data.get("token")
+        except Exception:
+            pass
+
+    def clear_session() -> None:
+        try:
+            SESSION_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def format_time(seconds: int) -> str:
         seconds = max(0, seconds)
@@ -67,7 +110,7 @@ async def main(page: ft.Page) -> None:
         online = False
         bot_name = ""
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with httpx.AsyncClient(timeout=15.0) as client:
                 h = await client.get(f"{API_BASE_URL}/health")
                 online = h.status_code == 200
                 if online:
@@ -158,7 +201,7 @@ async def main(page: ft.Page) -> None:
         )
         bot_dot = ACCENT_CYAN if state["bot_username"] else ACCENT_AMBER
         api_dot = ACCENT_EMERALD if state["backend_online"] else ACCENT_ROSE
-        api_label = "VPS Прага • онлайн" if state["backend_online"] else "VPS Прага • офлайн"
+        api_label = "Render API • онлайн" if state["backend_online"] else "Render API • офлайн"
 
         return ft.Container(
             width=270,
@@ -294,6 +337,7 @@ async def main(page: ft.Page) -> None:
         )
         page.update()
 
+
     # =========================================================================
     # STAGE 1: TELEGRAM AUTH (5 MIN TTL + CONFIRM/CANCEL SUPPORT)
     # =========================================================================
@@ -383,6 +427,7 @@ async def main(page: ft.Page) -> None:
             error_text.visible = True
             page.update()
 
+
         async def countdown_loop() -> None:
             try:
                 while state["expires_in"] > 0:
@@ -394,6 +439,7 @@ async def main(page: ft.Page) -> None:
                 pill_text.color = ACCENT_ROSE
                 pill_dot.bgcolor = ACCENT_ROSE
                 page.update()
+
             except asyncio.CancelledError:
                 pass
 
@@ -413,6 +459,7 @@ async def main(page: ft.Page) -> None:
                                     state["token"] = data["access_token"]
                                     state["tg_verified"] = True
                                     state["tg_username"] = data.get("telegram_username")
+                                    save_session()
                                     await render_worker_stage()
                                     return
                                 if status_val == "cancelled":
@@ -425,6 +472,7 @@ async def main(page: ft.Page) -> None:
                                     )
                                     error_text.visible = True
                                     page.update()
+
                                     return
                                 if status_val == "expired":
                                     timer_text.value = "Код истёк"
@@ -445,8 +493,9 @@ async def main(page: ft.Page) -> None:
                 lbl.value = "•"
             page.update()
 
+
             try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
+                async with httpx.AsyncClient(timeout=15.0) as client:
                     resp = await client.post(f"{API_BASE_URL}/api/auth/generate-code")
                     resp.raise_for_status()
                     data = resp.json()
@@ -458,6 +507,7 @@ async def main(page: ft.Page) -> None:
                 error_text.value = "Не удалось получить код: проверьте запуск сервера API."
                 error_text.visible = True
                 page.update()
+
                 return
 
             state["backend_online"] = True
@@ -477,6 +527,7 @@ async def main(page: ft.Page) -> None:
 
             timer_text.value = f"Истекает через {format_time(state['expires_in'])}"
             page.update()
+
 
             state["timer_task"] = asyncio.create_task(countdown_loop())
             state["poll_task"] = asyncio.create_task(poll_status_loop(code))
@@ -735,6 +786,7 @@ async def main(page: ft.Page) -> None:
             btn_mode_direct.color = TEXT_PRIMARY if not is_token else TEXT_SECONDARY
             page.update()
 
+
         btn_mode_token.on_click = lambda _: switch_worker_mode("token")
         btn_mode_direct.on_click = lambda _: switch_worker_mode("direct")
 
@@ -742,18 +794,29 @@ async def main(page: ft.Page) -> None:
             connect_err.visible = False
             page.update()
 
+
             try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
+                async with httpx.AsyncClient(timeout=15.0) as client:
                     if state["worker_mode"] == "token":
+                        tok = (token_field.value or "").strip()
                         resp = await client.post(
                             f"{API_BASE_URL}/api/vps/connect",
-                            json={"worker_token": (token_field.value or "").strip()},
+                            json={"worker_token": tok},
                         )
                         if resp.status_code == 200:
                             data = resp.json()
-                            state["worker_url"] = f"http://{data['ip']}:{data['port']}"
+                            candidate_url = f"http://{data['ip']}:{data['port']}"
+                            # Если VPS за NAT и прямой порт недоступен, работаем через Render API
+                            state["worker_url"] = API_BASE_URL
+                            try:
+                                chk = await client.get(f"{candidate_url}/health", timeout=2.5)
+                                if chk.status_code == 200:
+                                    state["worker_url"] = candidate_url
+                            except Exception:
+                                pass
                             state["token"] = data["access_token"]
                             state["worker_connected"] = True
+                            save_session()
                             await render_welcome_stage()
                             return
                     else:
@@ -763,6 +826,7 @@ async def main(page: ft.Page) -> None:
                             connect_err.value = "Укажите IP-адрес VPS."
                             connect_err.visible = True
                             page.update()
+
                             return
 
                         target_url = f"http://{ip_val}:{port_val}"
@@ -782,6 +846,7 @@ async def main(page: ft.Page) -> None:
             connect_err.value = "Неверный токен или VPS Worker недоступен."
             connect_err.visible = True
             page.update()
+
 
         card = ft.Container(
             width=540,
@@ -988,6 +1053,7 @@ async def main(page: ft.Page) -> None:
         )
         page.update()
 
+
     # =========================================================================
     # STAGE 4: FULL DASHBOARD
     # =========================================================================
@@ -1001,10 +1067,17 @@ async def main(page: ft.Page) -> None:
         auto_bump_enabled = False
         plugins_list: list[dict] = []
         accounts_list: list[dict] = []
+        license_active = True
         dash_error = ""
 
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
+                l_resp = await client.get(
+                    f"{base_url}/api/license/check", headers=headers
+                )
+                if l_resp.status_code == 200:
+                    license_active = bool(l_resp.json().get("active", True))
+
                 s_resp = await client.get(
                     f"{base_url}/api/settings/auto_bump", headers=headers
                 )
@@ -1018,6 +1091,12 @@ async def main(page: ft.Page) -> None:
                 a_resp = await client.get(f"{base_url}/api/accounts", headers=headers)
                 if a_resp.status_code == 200:
                     accounts_list = a_resp.json()
+
+                fp_resp = await client.get(
+                    f"{base_url}/api/funpay/profile", headers=headers
+                )
+                if fp_resp.status_code == 200:
+                    state["funpay_profile"] = fp_resp.json()
         except httpx.RequestError:
             dash_error = f"Нет связи с воркером ({base_url})"
 
@@ -1026,6 +1105,7 @@ async def main(page: ft.Page) -> None:
             state["worker_connected"] = False
             state["tg_verified"] = False
             state["tg_username"] = None
+            clear_session()
             await render_auth_stage()
 
         def build_sidebar() -> ft.Container:
@@ -1180,6 +1260,7 @@ async def main(page: ft.Page) -> None:
             except Exception:
                 e.control.value = not new_val
                 page.update()
+
 
         def kpi_card(title: str, value: str, sub: str, accent: str = TEXT_PRIMARY) -> ft.Container:
             return ft.Container(
@@ -1440,124 +1521,281 @@ async def main(page: ft.Page) -> None:
             )
 
         elif state["nav"] == "accounts":
-            gk_field = ft.TextField(
-                label="FunPay golden_key",
-                hint_text="Вставьте cookie golden_key",
-                password=True,
-                can_reveal_password=True,
-                bgcolor=BG_MAIN,
-                border_color=BORDER_SUBTLE,
-                focused_border_color=ACCENT_INDIGO,
-                color=TEXT_PRIMARY,
-                expand=True,
-            )
+            fp_profile = state.get("funpay_profile")
 
-            async def add_account(_: ft.ControlEvent) -> None:
-                val = (gk_field.value or "").strip()
-                if not val:
-                    return
-                try:
-                    async with httpx.AsyncClient(timeout=5.0) as client:
-                        await client.post(
-                            f"{base_url}/api/accounts",
-                            json={"funpay_golden_key": val},
-                            headers=headers,
-                        )
-                except Exception:
-                    pass
-                await render_dashboard_stage()
+            if fp_profile is not None and not state.get("funpay_rebind"):
+                is_ok = bool(fp_profile.get("is_active", True))
+                status_dot = ft.Container(
+                    width=10,
+                    height=10,
+                    border_radius=5,
+                    bgcolor=ACCENT_EMERALD if is_ok else ACCENT_ROSE,
+                )
+                status_lbl = ft.Text(
+                    "Активен" if is_ok else "Ключ протух — требуется переавторизация",
+                    size=12,
+                    weight=ft.FontWeight.W_600,
+                    color=ACCENT_EMERALD if is_ok else ACCENT_ROSE,
+                )
+                username_txt = ft.Text(
+                    fp_profile.get("funpay_username") or "—",
+                    size=20,
+                    weight=ft.FontWeight.BOLD,
+                    color=TEXT_PRIMARY,
+                )
+                id_txt = ft.Text(
+                    f"ID: {fp_profile.get('funpay_id') or '—'}",
+                    size=12,
+                    color=TEXT_SECONDARY,
+                )
+                balance_txt = ft.Text(
+                    f"{fp_profile.get('balance', 0.0):.2f} ₽",
+                    size=24,
+                    weight=ft.FontWeight.BOLD,
+                    color=ACCENT_EMERALD,
+                )
+                lots_txt = ft.Text(
+                    str(fp_profile.get("active_lots_count", 0)),
+                    size=24,
+                    weight=ft.FontWeight.BOLD,
+                    color=ACCENT_CYAN,
+                )
+                sync_txt = ft.Text(
+                    f"Последняя синхронизация: {fp_profile.get('last_sync') or '—'}",
+                    size=11,
+                    color=TEXT_MUTED,
+                )
 
-            acc_rows = []
-            for acc in accounts_list:
-                acc_id = acc["id"]
-
-                async def remove_acc(_: ft.ControlEvent, aid: int = acc_id) -> None:
+                async def refresh_funpay(_: ft.ControlEvent) -> None:
                     try:
-                        async with httpx.AsyncClient(timeout=5.0) as client:
-                            await client.delete(
-                                f"{base_url}/api/accounts/{aid}", headers=headers
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            r = await client.get(
+                                f"{base_url}/api/funpay/profile", headers=headers
                             )
+                            if r.status_code == 200:
+                                state["funpay_profile"] = r.json()
                     except Exception:
                         pass
                     await render_dashboard_stage()
 
-                acc_rows.append(
-                    ft.Container(
-                        bgcolor=BG_CARD,
-                        border=ft.Border.all(1, BORDER_SUBTLE),
-                        border_radius=12,
-                        padding=16,
-                        content=ft.Row(
+                async def switch_to_rebind(_: ft.ControlEvent) -> None:
+                    state["funpay_rebind"] = True
+                    await render_dashboard_stage()
+
+                body = ft.Column(
+                    spacing=16,
+                    controls=[
+                        ft.Row(
                             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                             controls=[
-                                ft.Column(
-                                    spacing=2,
+                                ft.Text(
+                                    "Все аккаунты",
+                                    size=22,
+                                    weight=ft.FontWeight.BOLD,
+                                    color=TEXT_PRIMARY,
+                                ),
+                                ft.Row(
+                                    spacing=8,
                                     controls=[
-                                        ft.Text(
-                                            f"Аккаунт #{acc_id} ({acc['golden_key_masked']})",
-                                            size=14,
-                                            weight=ft.FontWeight.W_600,
-                                            color=TEXT_PRIMARY,
+                                        ft.OutlinedButton(
+                                            content="Обновить",
+                                            icon=ft.Icons.REFRESH,
+                                            on_click=refresh_funpay,
+                                            style=ft.ButtonStyle(
+                                                color=TEXT_PRIMARY,
+                                                side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                shape=ft.RoundedRectangleBorder(radius=8),
+                                            ),
                                         ),
-                                        ft.Text(
-                                            f"Статус: {acc['status']}",
-                                            size=12,
-                                            color=ACCENT_EMERALD,
+                                        ft.Button(
+                                            content="+ Подключить аккаунт",
+                                            bgcolor=ACCENT_INDIGO,
+                                            color=TEXT_PRIMARY,
+                                            on_click=switch_to_rebind,
+                                            style=ft.ButtonStyle(
+                                                shape=ft.RoundedRectangleBorder(radius=8),
+                                            ),
                                         ),
                                     ],
                                 ),
-                                ft.OutlinedButton(
-                                    content="Удалить",
-                                    on_click=remove_acc,
-                                    style=ft.ButtonStyle(
-                                        color=ACCENT_ROSE,
-                                        side=ft.BorderSide(1, BORDER_SUBTLE),
-                                        shape=ft.RoundedRectangleBorder(radius=8),
-                                    ),
-                                ),
                             ],
                         ),
-                    )
-                )
-
-            body = ft.Column(
-                spacing=16,
-                controls=[
-                    ft.Text(
-                        "Аккаунты FunPay",
-                        size=22,
-                        weight=ft.FontWeight.BOLD,
-                        color=TEXT_PRIMARY,
-                    ),
-                    ft.Row(
-                        spacing=12,
-                        controls=[
-                            gk_field,
-                            ft.Button(
-                                content="Добавить",
-                                bgcolor=ACCENT_INDIGO,
-                                color=TEXT_PRIMARY,
-                                height=48,
-                                on_click=add_account,
-                                style=ft.ButtonStyle(
-                                    shape=ft.RoundedRectangleBorder(radius=10),
-                                ),
+                        ft.Row(
+                            spacing=12,
+                            controls=[
+                                kpi_card("В работе", "1 из 1" if is_ok else "0 из 1", "Статус воркера", ACCENT_EMERALD if is_ok else ACCENT_ROSE),
+                                kpi_card("Суммарный баланс", f"{fp_profile.get('balance', 0.0):.2f} ₽", "FunPay аккаунт", ACCENT_EMERALD),
+                                kpi_card("Активные лоты", str(fp_profile.get("active_lots_count", 0)), "На площадке", ACCENT_CYAN),
+                            ],
+                        ),
+                        ft.Container(
+                            bgcolor=BG_CARD,
+                            border=ft.Border.all(1, BORDER_SUBTLE),
+                            border_radius=14,
+                            padding=22,
+                            content=ft.Column(
+                                spacing=16,
+                                controls=[
+                                    ft.Row(
+                                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                        controls=[
+                                            ft.Column(spacing=2, controls=[username_txt, id_txt]),
+                                            ft.Row(spacing=8, controls=[status_dot, status_lbl]),
+                                        ],
+                                    ),
+                                    ft.Container(
+                                        bgcolor="#0F291E" if is_ok else "#3B1117",
+                                        border=ft.Border.all(1, "#1C4532" if is_ok else ACCENT_ROSE),
+                                        border_radius=10,
+                                        padding=12,
+                                        content=ft.Text(
+                                            "Подключение к FunPay активно." if is_ok else "Ключ протух — нажмите «+ Подключить аккаунт» для перепривязки.",
+                                            size=12,
+                                            color=ACCENT_EMERALD if is_ok else ACCENT_ROSE,
+                                        ),
+                                    ),
+                                    ft.Row(
+                                        spacing=12,
+                                        controls=[
+                                            ft.Container(
+                                                expand=True,
+                                                bgcolor=BG_ELEVATED,
+                                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                                border_radius=12,
+                                                padding=16,
+                                                content=ft.Column(
+                                                    spacing=4,
+                                                    controls=[
+                                                        ft.Text("Баланс", size=12, color=TEXT_SECONDARY),
+                                                        balance_txt,
+                                                    ],
+                                                ),
+                                            ),
+                                            ft.Container(
+                                                expand=True,
+                                                bgcolor=BG_ELEVATED,
+                                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                                border_radius=12,
+                                                padding=16,
+                                                content=ft.Column(
+                                                    spacing=4,
+                                                    controls=[
+                                                        ft.Text("Активные лоты", size=12, color=TEXT_SECONDARY),
+                                                        lots_txt,
+                                                    ],
+                                                ),
+                                            ),
+                                        ],
+                                    ),
+                                    sync_txt,
+                                ],
                             ),
-                        ],
-                    ),
-                    *(
-                        acc_rows
-                        if acc_rows
-                        else [
-                            ft.Text(
-                                "Подключённых аккаунтов пока нет.",
-                                size=13,
-                                color=TEXT_MUTED,
+                        ),
+                    ],
+                )
+            else:
+                gk_field = ft.TextField(
+                    label="golden_key",
+                    hint_text="Вставьте cookie golden_key из браузера",
+                    password=True,
+                    can_reveal_password=True,
+                    bgcolor=BG_MAIN,
+                    border_color=BORDER_SUBTLE,
+                    focused_border_color=ACCENT_INDIGO,
+                    color=TEXT_PRIMARY,
+                )
+                bind_err = ft.Text("", size=12, color=ACCENT_ROSE, visible=False)
+
+                async def connect_funpay(_: ft.ControlEvent) -> None:
+                    val = (gk_field.value or "").strip()
+                    if not val:
+                        bind_err.value = "Введите golden_key"
+                        bind_err.visible = True
+                        page.update()
+
+                        return
+                    bind_err.visible = False
+                    page.update()
+
+                    try:
+                        async with httpx.AsyncClient(timeout=15.0) as client:
+                            r = await client.post(
+                                f"{base_url}/api/funpay/connect",
+                                json={"golden_key": val},
+                                headers=headers,
                             )
-                        ]
-                    ),
-                ],
-            )
+                            if r.status_code == 200:
+                                state["funpay_profile"] = r.json()
+                                state["funpay_rebind"] = False
+                                await render_dashboard_stage()
+                                return
+                            detail = r.json().get("detail", "Ошибка авторизации FunPay")
+                            bind_err.value = str(detail)
+                    except Exception:
+                        bind_err.value = "Сервер воркера недоступен"
+                    bind_err.visible = True
+                    page.update()
+
+
+                body = ft.Column(
+                    spacing=16,
+                    controls=[
+                        ft.Text(
+                            "Привязка FunPay",
+                            size=22,
+                            weight=ft.FontWeight.BOLD,
+                            color=TEXT_PRIMARY,
+                        ),
+                        ft.Container(
+                            bgcolor=BG_CARD,
+                            border=ft.Border.all(1, BORDER_SUBTLE),
+                            border_radius=14,
+                            padding=22,
+                            content=ft.Column(
+                                spacing=14,
+                                controls=[
+                                    ft.Container(
+                                        bgcolor=BG_ELEVATED,
+                                        border=ft.Border.all(1, BORDER_SUBTLE),
+                                        border_radius=12,
+                                        padding=16,
+                                        content=ft.Column(
+                                            spacing=6,
+                                            controls=[
+                                                ft.Text("Где взять golden_key", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                                ft.Text("1. Войдите в нужный аккаунт на funpay.com.", size=12, color=TEXT_SECONDARY),
+                                                ft.Text("2. Нажмите F12 → Application → Cookies → funpay.com.", size=12, color=TEXT_SECONDARY),
+                                                ft.Text("3. Скопируйте значение golden_key и вставьте ниже.", size=12, color=TEXT_SECONDARY),
+                                                ft.OutlinedButton(
+                                                    content="Открыть FunPay в браузере",
+                                                    icon=ft.Icons.OPEN_IN_NEW,
+                                                    on_click=lambda _: webbrowser.open("https://funpay.com"),
+                                                    style=ft.ButtonStyle(
+                                                        color=ACCENT_CYAN,
+                                                        side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                        shape=ft.RoundedRectangleBorder(radius=8),
+                                                    ),
+                                                ),
+                                            ],
+                                        ),
+                                    ),
+                                    gk_field,
+                                    bind_err,
+                                    ft.Button(
+                                        content="Привязать аккаунт",
+                                        bgcolor=ACCENT_INDIGO,
+                                        color=TEXT_PRIMARY,
+                                        height=46,
+                                        on_click=connect_funpay,
+                                        style=ft.ButtonStyle(
+                                            shape=ft.RoundedRectangleBorder(radius=10),
+                                        ),
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ],
+                )
 
         elif state["nav"] == "settings":
             body = ft.Column(
@@ -1604,29 +1842,206 @@ async def main(page: ft.Page) -> None:
                     ),
                 ],
             )
-        else:
-            title_map = {"orders": "Заказы", "messages": "Сообщения"}
-            body = ft.Column(
-                spacing=12,
-                controls=[
-                    ft.Text(
-                        title_map.get(state["nav"], "Раздел"),
-                        size=22,
-                        weight=ft.FontWeight.BOLD,
-                        color=TEXT_PRIMARY,
+        elif state["nav"] == "orders":
+            orders_list: list[dict] = []
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    o_resp = await client.get(f"{base_url}/api/funpay/orders", headers=headers)
+                    if o_resp.status_code == 200:
+                        orders_list = o_resp.json()
+            except Exception:
+                pass
+
+            order_rows = [
+                ft.Container(
+                    bgcolor=BG_CARD,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    border_radius=12,
+                    padding=14,
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                expand=True,
+                                controls=[
+                                    ft.Text(
+                                        f"#{o.get('id')} • {o.get('description')}",
+                                        size=13,
+                                        weight=ft.FontWeight.W_600,
+                                        color=TEXT_PRIMARY,
+                                    ),
+                                    ft.Text(
+                                        f"Покупатель: {o.get('buyer')} • {o.get('date')}",
+                                        size=11,
+                                        color=TEXT_SECONDARY,
+                                    ),
+                                ],
+                            ),
+                            ft.Column(
+                                horizontal_alignment=ft.CrossAxisAlignment.END,
+                                spacing=2,
+                                controls=[
+                                    ft.Text(
+                                        f"{o.get('price', 0.0):.2f} ₽",
+                                        size=14,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=ACCENT_EMERALD,
+                                    ),
+                                    ft.Text(
+                                        str(o.get("status", "")),
+                                        size=11,
+                                        color=ACCENT_CYAN,
+                                    ),
+                                ],
+                            ),
+                        ],
                     ),
-                    ft.Container(
-                        bgcolor=BG_CARD,
-                        border=ft.Border.all(1, BORDER_SUBTLE),
-                        border_radius=14,
-                        padding=24,
-                        content=ft.Text(
-                            "Подключите аккаунт FunPay во вкладке «Аккаунты», чтобы получать данные в реальном времени.",
-                            size=13,
-                            color=TEXT_SECONDARY,
-                        ),
+                )
+                for o in orders_list
+            ]
+
+            body = ft.Column(
+                spacing=14,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("Заказы", size=22, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
+                            ft.OutlinedButton(
+                                content="Обновить",
+                                icon=ft.Icons.REFRESH,
+                                on_click=lambda _: page.run_task(render_dashboard_stage),
+                                style=ft.ButtonStyle(
+                                    color=TEXT_PRIMARY,
+                                    side=ft.BorderSide(1, BORDER_SUBTLE),
+                                    shape=ft.RoundedRectangleBorder(radius=8),
+                                ),
+                            ),
+                        ],
+                    ),
+                    *(
+                        order_rows
+                        if order_rows
+                        else [
+                            ft.Container(
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=14,
+                                padding=24,
+                                content=ft.Text(
+                                    "Заказов пока нет или аккаунт FunPay не подключён.",
+                                    size=13,
+                                    color=TEXT_SECONDARY,
+                                ),
+                            )
+                        ]
                     ),
                 ],
+            )
+        else:
+            chats_list: list[dict] = []
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    c_resp = await client.get(f"{base_url}/api/funpay/chats", headers=headers)
+                    if c_resp.status_code == 200:
+                        chats_list = c_resp.json()
+            except Exception:
+                pass
+
+            chat_rows = [
+                ft.Container(
+                    bgcolor=BG_CARD,
+                    border=ft.Border.all(1, ACCENT_INDIGO if ch.get("unread") else BORDER_SUBTLE),
+                    border_radius=12,
+                    padding=14,
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                expand=True,
+                                controls=[
+                                    ft.Text(
+                                        ch.get("name") or "Чат",
+                                        size=14,
+                                        weight=ft.FontWeight.W_600,
+                                        color=TEXT_PRIMARY,
+                                    ),
+                                    ft.Text(
+                                        ch.get("last_message") or "",
+                                        size=12,
+                                        color=TEXT_SECONDARY,
+                                    ),
+                                ],
+                            ),
+                            ft.Container(
+                                visible=bool(ch.get("unread")),
+                                bgcolor=ACCENT_INDIGO,
+                                border_radius=10,
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+                                content=ft.Text("Новое", size=10, color=TEXT_PRIMARY),
+                            ),
+                        ],
+                    ),
+                )
+                for ch in chats_list
+            ]
+
+            body = ft.Column(
+                spacing=14,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("Сообщения", size=22, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
+                            ft.OutlinedButton(
+                                content="Обновить",
+                                icon=ft.Icons.REFRESH,
+                                on_click=lambda _: page.run_task(render_dashboard_stage),
+                                style=ft.ButtonStyle(
+                                    color=TEXT_PRIMARY,
+                                    side=ft.BorderSide(1, BORDER_SUBTLE),
+                                    shape=ft.RoundedRectangleBorder(radius=8),
+                                ),
+                            ),
+                        ],
+                    ),
+                    *(
+                        chat_rows
+                        if chat_rows
+                        else [
+                            ft.Container(
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=14,
+                                padding=24,
+                                content=ft.Text(
+                                    "Чатов пока нет или аккаунт FunPay не подключён.",
+                                    size=13,
+                                    color=TEXT_SECONDARY,
+                                ),
+                            )
+                        ]
+                    ),
+                ],
+            )
+
+        if not license_active:
+            body.controls.insert(
+                0,
+                ft.Container(
+                    bgcolor="#3B1117",
+                    border=ft.Border.all(1, ACCENT_ROSE),
+                    border_radius=10,
+                    padding=14,
+                    content=ft.Text(
+                        "Подписка неактивна. Свяжитесь с поддержкой",
+                        size=13,
+                        weight=ft.FontWeight.W_600,
+                        color=ACCENT_ROSE,
+                    ),
+                ),
             )
 
         if dash_error:
@@ -1662,8 +2077,43 @@ async def main(page: ft.Page) -> None:
             )
         )
         page.update()
+        async def listen_funpay_socket() -> None:
+            try:
+                import socketio  # noqa: PLC0415
+            except ImportError:
+                return
 
-    await render_auth_stage()
+            sio_client = socketio.AsyncClient()
+
+            @sio_client.on("funpay_update")
+            @sio_client.on("funpay_profile_update")
+            async def on_funpay_update(data: dict) -> None:
+                state["funpay_profile"] = data
+                if state["stage"] == "dashboard" and state["nav"] == "accounts":
+                    await render_dashboard_stage()
+
+            try:
+                await sio_client.connect(
+                    base_url,
+                    auth={"token": state["token"]} if state["token"] else None,
+                    transports=["websocket"],
+                )
+                await sio_client.wait()
+            except asyncio.CancelledError:
+                await sio_client.disconnect()
+            except Exception:
+                pass
+
+        state["sio_task"] = asyncio.create_task(listen_funpay_socket())
+
+
+    load_session()
+    if state["worker_connected"] and state["token"]:
+        await render_dashboard_stage()
+    elif state["tg_verified"]:
+        await render_worker_stage()
+    else:
+        await render_auth_stage()
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ class PluginManager:
         self.plugins_dir = Path(plugins_dir)
         self.plugins: list[BasePlugin] = []
         self.running_plugins: set[str] = set()
+        self.is_licensed: bool = True
 
     async def _emit_log(self, level: str, plugin_name: str, message: str) -> None:
         log_fn = getattr(logger, level.lower(), logger.info)
@@ -135,6 +136,8 @@ class PluginManager:
         return {"name": plugin.name, "version": plugin.version, "status": "stopped"}
 
     async def dispatch_event(self, data: dict[str, Any]) -> None:
+        if not self.is_licensed:
+            return
         for plugin in self.plugins:
             if plugin.name in self.running_plugins:
                 await self._safe_call(plugin, "on_event", data)
