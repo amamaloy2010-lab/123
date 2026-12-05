@@ -51,6 +51,9 @@ class FunPayProfileResponse(BaseModel):
     rating: str = ""
     reviews_count: int = 0
     avatar_url: str = ""
+    today_revenue: float = 0.0
+    today_orders: int = 0
+    active_orders_count: int = 0
 
 
 def _parse_rating_and_reviews(html: str) -> tuple[str, int]:
@@ -136,12 +139,6 @@ def fetch_funpay_profile_sync(golden_key: str, user_agent: str) -> dict:
     account.get()
 
     balance_rub = float(getattr(account, "total_balance", 0.0) or 0.0)
-    try:
-        bal = account.get_balance()
-        if bal is not None and getattr(bal, "total_rub", None) is not None:
-            balance_rub = float(bal.total_rub)
-    except Exception:
-        pass
 
     rating = ""
     reviews_count = 0
@@ -163,16 +160,52 @@ def fetch_funpay_profile_sync(golden_key: str, user_agent: str) -> dict:
     total_lots_count = len(lots)
     active_lots_count = sum(1 for item in lots if item["active"])
 
+    # Баланс: передаём реальный lot_id пользователя или парсим /account/balance
+    try:
+        lot_id_arg = int(lots[0]["id"]) if lots and str(lots[0]["id"]).isdigit() else 18853876
+        bal = account.get_balance(lot_id_arg)
+        if bal is not None and getattr(bal, "total_rub", None) is not None:
+            balance_rub = float(bal.total_rub)
+    except Exception:
+        try:
+            b_resp = account.method("get", "account/balance", {}, {})
+            b_html = b_resp.text if hasattr(b_resp, "text") else str(b_resp or "")
+            m_bal = re.search(r'class=["\'][^"\']*badge-balance[^"\']*["\'][^>]*>\s*([0-9\s.,]+)', b_html)
+            if m_bal:
+                balance_rub = float(m_bal.group(1).replace(" ", "").replace("\xa0", "").replace(",", "."))
+        except Exception:
+            pass
+
+    # Выручка сегодня и заказы в работе
+    today_revenue = 0.0
+    today_orders = 0
+    active_orders_count = 0
+    try:
+        _, sells = account.get_sells()
+        for s in (sells or [])[:100]:
+            st_name = str(getattr(getattr(s, "status", ""), "name", getattr(s, "status", ""))).upper()
+            if "PAID" in st_name:
+                active_orders_count += 1
+            date_txt = str(getattr(s, "date_text", "") or "").lower()
+            if "сегодня" in date_txt and "REFUND" not in st_name:
+                today_orders += 1
+                today_revenue += float(getattr(s, "price", 0.0) or 0.0)
+    except Exception:
+        pass
+
     return {
         "username": str(getattr(account, "username", "") or ""),
         "id": getattr(account, "id", None),
-        "balance": balance_rub,
+        "balance": round(balance_rub, 2),
         "total_lots_count": total_lots_count,
         "active_lots_count": active_lots_count,
         "global_hidden": global_hidden,
         "rating": rating,
         "reviews_count": reviews_count,
         "avatar_url": avatar_url,
+        "today_revenue": round(today_revenue, 2),
+        "today_orders": today_orders,
+        "active_orders_count": active_orders_count,
         "lots": lots,
     }
 
@@ -239,6 +272,9 @@ async def connect_funpay_account(
         rating=profile["rating"],
         reviews_count=profile["reviews_count"],
         avatar_url=profile["avatar_url"],
+        today_revenue=profile["today_revenue"],
+        today_orders=profile["today_orders"],
+        active_orders_count=profile["active_orders_count"],
     )
 
 
@@ -261,6 +297,9 @@ async def get_funpay_profile(
     rating = ""
     reviews_count = 0
     avatar_url = ""
+    today_revenue = 0.0
+    today_orders = 0
+    active_orders_count = 0
     if acc.is_active:
         try:
             profile = await asyncio.to_thread(
@@ -276,6 +315,9 @@ async def get_funpay_profile(
             rating = profile["rating"]
             reviews_count = profile["reviews_count"]
             avatar_url = profile["avatar_url"]
+            today_revenue = profile["today_revenue"]
+            today_orders = profile["today_orders"]
+            active_orders_count = profile["active_orders_count"]
             await db.commit()
         except Exception:
             pass
@@ -292,6 +334,9 @@ async def get_funpay_profile(
         rating=rating,
         reviews_count=reviews_count,
         avatar_url=avatar_url,
+        today_revenue=today_revenue,
+        today_orders=today_orders,
+        active_orders_count=active_orders_count,
     )
 
 
