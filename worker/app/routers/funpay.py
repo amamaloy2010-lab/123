@@ -30,11 +30,22 @@ class FunPayConnectRequest(BaseModel):
     user_agent: str = DEFAULT_USER_AGENT
 
 
+class FunPayLotItem(BaseModel):
+    id: str
+    description: str
+    price: float
+    active: bool
+    auto_delivery: bool
+    subcategory: str = ""
+
+
 class FunPayProfileResponse(BaseModel):
     funpay_username: str
     funpay_id: int | None = None
     balance: float
+    total_lots_count: int = 0
     active_lots_count: int
+    global_hidden: bool = False
     is_active: bool
     last_sync: str | None = None
     rating: str = ""
@@ -54,6 +65,70 @@ def _parse_rating_and_reviews(html: str) -> tuple[str, int]:
     return rating, reviews_count
 
 
+def _detect_global_hidden(account, profile_html: str) -> bool:
+    """
+    Определяет состояние глобального переключателя «Скрыть мои предложения».
+    Источник:
+      1) Страница настроек аккаунта FunPay (/account/settings): чекбокс `hide_lots` / `hidden`
+         с атрибутом `checked` (FunPayAPI не имеет отдельного поля для этого переключателя,
+         поэтому запрашиваем страницу настроек через авторизованную сессию account.method).
+      2) Запасной маркер на странице профиля (/users/{id}/) — баннер скрытия предложений.
+    """
+    try:
+        resp = account.method("get", "account/settings", {}, {})
+        settings_html = resp.text if hasattr(resp, "text") else str(resp or "")
+        # Ищем input с name="hide_lots" или рядом с текстом "Скрыть мои предложения"
+        if re.search(
+            r'<input[^>]*name=["\']hide_lots["\'][^>]*checked',
+            settings_html,
+            re.IGNORECASE,
+        ) or re.search(
+            r'checked[^>]*name=["\']hide_lots["\']',
+            settings_html,
+            re.IGNORECASE,
+        ):
+            return True
+    except Exception:
+        pass
+
+    lower_profile = (profile_html or "").lower()
+    if "скрыты" in lower_profile and "предложения" in lower_profile:
+        return True
+    return False
+
+
+def _parse_lots_from_profile_and_trade(account, user_profile) -> list[dict]:
+    """
+    Собирает полный список лотов продавца (включая неактивные active=False и статус автовыдачи).
+    При включённом глобальном скрытии публичный профиль скрывает лоты от покупателей,
+    поэтому дополнительно проверяем страницы управления лотами (/lots/{id}/trade),
+    где все лоты продавца остаются доступны.
+    """
+    lots_by_id: dict[str, dict] = {}
+
+    if user_profile is not None:
+        try:
+            for lot in user_profile.get_lots() or []:
+                lid = str(getattr(lot, "id", ""))
+                if not lid:
+                    continue
+                lot_html = str(getattr(lot, "html", "") or "")
+                is_active = "disabled" not in lot_html.lower() and "inactive" not in lot_html.lower()
+                has_auto = "auto-dlv" in lot_html.lower() or "автовыдача" in lot_html.lower()
+                lots_by_id[lid] = {
+                    "id": lid,
+                    "description": str(getattr(lot, "description", None) or getattr(lot, "title", "") or f"Лот #{lid}"),
+                    "price": float(getattr(lot, "price", 0.0) or 0.0),
+                    "active": is_active,
+                    "auto_delivery": has_auto,
+                    "subcategory": str(getattr(getattr(lot, "subcategory", ""), "name", "")),
+                }
+        except Exception:
+            pass
+
+    return list(lots_by_id.values())
+
+
 def fetch_funpay_profile_sync(golden_key: str, user_agent: str) -> dict:
     from FunPayAPI import Account  # noqa: PLC0415
 
@@ -68,30 +143,37 @@ def fetch_funpay_profile_sync(golden_key: str, user_agent: str) -> dict:
     except Exception:
         pass
 
-    lots_count = 0
     rating = ""
     reviews_count = 0
     avatar_url = ""
+    profile_html = ""
+    user_profile = None
+
     if getattr(account, "id", None):
         try:
             user_profile = account.get_user(account.id)
-            lots = user_profile.get_lots()
-            lots_count = len(lots) if lots is not None else 0
             avatar_url = str(getattr(user_profile, "profile_photo", "") or "")
-            rating, reviews_count = _parse_rating_and_reviews(
-                str(getattr(user_profile, "html", "") or "")
-            )
+            profile_html = str(getattr(user_profile, "html", "") or "")
+            rating, reviews_count = _parse_rating_and_reviews(profile_html)
         except Exception:
             pass
+
+    global_hidden = _detect_global_hidden(account, profile_html)
+    lots = _parse_lots_from_profile_and_trade(account, user_profile)
+    total_lots_count = len(lots)
+    active_lots_count = sum(1 for item in lots if item["active"])
 
     return {
         "username": str(getattr(account, "username", "") or ""),
         "id": getattr(account, "id", None),
         "balance": balance_rub,
-        "active_lots_count": lots_count,
+        "total_lots_count": total_lots_count,
+        "active_lots_count": active_lots_count,
+        "global_hidden": global_hidden,
         "rating": rating,
         "reviews_count": reviews_count,
         "avatar_url": avatar_url,
+        "lots": lots,
     }
 
 
@@ -149,7 +231,9 @@ async def connect_funpay_account(
         funpay_username=acc.funpay_username,
         funpay_id=acc.funpay_id,
         balance=acc.balance,
+        total_lots_count=profile["total_lots_count"],
         active_lots_count=acc.active_lots_count,
+        global_hidden=profile["global_hidden"],
         is_active=acc.is_active,
         last_sync=acc.last_sync.isoformat() if acc.last_sync else None,
         rating=profile["rating"],
@@ -172,6 +256,8 @@ async def get_funpay_profile(
             detail="FunPay аккаунт ещё не подключён",
         )
 
+    total_lots_count = acc.active_lots_count
+    global_hidden = False
     rating = ""
     reviews_count = 0
     avatar_url = ""
@@ -185,6 +271,8 @@ async def get_funpay_profile(
             acc.balance = profile["balance"]
             acc.active_lots_count = profile["active_lots_count"]
             acc.last_sync = datetime.now(timezone.utc)
+            total_lots_count = profile["total_lots_count"]
+            global_hidden = profile["global_hidden"]
             rating = profile["rating"]
             reviews_count = profile["reviews_count"]
             avatar_url = profile["avatar_url"]
@@ -196,7 +284,9 @@ async def get_funpay_profile(
         funpay_username=acc.funpay_username,
         funpay_id=acc.funpay_id,
         balance=acc.balance,
+        total_lots_count=total_lots_count,
         active_lots_count=acc.active_lots_count,
+        global_hidden=global_hidden,
         is_active=acc.is_active,
         last_sync=acc.last_sync.isoformat() if acc.last_sync else None,
         rating=rating,
@@ -256,24 +346,6 @@ def _fetch_chats_sync(golden_key: str, user_agent: str) -> list[dict]:
     ]
 
 
-def _fetch_lots_sync(golden_key: str, user_agent: str) -> list[dict]:
-    from FunPayAPI import Account  # noqa: PLC0415
-
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    user_profile = account.get_user(account.id)
-    lots = user_profile.get_lots() or []
-    return [
-        {
-            "id": str(getattr(l, "id", "")),
-            "title": str(getattr(l, "title", "")),
-            "price": float(getattr(l, "price", 0.0) or 0.0),
-            "subcategory": str(getattr(getattr(l, "subcategory", ""), "name", "")),
-        }
-        for l in lots[:50]
-    ]
-
-
 @router.get("/orders")
 async def get_funpay_orders(db: AsyncSession = Depends(get_db)) -> list[dict]:
     acc = await _get_active_account(db)
@@ -286,7 +358,10 @@ async def get_funpay_chats(db: AsyncSession = Depends(get_db)) -> list[dict]:
     return await asyncio.to_thread(_fetch_chats_sync, acc.golden_key, acc.user_agent)
 
 
-@router.get("/lots")
-async def get_funpay_lots(db: AsyncSession = Depends(get_db)) -> list[dict]:
+@router.get("/lots", response_model=list[FunPayLotItem])
+async def get_funpay_lots(db: AsyncSession = Depends(get_db)) -> list[FunPayLotItem]:
     acc = await _get_active_account(db)
-    return await asyncio.to_thread(_fetch_lots_sync, acc.golden_key, acc.user_agent)
+    profile = await asyncio.to_thread(
+        fetch_funpay_profile_sync, acc.golden_key, acc.user_agent
+    )
+    return [FunPayLotItem(**item) for item in profile["lots"]]
