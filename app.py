@@ -56,6 +56,10 @@ async def main(page: ft.Page) -> None:
         "sync_task": None,
         "funpay_profile": None,
         "funpay_rebind": False,
+        "selected_chat_id": None,
+        "stats_period": "week",
+        "stats_data": None,
+        "live_logs": [],
     }
 
     def cancel_tasks() -> None:
@@ -1113,8 +1117,10 @@ async def main(page: ft.Page) -> None:
         def build_sidebar() -> ft.Container:
             nav_items = [
                 ("home", "Главная", ft.Icons.DASHBOARD),
+                ("messages", "Чаты", ft.Icons.CHAT_BUBBLE_OUTLINE),
+                ("lots", "Лоты", ft.Icons.INVENTORY_2_OUTLINED),
                 ("orders", "Заказы", ft.Icons.RECEIPT_LONG),
-                ("messages", "Сообщения", ft.Icons.CHAT_BUBBLE_OUTLINE),
+                ("stats", "Статистика", ft.Icons.BAR_CHART),
                 ("plugins", "Плагины", ft.Icons.EXTENSION),
                 ("accounts", "Аккаунты", ft.Icons.PERSON_OUTLINE),
                 ("settings", "Настройки", ft.Icons.SETTINGS_OUTLINED),
@@ -1440,6 +1446,32 @@ async def main(page: ft.Page) -> None:
             )
 
         elif state["nav"] == "plugins":
+            zip_path_field = ft.TextField(
+                label="Путь к .zip плагину",
+                hint_text=r"C:\path\to\my_plugin.zip",
+                bgcolor=BG_MAIN,
+                border_color=BORDER_SUBTLE,
+                focused_border_color=ACCENT_INDIGO,
+                color=TEXT_PRIMARY,
+                expand=True,
+            )
+
+            async def upload_zip(_: ft.ControlEvent) -> None:
+                p = (zip_path_field.value or "").strip().strip('"')
+                if not p or not os.path.isfile(p):
+                    return
+                try:
+                    async with httpx.AsyncClient(timeout=20.0) as client:
+                        with open(p, "rb") as fh:
+                            await client.post(
+                                f"{base_url}/api/plugins/upload",
+                                files={"file": (os.path.basename(p), fh, "application/zip")},
+                                headers=headers,
+                            )
+                except Exception:
+                    pass
+                await render_dashboard_stage()
+
             plugin_rows = []
             for item in plugins_list:
                 is_running = item.get("status") == "running"
@@ -1454,6 +1486,16 @@ async def main(page: ft.Page) -> None:
                             await client.post(
                                 f"{base_url}/api/plugins/{name}/{action}",
                                 headers=headers,
+                            )
+                    except Exception:
+                        pass
+                    await render_dashboard_stage()
+
+                async def on_delete_plugin(_: ft.ControlEvent, name: str = p_name) -> None:
+                    try:
+                        async with httpx.AsyncClient(timeout=5.0) as client:
+                            await client.delete(
+                                f"{base_url}/api/plugins/{name}", headers=headers
                             )
                     except Exception:
                         pass
@@ -1484,20 +1526,50 @@ async def main(page: ft.Page) -> None:
                                         ),
                                     ],
                                 ),
-                                ft.Button(
-                                    content="Остановить" if is_running else "Запустить",
-                                    icon=ft.Icons.STOP if is_running else ft.Icons.PLAY_ARROW,
-                                    bgcolor=ACCENT_ROSE if is_running else ACCENT_EMERALD,
-                                    color=TEXT_PRIMARY,
-                                    on_click=on_plugin_btn,
-                                    style=ft.ButtonStyle(
-                                        shape=ft.RoundedRectangleBorder(radius=8),
-                                    ),
+                                ft.Row(
+                                    spacing=8,
+                                    controls=[
+                                        ft.Button(
+                                            content="Остановить" if is_running else "Запустить",
+                                            icon=ft.Icons.STOP if is_running else ft.Icons.PLAY_ARROW,
+                                            bgcolor=ACCENT_ROSE if is_running else ACCENT_EMERALD,
+                                            color=TEXT_PRIMARY,
+                                            on_click=on_plugin_btn,
+                                            style=ft.ButtonStyle(
+                                                shape=ft.RoundedRectangleBorder(radius=8),
+                                            ),
+                                        ),
+                                        ft.OutlinedButton(
+                                            content="Удалить",
+                                            on_click=on_delete_plugin,
+                                            style=ft.ButtonStyle(
+                                                color=ACCENT_ROSE,
+                                                side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                shape=ft.RoundedRectangleBorder(radius=8),
+                                            ),
+                                        ),
+                                    ],
                                 ),
                             ],
                         ),
                     )
                 )
+
+            logs_view = ft.Container(
+                bgcolor="#07090E",
+                border=ft.Border.all(1, BORDER_SUBTLE),
+                border_radius=12,
+                padding=14,
+                height=180,
+                content=ft.Column(
+                    scroll=ft.ScrollMode.AUTO,
+                    spacing=4,
+                    controls=[
+                        ft.Text(line, size=11, font_family="monospace", color=TEXT_SECONDARY)
+                        for line in (state.get("live_logs") or ["Ожидание логов плагинов..."])[-40:]
+                    ],
+                ),
+            )
 
             body = ft.Column(
                 spacing=14,
@@ -1508,17 +1580,23 @@ async def main(page: ft.Page) -> None:
                         weight=ft.FontWeight.BOLD,
                         color=TEXT_PRIMARY,
                     ),
-                    *(
-                        plugin_rows
-                        if plugin_rows
-                        else [
-                            ft.Text(
-                                "Плагины не найдены в папке /plugins воркера.",
-                                size=13,
-                                color=TEXT_MUTED,
-                            )
-                        ]
+                    ft.Row(
+                        spacing=10,
+                        controls=[
+                            zip_path_field,
+                            ft.Button(
+                                content="Загрузить .zip",
+                                bgcolor=ACCENT_INDIGO,
+                                color=TEXT_PRIMARY,
+                                height=48,
+                                on_click=upload_zip,
+                                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                            ),
+                        ],
                     ),
+                    *plugin_rows,
+                    ft.Text("Логи плагинов (Live)", size=14, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                    logs_view,
                 ],
             )
 
@@ -1788,8 +1866,32 @@ async def main(page: ft.Page) -> None:
                                             spacing=2,
                                             expand=True,
                                             controls=[
-                                                ft.Text(l.get("title") or "Лот", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
-                                                ft.Text(l.get("subcategory") or f"ID: {l.get('id')}", size=11, color=TEXT_MUTED),
+                                                ft.Text(
+                                                    f"#{l.get('id')} • {l.get('description') or l.get('title') or 'Лот'}",
+                                                    size=13,
+                                                    weight=ft.FontWeight.W_600,
+                                                    color=TEXT_PRIMARY,
+                                                ),
+                                                ft.Row(
+                                                    spacing=8,
+                                                    controls=[
+                                                        ft.Text(
+                                                            l.get("subcategory") or "FunPay",
+                                                            size=11,
+                                                            color=TEXT_MUTED,
+                                                        ),
+                                                        ft.Text(
+                                                            "Активен" if l.get("active", True) else "Неактивен",
+                                                            size=11,
+                                                            color=ACCENT_EMERALD if l.get("active", True) else ACCENT_ROSE,
+                                                        ),
+                                                        ft.Text(
+                                                            "Автовыдача" if l.get("auto_delivery") else "Ручная",
+                                                            size=11,
+                                                            color=ACCENT_CYAN if l.get("auto_delivery") else TEXT_MUTED,
+                                                        ),
+                                                    ],
+                                                ),
                                             ],
                                         ),
                                         ft.Text(f"{l.get('price', 0.0):.2f} ₽", size=14, weight=ft.FontWeight.BOLD, color=ACCENT_EMERALD),
@@ -1965,10 +2067,35 @@ async def main(page: ft.Page) -> None:
                                             spacing=0,
                                             controls=[
                                                 metric_cell("Баланс", f"{fp_profile.get('balance', 0.0):.2f} ₽", ACCENT_EMERALD),
-                                                metric_cell("Активные лоты", str(fp_profile.get("active_lots_count", 0)), ACCENT_CYAN),
+                                                metric_cell(
+                                                    "Лоты (всего / акт.)",
+                                                    f"{fp_profile.get('total_lots_count', fp_profile.get('active_lots_count', 0))} / {fp_profile.get('active_lots_count', 0)}",
+                                                    ACCENT_CYAN,
+                                                ),
                                                 metric_cell("Рейтинг", fp_profile.get("rating") or "—", ACCENT_AMBER),
                                                 metric_cell("Отзывы", str(fp_profile.get("reviews_count", 0)), TEXT_PRIMARY),
                                             ],
+                                        ),
+                                    ),
+                                    ft.Container(
+                                        bgcolor="#2B1D0E" if fp_profile.get("global_hidden") else "#0F291E",
+                                        border=ft.Border.all(
+                                            1, ACCENT_AMBER if fp_profile.get("global_hidden") else "#1C4532"
+                                        ),
+                                        border_radius=10,
+                                        padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+                                        content=ft.Text(
+                                            (
+                                                f"Всего лотов: {fp_profile.get('total_lots_count', fp_profile.get('active_lots_count', 0))}, "
+                                                f"из них активных: {fp_profile.get('active_lots_count', 0)}. "
+                                                "Текущий статус аккаунта: глобальное скрытие (покупатели не могут найти)"
+                                                if fp_profile.get("global_hidden")
+                                                else f"Всего лотов: {fp_profile.get('total_lots_count', fp_profile.get('active_lots_count', 0))}, "
+                                                f"из них активных: {fp_profile.get('active_lots_count', 0)}. "
+                                                "Текущий статус аккаунта: предложения видны покупателям"
+                                            ),
+                                            size=12,
+                                            color=ACCENT_AMBER if fp_profile.get("global_hidden") else ACCENT_EMERALD,
                                         ),
                                     ),
                                 ],
@@ -2139,64 +2266,375 @@ async def main(page: ft.Page) -> None:
                     ),
                 ],
             )
-        elif state["nav"] == "orders":
-            orders_list: list[dict] = []
+        elif state["nav"] == "lots":
+            lots_payload: dict = {"total_lots_count": 0, "active_lots_count": 0, "global_hidden": False, "lots": []}
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    o_resp = await client.get(f"{base_url}/api/funpay/orders", headers=headers)
-                    if o_resp.status_code == 200:
-                        orders_list = o_resp.json()
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    lr = await client.get(f"{base_url}/api/lots", headers=headers)
+                    if lr.status_code == 200:
+                        lots_payload = lr.json()
             except Exception:
                 pass
 
-            order_rows = [
-                ft.Container(
-                    bgcolor=BG_CARD,
-                    border=ft.Border.all(1, BORDER_SUBTLE),
-                    border_radius=12,
-                    padding=14,
-                    content=ft.Row(
+            async def toggle_global_hide(e: ft.ControlEvent) -> None:
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        await client.post(
+                            f"{base_url}/api/lots/global-hide",
+                            json={"hidden": bool(e.control.value)},
+                            headers=headers,
+                        )
+                except Exception:
+                    pass
+                await render_dashboard_stage()
+
+            async def raise_all_lots(_: ft.ControlEvent) -> None:
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        await client.post(f"{base_url}/api/lots/raise", json={}, headers=headers)
+                except Exception:
+                    pass
+                await render_dashboard_stage()
+
+            lot_rows = []
+            for lot in lots_payload.get("lots", []):
+                lid = int(lot["id"])
+                is_act = bool(lot.get("active", True))
+                price_field = ft.TextField(
+                    value=str(lot.get("price", 0.0)),
+                    width=95,
+                    height=38,
+                    bgcolor=BG_MAIN,
+                    border_color=BORDER_SUBTLE,
+                    color=TEXT_PRIMARY,
+                    text_size=12,
+                )
+
+                async def on_lot_toggle(e: ft.ControlEvent, lot_id: int = lid) -> None:
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            await client.post(
+                                f"{base_url}/api/lots/{lot_id}/toggle",
+                                json={"active": bool(e.control.value)},
+                                headers=headers,
+                            )
+                    except Exception:
+                        pass
+                    await render_dashboard_stage()
+
+                async def on_save_price(_: ft.ControlEvent, lot_id: int = lid, pf: ft.TextField = price_field) -> None:
+                    try:
+                        val = float((pf.value or "0").replace(",", "."))
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            await client.patch(
+                                f"{base_url}/api/lots/{lot_id}/price",
+                                json={"price": val},
+                                headers=headers,
+                            )
+                    except Exception:
+                        pass
+                    await render_dashboard_stage()
+
+                lot_rows.append(
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=12,
+                        padding=14,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Column(
+                                    spacing=3,
+                                    expand=True,
+                                    controls=[
+                                        ft.Text(
+                                            f"#{lid} • {lot.get('description') or 'Лот'}",
+                                            size=13,
+                                            weight=ft.FontWeight.W_600,
+                                            color=TEXT_PRIMARY,
+                                        ),
+                                        ft.Row(
+                                            spacing=8,
+                                            controls=[
+                                                ft.Text(lot.get("subcategory") or "FunPay", size=11, color=TEXT_MUTED),
+                                                ft.Text(
+                                                    "Автовыдача" if lot.get("auto_delivery") else "Ручная",
+                                                    size=11,
+                                                    color=ACCENT_CYAN if lot.get("auto_delivery") else TEXT_MUTED,
+                                                ),
+                                            ],
+                                        ),
+                                    ],
+                                ),
+                                ft.Row(
+                                    spacing=8,
+                                    controls=[
+                                        price_field,
+                                        ft.OutlinedButton(
+                                            content="₽",
+                                            on_click=on_save_price,
+                                            style=ft.ButtonStyle(
+                                                color=ACCENT_EMERALD,
+                                                side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                shape=ft.RoundedRectangleBorder(radius=8),
+                                            ),
+                                        ),
+                                        ft.Switch(
+                                            value=is_act,
+                                            active_color=TEXT_PRIMARY,
+                                            active_track_color=ACCENT_EMERALD,
+                                            on_change=on_lot_toggle,
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    )
+                )
+
+            body = ft.Column(
+                spacing=14,
+                controls=[
+                    ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
                             ft.Column(
                                 spacing=2,
-                                expand=True,
                                 controls=[
+                                    ft.Text("Лоты", size=22, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
                                     ft.Text(
-                                        f"#{o.get('id')} • {o.get('description')}",
-                                        size=13,
-                                        weight=ft.FontWeight.W_600,
-                                        color=TEXT_PRIMARY,
-                                    ),
-                                    ft.Text(
-                                        f"Покупатель: {o.get('buyer')} • {o.get('date')}",
-                                        size=11,
+                                        f"Всего: {lots_payload.get('total_lots_count', 0)} • Активных: {lots_payload.get('active_lots_count', 0)}",
+                                        size=12,
                                         color=TEXT_SECONDARY,
                                     ),
                                 ],
                             ),
-                            ft.Column(
-                                horizontal_alignment=ft.CrossAxisAlignment.END,
-                                spacing=2,
+                            ft.Row(
+                                spacing=12,
                                 controls=[
-                                    ft.Text(
-                                        f"{o.get('price', 0.0):.2f} ₽",
-                                        size=14,
-                                        weight=ft.FontWeight.BOLD,
-                                        color=ACCENT_EMERALD,
+                                    ft.Row(
+                                        spacing=6,
+                                        controls=[
+                                            ft.Text("Скрыть все", size=12, color=TEXT_SECONDARY),
+                                            ft.Switch(
+                                                value=bool(lots_payload.get("global_hidden")),
+                                                active_color=TEXT_PRIMARY,
+                                                active_track_color=ACCENT_AMBER,
+                                                on_change=toggle_global_hide,
+                                            ),
+                                        ],
                                     ),
-                                    ft.Text(
-                                        str(o.get("status", "")),
-                                        size=11,
-                                        color=ACCENT_CYAN,
+                                    ft.Button(
+                                        content="Поднять все",
+                                        icon=ft.Icons.ARROW_UPWARD,
+                                        bgcolor=ACCENT_INDIGO,
+                                        color=TEXT_PRIMARY,
+                                        on_click=raise_all_lots,
+                                        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
                                     ),
                                 ],
                             ),
                         ],
                     ),
+                    *(lot_rows or [ft.Text("Лоты не найдены или FunPay не подключён.", size=13, color=TEXT_MUTED)]),
+                ],
+            )
+        elif state["nav"] == "stats":
+            period = state.get("stats_period", "week")
+            stats_data = state.get("stats_data") or {}
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    sr = await client.get(f"{base_url}/api/stats/summary", params={"period": period}, headers=headers)
+                    if sr.status_code == 200:
+                        stats_data = sr.json()
+                        state["stats_data"] = stats_data
+            except Exception:
+                pass
+
+            chart_rows = stats_data.get("revenue_chart", [])
+            max_rev = max([float(c.get("revenue", 0.0)) for c in chart_rows] + [1.0])
+
+            def period_btn(p_key: str, lbl: str) -> ft.Button:
+                act = period == p_key
+
+                async def set_p(_: ft.ControlEvent) -> None:
+                    state["stats_period"] = p_key
+                    await render_dashboard_stage()
+
+                return ft.Button(
+                    content=lbl,
+                    bgcolor=ACCENT_INDIGO if act else BG_ELEVATED,
+                    color=TEXT_PRIMARY if act else TEXT_SECONDARY,
+                    on_click=set_p,
+                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
                 )
-                for o in orders_list
+
+            bars = ft.Row(
+                alignment=ft.MainAxisAlignment.START,
+                vertical_alignment=ft.CrossAxisAlignment.END,
+                spacing=12,
+                controls=[
+                    ft.Column(
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=4,
+                        controls=[
+                            ft.Text(f"{c['revenue']:.0f}₽", size=10, color=ACCENT_EMERALD),
+                            ft.Container(
+                                width=34,
+                                height=max(8, int((float(c["revenue"]) / max_rev) * 120)),
+                                bgcolor=ACCENT_INDIGO,
+                                border_radius=6,
+                            ),
+                            ft.Text(c["date"][5:], size=10, color=TEXT_MUTED),
+                        ],
+                    )
+                    for c in chart_rows[-14:]
+                ]
+                or [ft.Text("Нет продаж за выбранный период.", size=12, color=TEXT_MUTED)],
+            )
+
+            top_rows = [
+                ft.Container(
+                    bgcolor=BG_ELEVATED,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    border_radius=10,
+                    padding=12,
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text(tp["title"], size=13, color=TEXT_PRIMARY, expand=True),
+                            ft.Text(f"{tp['count']} шт. • {tp['revenue']:.2f} ₽", size=13, weight=ft.FontWeight.W_600, color=ACCENT_EMERALD),
+                        ],
+                    ),
+                )
+                for tp in stats_data.get("top_products", [])
             ]
+
+            body = ft.Column(
+                spacing=16,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("Статистика", size=22, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
+                            ft.Row(spacing=8, controls=[period_btn("day", "День"), period_btn("week", "Неделя"), period_btn("month", "Месяц")]),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=12,
+                        controls=[
+                            kpi_card("Выручка", f"{stats_data.get('total_revenue', 0.0):.2f} ₽", f"За {period}", ACCENT_EMERALD),
+                            kpi_card("Заказы", str(stats_data.get("total_orders", 0)), "Успешных продаж", ACCENT_CYAN),
+                            kpi_card("Средний чек", f"{stats_data.get('average_check', 0.0):.2f} ₽", "На заказ", ACCENT_AMBER),
+                        ],
+                    ),
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=14,
+                        padding=18,
+                        content=ft.Column(
+                            spacing=12,
+                            controls=[
+                                ft.Text("График выручки", size=15, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                bars,
+                            ],
+                        ),
+                    ),
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=14,
+                        padding=18,
+                        content=ft.Column(
+                            spacing=10,
+                            controls=[
+                                ft.Text("Топ товаров", size=15, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                *(top_rows or [ft.Text("Пока нет данных.", size=12, color=TEXT_MUTED)]),
+                            ],
+                        ),
+                    ),
+                ],
+            )
+        elif state["nav"] == "orders":
+            orders_list: list[dict] = []
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    o_resp = await client.get(f"{base_url}/api/orders", headers=headers)
+                    if o_resp.status_code == 200:
+                        orders_list = o_resp.json()
+            except Exception:
+                pass
+
+            order_rows = []
+            for o in orders_list:
+                oid = str(o.get("order_id") or o.get("id") or "")
+
+                async def on_confirm_order(_: ft.ControlEvent, order_id: str = oid) -> None:
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            await client.post(
+                                f"{base_url}/api/orders/{order_id}/status",
+                                json={"action": "confirm"},
+                                headers=headers,
+                            )
+                    except Exception:
+                        pass
+                    await render_dashboard_stage()
+
+                order_rows.append(
+                    ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=12,
+                        padding=14,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Column(
+                                    spacing=2,
+                                    expand=True,
+                                    controls=[
+                                        ft.Text(
+                                            f"#{oid} • {o.get('description')}",
+                                            size=13,
+                                            weight=ft.FontWeight.W_600,
+                                            color=TEXT_PRIMARY,
+                                        ),
+                                        ft.Text(
+                                            f"Покупатель: {o.get('buyer')} • {o.get('date')}",
+                                            size=11,
+                                            color=TEXT_SECONDARY,
+                                        ),
+                                    ],
+                                ),
+                                ft.Row(
+                                    spacing=10,
+                                    controls=[
+                                        ft.Column(
+                                            horizontal_alignment=ft.CrossAxisAlignment.END,
+                                            spacing=2,
+                                            controls=[
+                                                ft.Text(f"{o.get('price', 0.0):.2f} ₽", size=14, weight=ft.FontWeight.BOLD, color=ACCENT_EMERALD),
+                                                ft.Text(str(o.get("status", "")), size=11, color=ACCENT_CYAN),
+                                            ],
+                                        ),
+                                        ft.OutlinedButton(
+                                            content="Подтвердить",
+                                            on_click=on_confirm_order,
+                                            style=ft.ButtonStyle(
+                                                color=TEXT_PRIMARY,
+                                                side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                shape=ft.RoundedRectangleBorder(radius=8),
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    )
+                )
 
             body = ft.Column(
                 spacing=14,
@@ -2217,109 +2655,162 @@ async def main(page: ft.Page) -> None:
                             ),
                         ],
                     ),
-                    *(
-                        order_rows
-                        if order_rows
-                        else [
-                            ft.Container(
-                                bgcolor=BG_CARD,
-                                border=ft.Border.all(1, BORDER_SUBTLE),
-                                border_radius=14,
-                                padding=24,
-                                content=ft.Text(
-                                    "Заказов пока нет или аккаунт FunPay не подключён.",
-                                    size=13,
-                                    color=TEXT_SECONDARY,
-                                ),
-                            )
-                        ]
-                    ),
+                    *(order_rows or [ft.Text("Заказов пока нет или FunPay не подключён.", size=13, color=TEXT_SECONDARY)]),
                 ],
             )
         else:
             chats_list: list[dict] = []
+            chat_messages: list[dict] = []
             try:
                 async with httpx.AsyncClient(timeout=10.0) as client:
-                    c_resp = await client.get(f"{base_url}/api/funpay/chats", headers=headers)
+                    c_resp = await client.get(f"{base_url}/api/chats", headers=headers)
                     if c_resp.status_code == 200:
                         chats_list = c_resp.json()
+                    if state.get("selected_chat_id") is None and chats_list:
+                        state["selected_chat_id"] = chats_list[0]["chat_id"]
+                    if state.get("selected_chat_id") is not None:
+                        m_resp = await client.get(
+                            f"{base_url}/api/chats/{state['selected_chat_id']}/messages",
+                            headers=headers,
+                        )
+                        if m_resp.status_code == 200:
+                            chat_messages = m_resp.json()
             except Exception:
                 pass
 
-            chat_rows = [
+            msg_input = ft.TextField(
+                hint_text="Написать сообщение...",
+                bgcolor=BG_MAIN,
+                border_color=BORDER_SUBTLE,
+                focused_border_color=ACCENT_INDIGO,
+                color=TEXT_PRIMARY,
+                expand=True,
+            )
+
+            async def send_msg(_: ft.ControlEvent) -> None:
+                cid = state.get("selected_chat_id")
+                txt = (msg_input.value or "").strip()
+                if not cid or not txt:
+                    return
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        await client.post(
+                            f"{base_url}/api/chats/{cid}/send",
+                            json={"text": txt},
+                            headers=headers,
+                        )
+                except Exception:
+                    pass
+                await render_dashboard_stage()
+
+            dialog_cards = []
+            for ch in chats_list:
+                cid = ch["chat_id"]
+                is_sel = state.get("selected_chat_id") == cid
+
+                async def select_chat(_: ft.ControlEvent, target_cid: int = cid) -> None:
+                    state["selected_chat_id"] = target_cid
+                    await render_dashboard_stage()
+
+                dialog_cards.append(
+                    ft.Container(
+                        bgcolor=BG_ELEVATED if is_sel else BG_CARD,
+                        border=ft.Border.all(1, ACCENT_INDIGO if is_sel else BORDER_SUBTLE),
+                        border_radius=10,
+                        padding=12,
+                        on_click=select_chat,
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Column(
+                                    spacing=2,
+                                    expand=True,
+                                    controls=[
+                                        ft.Text(ch.get("name") or "Чат", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                        ft.Text((ch.get("last_message") or "")[:40], size=11, color=TEXT_MUTED),
+                                    ],
+                                ),
+                                ft.Container(
+                                    visible=bool(ch.get("unread")),
+                                    width=8,
+                                    height=8,
+                                    border_radius=4,
+                                    bgcolor=ACCENT_INDIGO,
+                                ),
+                            ],
+                        ),
+                    )
+                )
+
+            msg_bubbles = [
                 ft.Container(
-                    bgcolor=BG_CARD,
-                    border=ft.Border.all(1, ACCENT_INDIGO if ch.get("unread") else BORDER_SUBTLE),
-                    border_radius=12,
-                    padding=14,
-                    content=ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    bgcolor=BG_ELEVATED if m.get("by_bot") else BG_CARD,
+                    border=ft.Border.all(1, ACCENT_INDIGO if m.get("by_bot") else BORDER_SUBTLE),
+                    border_radius=10,
+                    padding=10,
+                    content=ft.Column(
+                        spacing=2,
                         controls=[
-                            ft.Column(
-                                spacing=2,
-                                expand=True,
-                                controls=[
-                                    ft.Text(
-                                        ch.get("name") or "Чат",
-                                        size=14,
-                                        weight=ft.FontWeight.W_600,
-                                        color=TEXT_PRIMARY,
-                                    ),
-                                    ft.Text(
-                                        ch.get("last_message") or "",
-                                        size=12,
-                                        color=TEXT_SECONDARY,
-                                    ),
-                                ],
-                            ),
-                            ft.Container(
-                                visible=bool(ch.get("unread")),
-                                bgcolor=ACCENT_INDIGO,
-                                border_radius=10,
-                                padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-                                content=ft.Text("Новое", size=10, color=TEXT_PRIMARY),
-                            ),
+                            ft.Text(m.get("author") or "Пользователь", size=11, weight=ft.FontWeight.W_600, color=ACCENT_CYAN if m.get("by_bot") else TEXT_SECONDARY),
+                            ft.Text(m.get("text") or "", size=13, color=TEXT_PRIMARY),
                         ],
                     ),
                 )
-                for ch in chats_list
+                for m in chat_messages[-30:]
             ]
 
             body = ft.Column(
                 spacing=14,
                 controls=[
+                    ft.Text("Чаты", size=22, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
                     ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        spacing=14,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
                         controls=[
-                            ft.Text("Сообщения", size=22, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
-                            ft.OutlinedButton(
-                                content="Обновить",
-                                icon=ft.Icons.REFRESH,
-                                on_click=lambda _: page.run_task(render_dashboard_stage),
-                                style=ft.ButtonStyle(
-                                    color=TEXT_PRIMARY,
-                                    side=ft.BorderSide(1, BORDER_SUBTLE),
-                                    shape=ft.RoundedRectangleBorder(radius=8),
+                            ft.Container(
+                                width=280,
+                                height=520,
+                                content=ft.Column(
+                                    scroll=ft.ScrollMode.AUTO,
+                                    spacing=8,
+                                    controls=dialog_cards or [ft.Text("Диалогов нет.", size=12, color=TEXT_MUTED)],
                                 ),
                             ),
-                        ],
-                    ),
-                    *(
-                        chat_rows
-                        if chat_rows
-                        else [
                             ft.Container(
+                                expand=True,
+                                height=520,
                                 bgcolor=BG_CARD,
                                 border=ft.Border.all(1, BORDER_SUBTLE),
                                 border_radius=14,
-                                padding=24,
-                                content=ft.Text(
-                                    "Чатов пока нет или аккаунт FunPay не подключён.",
-                                    size=13,
-                                    color=TEXT_SECONDARY,
+                                padding=14,
+                                content=ft.Column(
+                                    expand=True,
+                                    spacing=10,
+                                    controls=[
+                                        ft.Column(
+                                            expand=True,
+                                            scroll=ft.ScrollMode.AUTO,
+                                            spacing=8,
+                                            controls=msg_bubbles or [ft.Text("Выберите чат слева.", size=12, color=TEXT_MUTED)],
+                                        ),
+                                        ft.Row(
+                                            spacing=8,
+                                            controls=[
+                                                msg_input,
+                                                ft.Button(
+                                                    content="Отправить",
+                                                    bgcolor=ACCENT_INDIGO,
+                                                    color=TEXT_PRIMARY,
+                                                    height=46,
+                                                    on_click=send_msg,
+                                                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                                                ),
+                                            ],
+                                        ),
+                                    ],
                                 ),
-                            )
-                        ]
+                            ),
+                        ],
                     ),
                 ],
             )
@@ -2386,7 +2877,39 @@ async def main(page: ft.Page) -> None:
             @sio_client.on("funpay_profile_update")
             async def on_funpay_update(data: dict) -> None:
                 state["funpay_profile"] = data
-                if state["stage"] == "dashboard" and state["nav"] == "accounts":
+                if state["stage"] == "dashboard" and state["nav"] in ("accounts", "home"):
+                    await render_dashboard_stage()
+
+            @sio_client.on("chats_update")
+            @sio_client.on("chat_message")
+            async def on_chats_update(_: dict) -> None:
+                if state["stage"] == "dashboard" and state["nav"] == "messages":
+                    await render_dashboard_stage()
+
+            @sio_client.on("lots_update")
+            async def on_lots_update(_: dict) -> None:
+                if state["stage"] == "dashboard" and state["nav"] == "lots":
+                    await render_dashboard_stage()
+
+            @sio_client.on("orders_update")
+            @sio_client.on("new_order")
+            async def on_orders_update(_: dict) -> None:
+                if state["stage"] == "dashboard" and state["nav"] == "orders":
+                    await render_dashboard_stage()
+
+            @sio_client.on("stats_update")
+            async def on_stats_update(data: dict) -> None:
+                state["stats_data"] = data
+                if state["stage"] == "dashboard" and state["nav"] == "stats":
+                    await render_dashboard_stage()
+
+            @sio_client.on("log")
+            @sio_client.on("plugin_log")
+            async def on_plugin_log(data: dict) -> None:
+                msg = f"[{data.get('level', 'info').upper()}] [{data.get('plugin', 'worker')}] {data.get('message', '')}"
+                state["live_logs"].append(msg)
+                state["live_logs"] = state["live_logs"][-100:]
+                if state["stage"] == "dashboard" and state["nav"] == "plugins":
                     await render_dashboard_stage()
 
             try:
