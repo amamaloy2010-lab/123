@@ -38,6 +38,7 @@ async def main(page: ft.Page) -> None:
     state = {
         "stage": "auth",  # "auth" | "worker" | "welcome" | "dashboard"
         "nav": "home",    # "home" | "orders" | "messages" | "plugins" | "accounts" | "settings"
+        "acc_tab": "overview",  # "overview" | "lots" | "chats" | "orders" | "logs" | "settings"
         "tg_verified": False,
         "tg_username": None,
         "worker_connected": False,
@@ -1583,138 +1584,410 @@ async def main(page: ft.Page) -> None:
                     state["funpay_rebind"] = True
                     await render_dashboard_stage()
 
-                body = ft.Column(
-                    spacing=16,
-                    controls=[
-                        ft.Row(
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                def metric_cell(label: str, val: str, color: str = TEXT_PRIMARY) -> ft.Container:
+                    return ft.Container(
+                        expand=True,
+                        padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+                        border=ft.Border.only(right=ft.BorderSide(1, BORDER_SUBTLE)),
+                        content=ft.Column(
+                            spacing=4,
                             controls=[
+                                ft.Text(label, size=11, color=TEXT_MUTED),
+                                ft.Text(val, size=18, weight=ft.FontWeight.BOLD, color=color),
+                            ],
+                        ),
+                    )
+
+                def acc_subtab(tab_key: str, label: str, icon: ft.IconData) -> ft.Container:
+                    is_t = state.get("acc_tab", "overview") == tab_key
+
+                    async def on_tab(_: ft.ControlEvent) -> None:
+                        state["acc_tab"] = tab_key
+                        await render_dashboard_stage()
+
+                    return ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+                        border=ft.Border.only(
+                            bottom=ft.BorderSide(2, ACCENT_EMERALD if is_t else "transparent")
+                        ),
+                        on_click=on_tab,
+                        content=ft.Row(
+                            spacing=6,
+                            controls=[
+                                ft.Icon(icon, size=15, color=TEXT_PRIMARY if is_t else TEXT_MUTED),
                                 ft.Text(
-                                    "Все аккаунты",
-                                    size=22,
-                                    weight=ft.FontWeight.BOLD,
-                                    color=TEXT_PRIMARY,
+                                    label,
+                                    size=12,
+                                    weight=ft.FontWeight.W_600 if is_t else ft.FontWeight.W_400,
+                                    color=TEXT_PRIMARY if is_t else TEXT_MUTED,
                                 ),
-                                ft.Row(
-                                    spacing=8,
+                            ],
+                        ),
+                    )
+
+                avatar_url = fp_profile.get("avatar_url") or ""
+                avatar_widget = (
+                    ft.Image(src=avatar_url, width=48, height=48, border_radius=24, fit=ft.ImageFit.COVER)
+                    if avatar_url
+                    else ft.Container(
+                        width=48,
+                        height=48,
+                        border_radius=24,
+                        bgcolor=ACCENT_INDIGO,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Text(
+                            (fp_profile.get("funpay_username") or "F")[0].upper(),
+                            size=20,
+                            weight=ft.FontWeight.BOLD,
+                            color=TEXT_PRIMARY,
+                        ),
+                    )
+                )
+
+                cur_tab = state.get("acc_tab", "overview")
+                if cur_tab == "overview":
+                    async def make_setting_switch(setting_key: str, initial: bool) -> ft.Switch:
+                        async def on_chg(e: ft.ControlEvent) -> None:
+                            try:
+                                async with httpx.AsyncClient(timeout=5.0) as client:
+                                    await client.post(
+                                        f"{base_url}/api/settings",
+                                        json={"key": setting_key, "value": str(bool(e.control.value)).lower()},
+                                        headers=headers,
+                                    )
+                            except Exception:
+                                e.control.value = not bool(e.control.value)
+                                page.update()
+
+                        return ft.Switch(
+                            value=initial,
+                            active_color=TEXT_PRIMARY,
+                            active_track_color=ACCENT_EMERALD,
+                            on_change=on_chg,
+                        )
+
+                    sw_bump = await make_setting_switch("auto_bump", auto_bump_enabled)
+                    sw_confirm = await make_setting_switch("auto_confirm_reply", False)
+                    sw_review = await make_setting_switch("auto_review_reply", False)
+
+                    def auto_row(icon: ft.IconData, title: str, desc: str, sw: ft.Switch) -> ft.Container:
+                        return ft.Container(
+                            bgcolor=BG_ELEVATED,
+                            border=ft.Border.all(1, BORDER_SUBTLE),
+                            border_radius=10,
+                            padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+                            content=ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Row(
+                                        spacing=12,
+                                        controls=[
+                                            ft.Icon(icon, size=18, color=TEXT_SECONDARY),
+                                            ft.Column(
+                                                spacing=2,
+                                                controls=[
+                                                    ft.Text(title, size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                                    ft.Text(desc, size=11, color=TEXT_MUTED),
+                                                ],
+                                            ),
+                                        ],
+                                    ),
+                                    sw,
+                                ],
+                            ),
+                        )
+
+                    tab_content = ft.Row(
+                        spacing=16,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        controls=[
+                            ft.Container(
+                                expand=3,
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=14,
+                                padding=18,
+                                content=ft.Column(
+                                    spacing=10,
                                     controls=[
-                                        ft.OutlinedButton(
-                                            content="Обновить",
-                                            icon=ft.Icons.REFRESH,
-                                            on_click=refresh_funpay,
-                                            style=ft.ButtonStyle(
-                                                color=TEXT_PRIMARY,
-                                                side=ft.BorderSide(1, BORDER_SUBTLE),
-                                                shape=ft.RoundedRectangleBorder(radius=8),
-                                            ),
+                                        ft.Text("Автоматизация", size=15, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                        ft.Text("Что Target делает за вас на этом аккаунте", size=11, color=TEXT_MUTED),
+                                        auto_row(ft.Icons.ARROW_UPWARD, "Автоподнятие лотов", "Подъём по расписанию", sw_bump),
+                                        auto_row(ft.Icons.CHAT_BUBBLE_OUTLINE, "Ответ при подтверждении", "Сообщение после завершения заказа", sw_confirm),
+                                        auto_row(ft.Icons.STAR_BORDER, "Ответ на отзыв", "Автоответ на отзыв покупателя", sw_review),
+                                    ],
+                                ),
+                            ),
+                            ft.Container(
+                                expand=2,
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=14,
+                                padding=18,
+                                content=ft.Column(
+                                    spacing=12,
+                                    controls=[
+                                        ft.Text("Подключение", size=15, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                        sync_txt,
+                                        ft.Divider(height=1, color=BORDER_SUBTLE),
+                                        ft.Row(
+                                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                            controls=[
+                                                ft.Text("Статус", size=12, color=TEXT_SECONDARY),
+                                                ft.Row(spacing=6, controls=[status_dot, status_lbl]),
+                                            ],
                                         ),
-                                        ft.Button(
-                                            content="+ Подключить аккаунт",
-                                            bgcolor=ACCENT_INDIGO,
-                                            color=TEXT_PRIMARY,
-                                            on_click=switch_to_rebind,
-                                            style=ft.ButtonStyle(
-                                                shape=ft.RoundedRectangleBorder(radius=8),
-                                            ),
+                                        ft.Row(
+                                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                            controls=[
+                                                ft.Text("Голден кей", size=12, color=TEXT_SECONDARY),
+                                                ft.OutlinedButton(
+                                                    content="Обновить ключ",
+                                                    on_click=switch_to_rebind,
+                                                    style=ft.ButtonStyle(
+                                                        color=TEXT_PRIMARY,
+                                                        side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                        shape=ft.RoundedRectangleBorder(radius=8),
+                                                    ),
+                                                ),
+                                            ],
+                                        ),
+                                        ft.Row(
+                                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                            controls=[
+                                                ft.Text("Активных лотов", size=12, color=TEXT_SECONDARY),
+                                                ft.Text(str(fp_profile.get("active_lots_count", 0)), size=12, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                            ],
                                         ),
                                     ],
                                 ),
-                            ],
-                        ),
-                        ft.Row(
-                            spacing=12,
-                            controls=[
-                                kpi_card("В работе", "1 из 1" if is_ok else "0 из 1", "Статус воркера", ACCENT_EMERALD if is_ok else ACCENT_ROSE),
-                                kpi_card("Суммарный баланс", f"{fp_profile.get('balance', 0.0):.2f} ₽", "FunPay аккаунт", ACCENT_EMERALD),
-                                kpi_card("Активные лоты", str(fp_profile.get("active_lots_count", 0)), "На площадке", ACCENT_CYAN),
-                            ],
-                        ),
+                            ),
+                        ],
+                    )
+                elif cur_tab == "lots":
+                    lots_items: list[dict] = []
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            lr = await client.get(f"{base_url}/api/funpay/lots", headers=headers)
+                            if lr.status_code == 200:
+                                lots_items = lr.json()
+                    except Exception:
+                        pass
+                    tab_content = ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Container(
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=10,
+                                padding=14,
+                                content=ft.Row(
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.Column(
+                                            spacing=2,
+                                            expand=True,
+                                            controls=[
+                                                ft.Text(l.get("title") or "Лот", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                                ft.Text(l.get("subcategory") or f"ID: {l.get('id')}", size=11, color=TEXT_MUTED),
+                                            ],
+                                        ),
+                                        ft.Text(f"{l.get('price', 0.0):.2f} ₽", size=14, weight=ft.FontWeight.BOLD, color=ACCENT_EMERALD),
+                                    ],
+                                ),
+                            )
+                            for l in lots_items
+                        ]
+                        or [ft.Text("Активные лоты не найдены.", size=13, color=TEXT_MUTED)],
+                    )
+                elif cur_tab == "chats":
+                    chats_items: list[dict] = []
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            cr = await client.get(f"{base_url}/api/funpay/chats", headers=headers)
+                            if cr.status_code == 200:
+                                chats_items = cr.json()
+                    except Exception:
+                        pass
+                    tab_content = ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Container(
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, ACCENT_INDIGO if ch.get("unread") else BORDER_SUBTLE),
+                                border_radius=10,
+                                padding=14,
+                                content=ft.Row(
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.Column(
+                                            spacing=2,
+                                            expand=True,
+                                            controls=[
+                                                ft.Text(ch.get("name") or "Чат", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                                ft.Text(ch.get("last_message") or "", size=12, color=TEXT_SECONDARY),
+                                            ],
+                                        ),
+                                        ft.Container(
+                                            visible=bool(ch.get("unread")),
+                                            bgcolor=ACCENT_INDIGO,
+                                            border_radius=8,
+                                            padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                                            content=ft.Text("Новое", size=10, color=TEXT_PRIMARY),
+                                        ),
+                                    ],
+                                ),
+                            )
+                            for ch in chats_items
+                        ]
+                        or [ft.Text("Чатов пока нет.", size=13, color=TEXT_MUTED)],
+                    )
+                elif cur_tab == "orders":
+                    orders_items: list[dict] = []
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            orr = await client.get(f"{base_url}/api/funpay/orders", headers=headers)
+                            if orr.status_code == 200:
+                                orders_items = orr.json()
+                    except Exception:
+                        pass
+                    tab_content = ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Container(
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=10,
+                                padding=14,
+                                content=ft.Row(
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.Column(
+                                            spacing=2,
+                                            expand=True,
+                                            controls=[
+                                                ft.Text(f"#{o.get('id')} • {o.get('description')}", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                                ft.Text(f"{o.get('buyer')} • {o.get('date')}", size=11, color=TEXT_MUTED),
+                                            ],
+                                        ),
+                                        ft.Text(f"{o.get('price', 0.0):.2f} ₽", size=14, weight=ft.FontWeight.BOLD, color=ACCENT_EMERALD),
+                                    ],
+                                ),
+                            )
+                            for o in orders_items
+                        ]
+                        or [ft.Text("Заказов пока нет.", size=13, color=TEXT_MUTED)],
+                    )
+                else:
+                    tab_content = ft.Container(
+                        bgcolor=BG_CARD,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=12,
+                        padding=18,
+                        content=ft.Text("Синхронизация с воркером активна (каждые 10–15 секунд).", size=13, color=TEXT_SECONDARY),
+                    )
+
+                body = ft.Column(
+                    spacing=16,
+                    controls=[
                         ft.Container(
                             bgcolor=BG_CARD,
                             border=ft.Border.all(1, BORDER_SUBTLE),
                             border_radius=14,
-                            padding=22,
+                            padding=20,
                             content=ft.Column(
                                 spacing=16,
                                 controls=[
                                     ft.Row(
                                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                         controls=[
-                                            ft.Column(spacing=2, controls=[username_txt, id_txt]),
-                                            ft.Row(spacing=8, controls=[status_dot, status_lbl]),
+                                            ft.Row(
+                                                spacing=14,
+                                                controls=[
+                                                    avatar_widget,
+                                                    ft.Column(
+                                                        spacing=3,
+                                                        controls=[
+                                                            username_txt,
+                                                            ft.Row(
+                                                                spacing=8,
+                                                                controls=[
+                                                                    ft.Container(
+                                                                        bgcolor="#0F291E" if is_ok else "#3B1117",
+                                                                        border=ft.Border.all(1, "#1C4532" if is_ok else ACCENT_ROSE),
+                                                                        border_radius=10,
+                                                                        padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                                                                        content=ft.Text(
+                                                                            "• Работает" if is_ok else "• Ошибка",
+                                                                            size=11,
+                                                                            color=ACCENT_EMERALD if is_ok else ACCENT_ROSE,
+                                                                        ),
+                                                                    ),
+                                                                    id_txt,
+                                                                    ft.Text("RUB", size=11, color=TEXT_MUTED),
+                                                                ],
+                                                            ),
+                                                        ],
+                                                    ),
+                                                ],
+                                            ),
+                                            ft.Row(
+                                                spacing=8,
+                                                controls=[
+                                                    ft.OutlinedButton(
+                                                        content="Обновить",
+                                                        icon=ft.Icons.REFRESH,
+                                                        on_click=refresh_funpay,
+                                                        style=ft.ButtonStyle(
+                                                            color=TEXT_PRIMARY,
+                                                            side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                            shape=ft.RoundedRectangleBorder(radius=8),
+                                                        ),
+                                                    ),
+                                                    ft.Button(
+                                                        content="+ Новый ключ",
+                                                        bgcolor=ACCENT_INDIGO,
+                                                        color=TEXT_PRIMARY,
+                                                        on_click=switch_to_rebind,
+                                                        style=ft.ButtonStyle(
+                                                            shape=ft.RoundedRectangleBorder(radius=8),
+                                                        ),
+                                                    ),
+                                                ],
+                                            ),
                                         ],
                                     ),
                                     ft.Container(
-                                        bgcolor="#0F291E" if is_ok else "#3B1117",
-                                        border=ft.Border.all(1, "#1C4532" if is_ok else ACCENT_ROSE),
+                                        bgcolor=BG_ELEVATED,
+                                        border=ft.Border.all(1, BORDER_SUBTLE),
                                         border_radius=10,
-                                        padding=12,
-                                        content=ft.Text(
-                                            "Подключение к FunPay активно." if is_ok else "Ключ протух — нажмите «+ Подключить аккаунт» для перепривязки.",
-                                            size=12,
-                                            color=ACCENT_EMERALD if is_ok else ACCENT_ROSE,
+                                        content=ft.Row(
+                                            spacing=0,
+                                            controls=[
+                                                metric_cell("Баланс", f"{fp_profile.get('balance', 0.0):.2f} ₽", ACCENT_EMERALD),
+                                                metric_cell("Активные лоты", str(fp_profile.get("active_lots_count", 0)), ACCENT_CYAN),
+                                                metric_cell("Рейтинг", fp_profile.get("rating") or "—", ACCENT_AMBER),
+                                                metric_cell("Отзывы", str(fp_profile.get("reviews_count", 0)), TEXT_PRIMARY),
+                                            ],
                                         ),
                                     ),
-                                    ft.Row(
-                                        spacing=12,
-                                        controls=[
-                                            ft.Container(
-                                                expand=True,
-                                                bgcolor=BG_ELEVATED,
-                                                border=ft.Border.all(1, BORDER_SUBTLE),
-                                                border_radius=12,
-                                                padding=16,
-                                                content=ft.Column(
-                                                    spacing=4,
-                                                    controls=[
-                                                        ft.Text("Баланс", size=12, color=TEXT_SECONDARY),
-                                                        balance_txt,
-                                                    ],
-                                                ),
-                                            ),
-                                            ft.Container(
-                                                expand=True,
-                                                bgcolor=BG_ELEVATED,
-                                                border=ft.Border.all(1, BORDER_SUBTLE),
-                                                border_radius=12,
-                                                padding=16,
-                                                content=ft.Column(
-                                                    spacing=4,
-                                                    controls=[
-                                                        ft.Text("Активные лоты", size=12, color=TEXT_SECONDARY),
-                                                        lots_txt,
-                                                    ],
-                                                ),
-                                            ),
-                                            ft.Container(
-                                                expand=True,
-                                                bgcolor=BG_ELEVATED,
-                                                border=ft.Border.all(1, BORDER_SUBTLE),
-                                                border_radius=12,
-                                                padding=16,
-                                                content=ft.Column(
-                                                    spacing=4,
-                                                    controls=[
-                                                        ft.Text("Отзывы", size=12, color=TEXT_SECONDARY),
-                                                        ft.Text(
-                                                            (
-                                                                f"★ {fp_profile.get('rating')} • {fp_profile.get('reviews_count', 0)}"
-                                                                if fp_profile.get("rating")
-                                                                else str(fp_profile.get("reviews_count", 0))
-                                                            ),
-                                                            size=24,
-                                                            weight=ft.FontWeight.BOLD,
-                                                            color=ACCENT_AMBER,
-                                                        ),
-                                                    ],
-                                                ),
-                                            ),
-                                        ],
-                                    ),
-                                    sync_txt,
                                 ],
                             ),
                         ),
+                        ft.Container(
+                            border=ft.Border.only(bottom=ft.BorderSide(1, BORDER_SUBTLE)),
+                            content=ft.Row(
+                                spacing=6,
+                                controls=[
+                                    acc_subtab("overview", "Обзор", ft.Icons.ANALYTICS_OUTLINED),
+                                    acc_subtab("lots", "Лоты", ft.Icons.INVENTORY_2_OUTLINED),
+                                    acc_subtab("chats", "Чаты", ft.Icons.CHAT_BUBBLE_OUTLINE),
+                                    acc_subtab("orders", "Заказы", ft.Icons.RECEIPT_LONG_OUTLINED),
+                                    acc_subtab("logs", "Логи", ft.Icons.TERMINAL),
+                                ],
+                            ),
+                        ),
+                        tab_content,
                     ],
                 )
             else:
