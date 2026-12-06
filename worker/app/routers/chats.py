@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
 from app.models import AutoReplyRule, ChatCache, FunPayAccount
@@ -107,7 +108,15 @@ def _send_chat_message_sync(golden_key: str, user_agent: str, chat_id: int, text
 
 
 @router.get("", response_model=list[ChatItem])
-async def list_chats(db: AsyncSession = Depends(get_db)) -> list[ChatItem]:
+async def list_chats(
+    refresh: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> list[ChatItem]:
+    if not refresh:
+        cached = get_cache("chats", max_age_seconds=30.0)
+        if cached is not None:
+            return [ChatItem(**item) for item in cached]
+
     acc = await _get_active_fp_account(db)
     raw_chats = await asyncio.to_thread(
         _sync_chats_from_funpay, acc.golden_key, acc.user_agent
@@ -136,6 +145,7 @@ async def list_chats(db: AsyncSession = Depends(get_db)) -> list[ChatItem]:
             cached.updated_at = now
 
     await db.commit()
+    set_cache("chats", raw_chats)
     return [ChatItem(**item) for item in raw_chats]
 
 

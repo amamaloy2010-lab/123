@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
 from app.models import AutoDeliveryRule, FunPayAccount, OrderRecord
@@ -116,7 +117,15 @@ def _change_order_status_sync(
 
 
 @router.get("")
-async def list_orders(db: AsyncSession = Depends(get_db)) -> list[dict]:
+async def list_orders(
+    refresh: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    if not refresh:
+        cached = get_cache("orders", max_age_seconds=30.0)
+        if cached is not None:
+            return cached
+
     acc = await _get_active_fp_account(db)
     orders = await asyncio.to_thread(
         _fetch_orders_sync, acc.golden_key, acc.user_agent
@@ -143,6 +152,7 @@ async def list_orders(db: AsyncSession = Depends(get_db)) -> list[dict]:
             rec.status = o["status"]
             rec.updated_at = now
     await db.commit()
+    set_cache("orders", orders)
     return orders
 
 

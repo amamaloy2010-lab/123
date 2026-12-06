@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cache import clear_cache, get_cache, set_cache
 from app.config import settings
 from app.database import get_db
 from app.models import FunPayAccount
@@ -132,17 +133,27 @@ def _set_global_hide_sync(golden_key: str, user_agent: str, hidden: bool) -> boo
 
 
 @router.get("")
-async def list_lots(db: AsyncSession = Depends(get_db)) -> dict:
+async def list_lots(
+    refresh: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    if not refresh:
+        cached = get_cache("lots", max_age_seconds=90.0)
+        if cached is not None:
+            return cached
+
     acc = await _get_active_fp_account(db)
     profile = await asyncio.to_thread(
         fetch_funpay_profile_sync, acc.golden_key, acc.user_agent
     )
-    return {
+    data = {
         "total_lots_count": profile["total_lots_count"],
         "active_lots_count": profile["active_lots_count"],
         "global_hidden": profile["global_hidden"],
         "lots": profile["lots"],
     }
+    set_cache("lots", data)
+    return data
 
 
 @router.post("/{lot_id}/toggle")
@@ -156,6 +167,7 @@ async def toggle_lot(
         _update_lot_sync, acc.golden_key, acc.user_agent, lot_id, body.active, None
     )
     await sio.emit("lots_update", {"action": "toggle", **res})
+    clear_cache("lots")
     return res
 
 

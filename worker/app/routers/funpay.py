@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
 from app.models import FunPayAccount
@@ -260,7 +261,7 @@ async def connect_funpay_account(
     await db.commit()
     await db.refresh(acc)
 
-    return FunPayProfileResponse(
+    resp = FunPayProfileResponse(
         funpay_username=acc.funpay_username,
         funpay_id=acc.funpay_id,
         balance=acc.balance,
@@ -276,12 +277,51 @@ async def connect_funpay_account(
         today_orders=profile["today_orders"],
         active_orders_count=profile["active_orders_count"],
     )
+    set_cache("profile", resp.model_dump())
+    set_cache(
+        "lots",
+        {
+            "total_lots_count": profile["total_lots_count"],
+            "active_lots_count": acc.active_lots_count,
+            "global_hidden": profile["global_hidden"],
+            "lots": profile["lots"],
+        },
+    )
+
+    async def _warm_rest() -> None:
+        try:
+            from app.routers.chats import _sync_chats_from_funpay  # noqa: PLC0415
+            from app.routers.orders import _fetch_orders_sync  # noqa: PLC0415
+            from app.sockets import sio  # noqa: PLC0415
+
+            chats, orders = await asyncio.gather(
+                asyncio.to_thread(_sync_chats_from_funpay, golden_key, user_agent),
+                asyncio.to_thread(_fetch_orders_sync, golden_key, user_agent),
+                return_exceptions=True,
+            )
+            if isinstance(chats, list):
+                set_cache("chats", chats)
+                await sio.emit("chats_update", {"chats": chats})
+            if isinstance(orders, list):
+                set_cache("orders", orders)
+                await sio.emit("orders_update", {"orders": orders})
+        except Exception:
+            pass
+
+    asyncio.create_task(_warm_rest())
+    return resp
 
 
 @router.get("/profile", response_model=FunPayProfileResponse)
 async def get_funpay_profile(
+    refresh: bool = False,
     db: AsyncSession = Depends(get_db),
 ) -> FunPayProfileResponse:
+    if not refresh:
+        cached = get_cache("profile", max_age_seconds=60.0)
+        if cached is not None:
+            return FunPayProfileResponse(**cached)
+
     result = await db.execute(
         select(FunPayAccount).where(FunPayAccount.worker_key == settings.worker_key)
     )
@@ -322,7 +362,7 @@ async def get_funpay_profile(
         except Exception:
             pass
 
-    return FunPayProfileResponse(
+    resp = FunPayProfileResponse(
         funpay_username=acc.funpay_username,
         funpay_id=acc.funpay_id,
         balance=acc.balance,
@@ -338,6 +378,8 @@ async def get_funpay_profile(
         today_orders=today_orders,
         active_orders_count=active_orders_count,
     )
+    set_cache("profile", resp.model_dump())
+    return resp
 
 
 async def _get_active_account(db: AsyncSession) -> FunPayAccount:

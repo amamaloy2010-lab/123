@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy import select
 
+from app.cache import set_cache
 from app.config import settings
 from app.core.plugin_manager import PluginManager
 from app.database import async_session_factory, engine, init_db
@@ -73,8 +74,8 @@ async def license_check_loop(fastapi_app: FastAPI) -> None:
 
 
 async def funpay_sync_loop() -> None:
+    await asyncio.sleep(2)
     while True:
-        await asyncio.sleep(FUNPAY_SYNC_INTERVAL_SECONDS)
         try:
             async with async_session_factory() as db:
                 result = await db.execute(
@@ -106,7 +107,11 @@ async def funpay_sync_loop() -> None:
                             "rating": profile.get("rating", ""),
                             "reviews_count": profile.get("reviews_count", 0),
                             "avatar_url": profile.get("avatar_url", ""),
+                            "today_revenue": profile.get("today_revenue", 0.0),
+                            "today_orders": profile.get("today_orders", 0),
+                            "active_orders_count": profile.get("active_orders_count", 0),
                         }
+                        set_cache("profile", payload)
                         await sio.emit("funpay_update", payload)
                         await sio.emit("funpay_profile_update", payload)
                     except Exception as exc:
@@ -125,12 +130,13 @@ async def funpay_sync_loop() -> None:
             break
         except Exception as exc:
             logger.error("FunPay sync loop error: %s", exc)
+        await asyncio.sleep(FUNPAY_SYNC_INTERVAL_SECONDS)
 
 
 async def chats_sync_loop() -> None:
     last_seen: dict[int, str] = {}
+    await asyncio.sleep(3)
     while True:
-        await asyncio.sleep(10)
         try:
             async with async_session_factory() as db:
                 acc_res = await db.execute(
@@ -146,6 +152,7 @@ async def chats_sync_loop() -> None:
                     chats = await asyncio.to_thread(
                         _sync_chats_from_funpay, acc.golden_key, acc.user_agent
                     )
+                    set_cache("chats", chats)
                     await sio.emit("chats_update", {"chats": chats})
 
                     for ch in chats:
@@ -174,11 +181,12 @@ async def chats_sync_loop() -> None:
             break
         except Exception as exc:
             logger.debug("Chats sync skipped: %s", exc)
+        await asyncio.sleep(10)
 
 
 async def lots_sync_loop() -> None:
+    await asyncio.sleep(4)
     while True:
-        await asyncio.sleep(300)
         try:
             async with async_session_factory() as db:
                 accounts = (
@@ -197,15 +205,14 @@ async def lots_sync_loop() -> None:
                     acc.last_sync = datetime.now(timezone.utc)
                     await db.commit()
 
-                    await sio.emit(
-                        "lots_update",
-                        {
-                            "total_lots_count": profile["total_lots_count"],
-                            "active_lots_count": profile["active_lots_count"],
-                            "global_hidden": profile["global_hidden"],
-                            "lots": profile["lots"],
-                        },
-                    )
+                    lots_payload = {
+                        "total_lots_count": profile["total_lots_count"],
+                        "active_lots_count": profile["active_lots_count"],
+                        "global_hidden": profile["global_hidden"],
+                        "lots": profile["lots"],
+                    }
+                    set_cache("lots", lots_payload)
+                    await sio.emit("lots_update", lots_payload)
 
                     if auto_bump_on:
                         raised = await asyncio.to_thread(
@@ -221,11 +228,12 @@ async def lots_sync_loop() -> None:
             break
         except Exception as exc:
             logger.debug("Lots sync skipped: %s", exc)
+        await asyncio.sleep(60)
 
 
 async def orders_sync_loop() -> None:
+    await asyncio.sleep(5)
     while True:
-        await asyncio.sleep(15)
         try:
             async with async_session_factory() as db:
                 accounts = (
@@ -243,6 +251,7 @@ async def orders_sync_loop() -> None:
                     orders = await asyncio.to_thread(
                         _fetch_orders_sync, acc.golden_key, acc.user_agent
                     )
+                    set_cache("orders", orders)
                     await sio.emit("orders_update", {"orders": orders})
 
                     for o in orders:
@@ -291,6 +300,7 @@ async def orders_sync_loop() -> None:
             break
         except Exception as exc:
             logger.debug("Orders sync skipped: %s", exc)
+        await asyncio.sleep(15)
 
 
 @asynccontextmanager

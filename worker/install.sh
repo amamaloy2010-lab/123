@@ -5,6 +5,19 @@ set -euo pipefail
 INSTALL_DIR="/opt/funpay-target/worker"
 CONTROL_URL="${CONTROL_URL:-https://funpay-target-api.onrender.com}"
 SERVICE_NAME="funpay-worker"
+INSTALL_CODE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --code)
+      INSTALL_CODE="${2:-}"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Запустите скрипт от root (sudo bash install.sh)"
@@ -37,7 +50,9 @@ OS_INFO=$(grep -E '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 ||
 WORKER_TOKEN=""
 
 if [ ! -f .env ]; then
-  read -r -p "Введите 6-значный код установки из бота (@target_funpaybot → /vps): " INSTALL_CODE </dev/tty || true
+  if [ -z "${INSTALL_CODE}" ]; then
+    read -r -p "Введите 6-значный код установки из бота (@target_funpaybot → /vps): " INSTALL_CODE </dev/tty || true
+  fi
   INSTALL_CODE=$(echo "${INSTALL_CODE:-}" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
 
   if [ -n "${INSTALL_CODE}" ]; then
@@ -50,7 +65,7 @@ if [ ! -f .env ]; then
     if [ -n "${WORKER_TOKEN}" ]; then
       echo "  VPS зарегистрирован!"
     else
-      echo "  Код не принят сервером, генерирую локальный токен..."
+      echo "  Код не принят сервере, генерирую локальный токен..."
     fi
   fi
 
@@ -69,6 +84,13 @@ JWT_EXPIRE_MINUTES=1440
 EOF
 else
   WORKER_TOKEN=$(grep -E '^WORKER_KEY=' .env | cut -d'=' -f2-)
+  INSTALL_CODE=$(echo "${INSTALL_CODE:-}" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+  if [ -n "${INSTALL_CODE}" ]; then
+    echo "==> Привязка существующего VPS к коду ${INSTALL_CODE}..."
+    curl -fsSL -X POST "${CONTROL_URL%/}/api/vps/register" \
+      -H "Content-Type: application/json" \
+      -d "{\"install_code\":\"${INSTALL_CODE}\",\"ip\":\"${SERVER_IP}\",\"port\":8000,\"os_info\":\"${OS_INFO}\"}" >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "==> Настройка systemd-сервиса ${SERVICE_NAME}..."
