@@ -89,7 +89,7 @@ else
     echo "==> Привязка существующего VPS к коду ${INSTALL_CODE}..."
     curl -fsSL -X POST "${CONTROL_URL%/}/api/vps/register" \
       -H "Content-Type: application/json" \
-      -d "{\"install_code\":\"${INSTALL_CODE}\",\"ip\":\"${SERVER_IP}\",\"port\":8000,\"os_info\":\"${OS_INFO}\"}" >/dev/null 2>&1 || true
+      -d "{\"install_code\":\"${INSTALL_CODE}\",\"ip\":\"${SERVER_IP}\",\"port\":8000,\"os_info\":\"${OS_INFO}\",\"worker_token\":\"${WORKER_TOKEN}\"}" >/dev/null 2>&1 || true
   fi
 fi
 
