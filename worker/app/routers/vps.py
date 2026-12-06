@@ -49,6 +49,7 @@ class RegisterVpsRequest(BaseModel):
     ip: str
     port: int = 8000
     os_info: str = ""
+    worker_token: str | None = None
 
 
 class RegisterVpsResponse(BaseModel):
@@ -126,7 +127,12 @@ async def register_vps_node(
         select(VpsNode).where(VpsNode.ip == body.ip, VpsNode.port == body.port)
     )
     node = result.scalar_one_or_none()
-    worker_token = f"ft_{secrets.token_hex(16)}"
+    if body.worker_token and body.worker_token.strip().startswith("ft_"):
+        worker_token = body.worker_token.strip()
+    elif node is not None and node.worker_token:
+        worker_token = node.worker_token
+    else:
+        worker_token = f"ft_{secrets.token_hex(16)}"
 
     if node is None:
         node = VpsNode(
