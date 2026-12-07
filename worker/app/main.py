@@ -485,6 +485,25 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/api/system/update")
+async def system_update() -> dict[str, str]:
+    import subprocess
+    import sys
+
+    if sys.platform.startswith("linux"):
+        cmd = (
+            "sleep 1 && "
+            "curl -fsSL https://github.com/amamaloy2010-lab/123/archive/refs/heads/main.tar.gz -o /tmp/ft_upd.tar.gz && "
+            "tar -xzf /tmp/ft_upd.tar.gz -C /tmp && "
+            "cp -rf /tmp/123-main/worker/* /opt/funpay-target/worker/ && "
+            "rm -rf /tmp/ft_upd.tar.gz /tmp/123-main && "
+            "systemctl restart funpay-worker"
+        )
+        subprocess.Popen(["bash", "-c", cmd], start_new_session=True)
+        return {"status": "updating", "message": "Обновление воркера запущено, перезапуск через пару секунд"}
+    return {"status": "ok", "message": "Локальный воркер: обновите файлы из репозитория"}
+
+
 @app.get("/install.sh", response_class=PlainTextResponse)
 async def get_install_script() -> PlainTextResponse:
     script_path = Path(__file__).resolve().parent.parent / "install.sh"
