@@ -573,6 +573,17 @@ class AutoRobuxAPIPlugin(BasePlugin):
         except Exception as exc:
             self._add_log(f"Ошибка отправки в чат #{chat_id}: {exc}", "ERROR")
 
+    async def _send_no_active_order(self, cid: int, acc: dict[str, Any] | None = None) -> None:
+        now = time.time()
+        cd_map = getattr(self, "_no_order_cd", None)
+        if cd_map is None:
+            cd_map = {}
+            self._no_order_cd = cd_map
+        if now - cd_map.get(cid, 0.0) < 600.0:
+            return
+        cd_map[cid] = now
+        await self._send_fp_chat(cid, self._render_tpl("no_active_order"), acc)
+
     async def _resolve_chat_id(self, buyer_username: str, account: dict[str, Any] | None = None) -> int:
         if not buyer_username:
             return 0
@@ -852,7 +863,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
     ) -> None:
         """Сообщение покупателя без активного шага — не молчим, а продолжаем оформление."""
         if rec is None:
-            await self._send_fp_chat(cid, self._render_tpl("no_active_order"), account)
+            await self._send_no_active_order(cid, account)
             return
         st = str(rec.get("state") or "")
         low = msg.strip().lower()
@@ -1003,7 +1014,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_continue(rec), acc)
                 else:
-                    await self._send_fp_chat(cid, self._render_tpl("no_active_order"), acc)
+                    await self._send_no_active_order(cid, acc)
                 return
 
             if not target_rec:
