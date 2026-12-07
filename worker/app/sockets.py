@@ -3,7 +3,7 @@ from typing import Any
 import socketio
 from jwt.exceptions import InvalidTokenError
 
-from app.security import decode_access_token
+from app.security import decode_access_token, verify_worker_key
 
 sio = socketio.AsyncServer(
     async_mode="asgi",
@@ -26,6 +26,10 @@ async def connect(sid: str, environ: dict, auth: dict | None) -> None:
     token = (auth or {}).get("token")
     if not token:
         raise socketio.exceptions.ConnectionRefusedError("Missing token")
+
+    if verify_worker_key(token):
+        await sio.save_session(sid, {"sub": "worker_key"})
+        return
 
     try:
         payload = decode_access_token(token)

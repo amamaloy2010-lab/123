@@ -41,6 +41,8 @@ async def require_worker_auth(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing bearer token",
         )
+    if verify_worker_key(credentials.credentials):
+        return {"sub": "worker_key"}
     try:
         return decode_access_token(credentials.credentials)
     except InvalidTokenError as exc:

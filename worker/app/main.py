@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy import select
 
-from app.cache import set_cache
+from app.cache import get_cache, set_cache
 from app.config import settings
 from app.core.plugin_manager import PluginManager
 from app.database import async_session_factory, engine, init_db
@@ -22,10 +22,13 @@ from app.models import AutoDeliveryRule, AutoReplyRule, FunPayAccount, OrderReco
 from app.routers.accounts import router as accounts_router
 from app.routers.auth import router as auth_router
 from app.routers.chats import (
+    _fetch_chat_history_sync,
     _send_chat_message_sync,
     _sync_chats_from_funpay,
     router as chats_router,
 )
+from app.routers.extras import router as extras_router, send_tg_event
+from app.routers.autorobux import router as autorobux_router
 from app.routers.funpay import fetch_funpay_profile_sync, router as funpay_router
 from app.routers.license import router as license_router
 from app.routers.lots import _raise_lots_sync, router as lots_router
@@ -39,11 +42,12 @@ from app.routers.plugins import router as plugins_router
 from app.routers.settings import router as settings_router
 from app.routers.vps import router as vps_router
 from app.sockets import emit_log, sio
+from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
-FUNPAY_SYNC_INTERVAL_SECONDS = 45
+FUNPAY_SYNC_INTERVAL_SECONDS = 15
 
 
 async def license_check_loop(fastapi_app: FastAPI) -> None:
@@ -86,12 +90,15 @@ async def funpay_sync_loop() -> None:
                 for acc in accounts:
                     try:
                         profile = await asyncio.to_thread(
-                            fetch_funpay_profile_sync, acc.golden_key, acc.user_agent
+                            fetch_funpay_profile_sync, acc.golden_key, acc.user_agent, False, False
                         )
-                        acc.funpay_username = profile["username"]
-                        acc.funpay_id = profile["id"]
-                        acc.balance = profile["balance"]
-                        acc.active_lots_count = profile["active_lots_count"]
+                        prev_prof = get_cache("profile") or {}
+                        acc.funpay_username = profile["username"] or acc.funpay_username
+                        acc.funpay_id = profile["id"] or acc.funpay_id
+                        if profile["balance"] > 0 or prev_prof.get("balance") in (None, 0):
+                            acc.balance = profile["balance"]
+                        if profile.get("lots") or not prev_prof.get("total_lots_count"):
+                            acc.active_lots_count = profile["active_lots_count"]
                         acc.last_sync = datetime.now(timezone.utc)
                         await db.commit()
 
@@ -99,19 +106,28 @@ async def funpay_sync_loop() -> None:
                             "funpay_username": acc.funpay_username,
                             "funpay_id": acc.funpay_id,
                             "balance": acc.balance,
-                            "total_lots_count": profile.get("total_lots_count", acc.active_lots_count),
+                            "total_lots_count": profile.get("total_lots_count") or prev_prof.get("total_lots_count") or acc.active_lots_count,
                             "active_lots_count": acc.active_lots_count,
                             "global_hidden": profile.get("global_hidden", False),
                             "is_active": True,
                             "last_sync": acc.last_sync.isoformat(),
-                            "rating": profile.get("rating", ""),
-                            "reviews_count": profile.get("reviews_count", 0),
-                            "avatar_url": profile.get("avatar_url", ""),
+                            "rating": profile.get("rating") or prev_prof.get("rating") or "",
+                            "reviews_count": profile.get("reviews_count") or prev_prof.get("reviews_count") or 0,
+                            "avatar_url": profile.get("avatar_url") or prev_prof.get("avatar_url") or "",
                             "today_revenue": profile.get("today_revenue", 0.0),
                             "today_orders": profile.get("today_orders", 0),
                             "active_orders_count": profile.get("active_orders_count", 0),
                         }
                         set_cache("profile", payload)
+                        if profile.get("lots"):
+                            lots_payload = {
+                                "total_lots_count": len(profile["lots"]),
+                                "active_lots_count": sum(1 for l in profile["lots"] if l.get("active")),
+                                "global_hidden": profile.get("global_hidden", False),
+                                "lots": profile["lots"],
+                            }
+                            set_cache("lots", lots_payload)
+                            await sio.emit("lots_update", lots_payload)
                         await sio.emit("funpay_update", payload)
                         await sio.emit("funpay_profile_update", payload)
                     except Exception as exc:
@@ -124,6 +140,7 @@ async def funpay_sync_loop() -> None:
                                 "Требуется переавторизация",
                                 plugin="FunPay",
                             )
+                            await send_tg_event("key_error", "🔑 Ошибка Golden Key: FunPay требует переавторизацию.")
                         else:
                             logger.warning("Transient FunPay sync error (%s): %s", err_name, exc)
         except asyncio.CancelledError:
@@ -135,6 +152,8 @@ async def funpay_sync_loop() -> None:
 
 async def chats_sync_loop() -> None:
     last_seen: dict[int, str] = {}
+    seeded_accounts: set[int] = set()
+    preloaded_chats: set[int] = set()
     await asyncio.sleep(3)
     while True:
         try:
@@ -155,13 +174,65 @@ async def chats_sync_loop() -> None:
                     set_cache("chats", chats)
                     await sio.emit("chats_update", {"chats": chats})
 
+                    is_initial_seed = acc.id not in seeded_accounts
+                    if is_initial_seed:
+                        for ch in chats:
+                            last_seen[ch["chat_id"]] = ch["last_message"]
+                        seeded_accounts.add(acc.id)
+                        continue
+
                     for ch in chats:
                         cid = ch["chat_id"]
                         msg_text = ch["last_message"]
                         if ch["unread"] and last_seen.get(cid) != msg_text:
                             last_seen[cid] = msg_text
                             await sio.emit("chat_message", ch)
+                            await forward_chat_to_sync_topic(cid, ch.get("name", "Покупатель"), msg_text)
+                            sender_name = ch.get("name", "Покупатель")
+                            acc_name = getattr(acc, "username", None) or f"#{acc.id}"
+                            msg_kb = {
+                                "inline_keyboard": [
+                                    [
+                                        {"text": "💬 Ответить", "callback_data": f"fp_reply:{acc.id}:{cid}"},
+                                        {"text": "📋 Шаблоны", "callback_data": f"fp_tpl:{acc.id}:{cid}"},
+                                    ],
+                                    [{"text": "📜 История", "callback_data": f"fp_hist:{acc.id}:{cid}"}],
+                                ]
+                            }
                             lower_msg = msg_text.lower()
+                            if "!позвать" in lower_msg or "!зов" in lower_msg:
+                                await send_tg_event(
+                                    "call_seller",
+                                    f"📣 Вызов продавца\n"
+                                    f"────────────────────\n"
+                                    f"✉️ От: {sender_name}\n"
+                                    f"👤 Аккаунт: {acc_name}\n"
+                                    f"💬 Чат: #{cid}\n\n"
+                                    f"💬 Текст: {msg_text}",
+                                    reply_markup=msg_kb,
+                                )
+                            else:
+                                await send_tg_event(
+                                    "message",
+                                    f"📥 Новое сообщение\n"
+                                    f"────────────────────\n"
+                                    f"✉️ От: {sender_name}\n"
+                                    f"👤 Аккаунт: {acc_name}\n"
+                                    f"💬 Чат: #{cid}\n\n"
+                                    f"💬 Текст: {msg_text}",
+                                    reply_markup=msg_kb,
+                                )
+                            preloaded_chats.discard(cid)
+                            await plugin_manager.dispatch_event({
+                                "type": "new_message",
+                                "chat": ch,
+                                "account": {
+                                    "id": acc.id,
+                                    "username": acc.funpay_username,
+                                    "golden_key": acc.golden_key,
+                                    "user_agent": acc.user_agent,
+                                },
+                            })
                             for rule in rules:
                                 if rule.keyword.lower() in lower_msg:
                                     await asyncio.to_thread(
@@ -177,11 +248,22 @@ async def chats_sync_loop() -> None:
                                         plugin="AutoReply",
                                     )
                                     break
+                    # Фоновая предзагрузка топ-15 чатов в кэш, чтобы в приложении всё открывалось мгновенно
+                    to_preload = [ch["chat_id"] for ch in chats[:15] if ch["chat_id"] not in preloaded_chats][:2]
+                    for pcid in to_preload:
+                        try:
+                            msgs = await asyncio.to_thread(
+                                _fetch_chat_history_sync, acc.golden_key, acc.user_agent, pcid
+                            )
+                            set_cache(f"chat_msgs_{pcid}", msgs)
+                            preloaded_chats.add(pcid)
+                        except Exception:
+                            pass
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.debug("Chats sync skipped: %s", exc)
-        await asyncio.sleep(10)
+        await asyncio.sleep(4)
 
 
 async def lots_sync_loop() -> None:
@@ -232,6 +314,7 @@ async def lots_sync_loop() -> None:
 
 
 async def orders_sync_loop() -> None:
+    seeded_accounts: set[int] = set()
     await asyncio.sleep(5)
     while True:
         try:
@@ -254,6 +337,7 @@ async def orders_sync_loop() -> None:
                     set_cache("orders", orders)
                     await sio.emit("orders_update", {"orders": orders})
 
+                    is_initial_seed = acc.id not in seeded_accounts
                     for o in orders:
                         oid = o["order_id"]
                         res = await db.execute(
@@ -268,15 +352,45 @@ async def orders_sync_loop() -> None:
                                 buyer=o["buyer"],
                                 buyer_chat_id=o["buyer_chat_id"],
                                 status=o["status"],
-                                delivered=False,
+                                delivered=is_initial_seed or ("PAID" not in o["status"].upper()),
                                 updated_at=datetime.now(timezone.utc),
                             )
                             db.add(rec)
                             await db.commit()
-                            await sio.emit("new_order", o)
-                            await sio.emit("stats_update", await compute_stats_summary(db, "week"))
+                            if not is_initial_seed:
+                                await sio.emit("new_order", o)
+                                await sio.emit("stats_update", await compute_stats_summary(db, "week"))
+                                acc_name = getattr(acc, "username", None) or f"#{acc.id}"
+                                order_kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {"text": "✅ OK", "callback_data": f"fp_order_ok:{acc.id}:{oid}"},
+                                            {"text": "↩️ Возврат", "callback_data": f"fp_order_refund:{acc.id}:{oid}"},
+                                        ]
+                                    ]
+                                }
+                                await send_tg_event(
+                                    "order",
+                                    f"🎢 Новый заказ #{oid}\n"
+                                    f"────────────────────\n"
+                                    f"👤 Аккаунт: {acc_name}\n"
+                                    f"🛒 Покупатель: {o.get('buyer', '—')}\n"
+                                    f"📦 Товар: {o.get('description', '')}\n"
+                                    f"💰 Сумма: {o.get('price', 0)}",
+                                    reply_markup=order_kb,
+                                )
+                                await plugin_manager.dispatch_event({
+                                    "type": "new_order",
+                                    "order": o,
+                                    "account": {
+                                        "id": acc.id,
+                                        "username": acc.funpay_username,
+                                        "golden_key": acc.golden_key,
+                                        "user_agent": acc.user_agent,
+                                    },
+                                })
 
-                        if not rec.delivered and "PAID" in o["status"].upper():
+                        if not is_initial_seed and not rec.delivered and "PAID" in o["status"].upper():
                             desc_lower = o["description"].lower()
                             for rule in rules:
                                 if rule.lot_keyword.lower() in desc_lower:
@@ -296,11 +410,23 @@ async def orders_sync_loop() -> None:
                                         plugin="AutoDelivery",
                                     )
                                     break
+                    if orders:
+                        await plugin_manager.dispatch_event({
+                            "type": "sync_paid_orders",
+                            "orders": orders,
+                            "account": {
+                                "id": acc.id,
+                                "username": acc.funpay_username,
+                                "golden_key": acc.golden_key,
+                                "user_agent": acc.user_agent,
+                            },
+                        })
+                    seeded_accounts.add(acc.id)
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.debug("Orders sync skipped: %s", exc)
-        await asyncio.sleep(15)
+        await asyncio.sleep(5)
 
 
 @asynccontextmanager
@@ -314,10 +440,11 @@ async def lifespan(fastapi_app: FastAPI):
     chats_task = asyncio.create_task(chats_sync_loop())
     lots_task = asyncio.create_task(lots_sync_loop())
     orders_task = asyncio.create_task(orders_sync_loop())
+    tg_notify_task = asyncio.create_task(tg_notify_bot_loop())
     try:
         yield
     finally:
-        for task in (license_task, funpay_task, chats_task, lots_task, orders_task):
+        for task in (license_task, funpay_task, chats_task, lots_task, orders_task, tg_notify_task):
             task.cancel()
             try:
                 await task
@@ -349,6 +476,8 @@ app.include_router(stats_router)
 app.include_router(settings_router)
 app.include_router(plugins_router)
 app.include_router(vps_router)
+app.include_router(extras_router)
+app.include_router(autorobux_router)
 
 
 @app.get("/health")
