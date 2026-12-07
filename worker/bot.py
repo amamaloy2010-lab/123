@@ -366,7 +366,7 @@ async def cb_vps_gen_code(callback: CallbackQuery) -> None:
         "<b>Код для установки</b>\n\n"
         "1. Подключитесь к VPS по SSH.\n"
         "2. Запустите команду:\n"
-        f"<pre>curl -fsSL {PUBLIC_URL}/install.sh -o install.sh && bash install.sh</pre>\n"
+        f"<pre>curl -fsSL {PUBLIC_URL}/install.sh | sudo bash -s -- --code {code}</pre>\n"
         "3. Когда установщик спросит код, вставьте:\n"
         f"<code>{code}</code>\n\n"
         "Код действует 10 минут. Если он истёк, нажмите «Получить новый код»."

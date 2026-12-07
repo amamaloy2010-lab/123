@@ -110,6 +110,16 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
+if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx "funpay-worker"; then
+  echo "==> Освобождение порта 8000 (остановка старого контейнера funpay-worker)..."
+  docker stop funpay-worker >/dev/null 2>&1 || true
+fi
+
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+  echo "==> Открытие порта 8000/tcp в ufw..."
+  ufw allow 8000/tcp >/dev/null 2>&1 || true
+fi
+
 systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"
 systemctl restart "${SERVICE_NAME}"
