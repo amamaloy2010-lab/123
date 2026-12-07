@@ -1,0 +1,7 @@
+{
+  "name": "AutoRobux API",
+  "version": "2.0.0",
+  "description": "Выдача Robux через поставщика RBXCRATE (GamePass)",
+  "category": "delivery",
+  "access": "Бесплатно"
+}
