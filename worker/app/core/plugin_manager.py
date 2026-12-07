@@ -92,8 +92,39 @@ class PluginManager:
                     f"Failed to load plugin:\n{traceback.format_exc()}",
                 )
 
+    def _state_file(self) -> Path:
+        return self.plugins_dir.parent / "data" / "plugins_state.json"
+
+    def _load_state(self) -> dict[str, bool]:
+        import json  # noqa: PLC0415
+
+        sf = self._state_file()
+        if sf.exists():
+            try:
+                raw = json.loads(sf.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): bool(v) for k, v in raw.items()}
+            except Exception:
+                pass
+        return {}
+
+    def _save_state(self, name: str, enabled: bool) -> None:
+        import json  # noqa: PLC0415
+
+        state = self._load_state()
+        state[name] = enabled
+        sf = self._state_file()
+        try:
+            sf.parent.mkdir(parents=True, exist_ok=True)
+            sf.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
     async def start_all(self) -> None:
+        state = self._load_state()
         for plugin in self.plugins:
+            if state.get(plugin.name) is False:
+                continue
             if await self._safe_call(plugin, "on_start"):
                 self.running_plugins.add(plugin.name)
 
@@ -121,6 +152,7 @@ class PluginManager:
             return None
         if await self._safe_call(plugin, "on_start"):
             self.running_plugins.add(plugin.name)
+            self._save_state(plugin.name, True)
         return {
             "name": plugin.name,
             "version": plugin.version,
@@ -133,6 +165,7 @@ class PluginManager:
             return None
         await self._safe_call(plugin, "on_stop")
         self.running_plugins.discard(plugin.name)
+        self._save_state(plugin.name, False)
         return {"name": plugin.name, "version": plugin.version, "status": "stopped"}
 
     async def dispatch_event(self, data: dict[str, Any]) -> None:

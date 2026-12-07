@@ -1,0 +1,494 @@
+import { useEffect, useRef, useState } from "react";
+import { usePulse } from "../context/PulseContext";
+
+export default function DashboardLayout({
+  activeTab,
+  onTabChange,
+  workspaceMode = "target",
+  onWorkspaceModeChange,
+  onLogout,
+  children,
+}) {
+  const { profile, chats, plugins, logs, socketConnected, workerUrl, syncAll, syncing, appPrefs, updateAppPrefs } =
+    usePulse();
+  const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
+  const [helpMenuOpen, setHelpMenuOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(true);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [docNote, setDocNote] = useState(false);
+
+  const [diagPlugin, setDiagPlugin] = useState("");
+  const [diagOrder, setDiagOrder] = useState("");
+  const [diagDesc, setDiagDesc] = useState("");
+  const [diagWhen, setDiagWhen] = useState("");
+  const [diagDoneMsg, setDiagDoneMsg] = useState("");
+
+  const menuRef = useRef(null);
+  const helpRef = useRef(null);
+
+  const unreadCount = chats.filter((c) => c.unread).length;
+  const isLocal = workerUrl.includes("127.0.0.1") || workerUrl.includes("localhost");
+  const collapsed = Boolean(appPrefs?.sidebarCollapsed);
+  const hiddenNav = appPrefs?.hiddenNavItems || [];
+  const accentMap = { emerald: "#22C55E", blue: "#3B82F6", violet: "#8B5CF6", amber: "#F59E0B" };
+  const accentHex = accentMap[appPrefs?.accentColor] || "#22C55E";
+
+  useEffect(() => {
+    const onDocClick = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setAvatarMenuOpen(false);
+      }
+      if (helpRef.current && !helpRef.current.contains(e.target)) {
+        setHelpMenuOpen(false);
+        setDocNote(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "F1") {
+        e.preventDefault();
+        setHelpMenuOpen((v) => !v);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
+  const handleCollectDiagnostics = (e) => {
+    e.preventDefault();
+    const report = {
+      app_version: "1.0.0",
+      worker_url: workerUrl,
+      mode: isLocal ? "local" : "vps",
+      socket_connected: socketConnected,
+      funpay_user: profile?.funpay_username || null,
+      funpay_id: profile?.funpay_id || null,
+      active_plugins: plugins.filter((p) => p.running || p.enabled).map((p) => p.name),
+      user_report: {
+        plugin: diagPlugin.trim(),
+        order_or_op: diagOrder.trim(),
+        description: diagDesc.trim(),
+        occurred_at: diagWhen.trim(),
+      },
+      recent_logs: logs.slice(-50),
+      collected_at: new Date().toISOString(),
+    };
+    const text = JSON.stringify(report, null, 2);
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `target-diagnostics-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    navigator.clipboard?.writeText?.(text).catch(() => {});
+    setDiagDoneMsg("Файл диагностики сохранён и скопирован! Приложите его к обращению в Telegram.");
+  };
+
+  const mainNav = [
+    ["home", "Главная", "⌂"],
+    ["orders", "Заказы", "🧾"],
+    ["inbox", "Сообщения", "💬", unreadCount > 0 ? unreadCount : null],
+    ["plugins", "Плагины", "🧩"],
+    ["accounts", "Аккаунты", "👤"],
+    ["settings", "Настройки", "⚙"],
+  ].filter(([id]) => !hiddenNav.includes(id));
+
+  const allToolsNav = [
+    ["lots", "Лоты", "📦"],
+    ["financials", "Финансы", "📊"],
+    ["autodelivery", "Автовыдача", "⚡"],
+    ["operations", "Операции", "⇄"],
+    ["blacklist", "Чёрный список", "🛡"],
+    ["proxies", "Прокси", "🌐"],
+    ["diagnostics", "Диагностика", "🩺"],
+    ["subscription", "Подписка", "👑"],
+  ];
+  const toolsNav = allToolsNav
+    .filter(([id]) => {
+      if (hiddenNav.includes(id)) return false;
+      if (workspaceMode === "funpay" && ["proxies", "diagnostics", "subscription"].includes(id)) {
+        return false;
+      }
+      return true;
+    });
+
+  const renderNavBtn = ([id, label, icon, badge]) => {
+    const active = activeTab === id;
+    return (
+      <button
+        key={id}
+        type="button"
+        onClick={() => onTabChange(id)}
+        title={collapsed ? label : undefined}
+        style={active ? { color: accentHex, borderColor: `${accentHex}44` } : undefined}
+        className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition ${
+          active
+            ? "bg-[#13251B]/60 border"
+            : "border border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-[#141418]"
+        }`}
+      >
+        <span className="flex items-center gap-2.5 min-w-0">
+          <span className="text-sm leading-none shrink-0">{icon}</span>
+          {!collapsed && <span className="truncate">{label}</span>}
+        </span>
+        {!collapsed && badge ? (
+          <span className="px-1.5 py-0.5 rounded-full bg-[#22C55E] text-[#09090B] text-[10px] font-bold">{badge}</span>
+        ) : null}
+      </button>
+    );
+  };
+
+  return (
+    <div className="h-screen flex bg-[#09090B] text-zinc-100 overflow-hidden">
+      {/* Left Sidebar */}
+      <aside
+        className={`${
+          collapsed ? "w-16" : "w-56"
+        } shrink-0 bg-[#0B0B0D] border-r border-[#1F1F24] flex flex-col justify-between p-3 transition-all`}
+      >
+        <div className="space-y-5 overflow-y-auto">
+          <div className="flex items-center gap-2.5 px-1.5 pt-1">
+            <div className="w-8 h-8 rounded-lg bg-[#13251B] border border-[#1F3D2B] flex items-center justify-center text-[#22C55E] font-bold shrink-0">
+              T
+            </div>
+            {!collapsed && (
+              <div>
+                <div className="text-sm font-bold text-white leading-tight">Target</div>
+                <div className="text-[11px] text-zinc-500">FunPay</div>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-1">{mainNav.map(renderNavBtn)}</div>
+
+          <div className="space-y-1">
+            {!collapsed && (
+              <button
+                type="button"
+                onClick={() => setToolsOpen((v) => !v)}
+                className="w-full px-3 py-1 flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500 hover:text-zinc-300 font-semibold transition"
+              >
+                <span>Инструменты ({toolsNav.length})</span>
+                <span>{toolsOpen ? "▾" : "▸"}</span>
+              </button>
+            )}
+            {(collapsed || toolsOpen) && toolsNav.map(renderNavBtn)}
+          </div>
+        </div>
+
+        <div className="space-y-1.5 pt-3 border-t border-[#1F1F24]">
+          {!collapsed && (
+            <div className="bg-[#0F291E]/60 border border-[#1C4532] rounded-xl px-3 py-2 mb-2">
+              <div className="text-[11px] font-semibold text-[#22C55E]">Бесплатный план</div>
+              <div className="text-[10px] text-zinc-400">{isLocal ? "Локальный Worker" : "Worker на VPS"}</div>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => updateAppPrefs({ sidebarCollapsed: !collapsed })}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-zinc-400 hover:text-zinc-200 hover:bg-[#141418] transition"
+          >
+            <span>{collapsed ? "»" : "«"}</span>
+            {!collapsed && <span>Свернуть меню</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={onLogout}
+            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-rose-400 hover:bg-rose-950/30 transition"
+          >
+            <span>↪</span>
+            {!collapsed && <span>Выход</span>}
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        <header className="h-12 shrink-0 bg-[#0B0B0D] border-b border-[#1F1F24] px-5 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onWorkspaceModeChange?.("target")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition border ${
+                workspaceMode === "target"
+                  ? "bg-[#13251B] border-[#22C55E]/50 text-[#22C55E]"
+                  : "bg-[#141418] border-[#23232A] text-zinc-400 hover:text-white"
+              }`}
+            >
+              <span className="font-bold">T</span>
+              <span>Target</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onWorkspaceModeChange?.("funpay")}
+              className={`inline-flex items-center gap-2 px-3 py-1 rounded-lg text-xs font-medium transition border ${
+                workspaceMode === "funpay"
+                  ? "bg-[#141D2E] border-blue-500/50 text-white"
+                  : "bg-[#141418] border-[#23232A] text-zinc-400 hover:text-white"
+              }`}
+            >
+              {profile?.avatar_url ? (
+                <img src={profile.avatar_url} alt="" className="w-4 h-4 rounded-full object-cover" />
+              ) : (
+                <span className="w-4 h-4 rounded bg-blue-600/25 text-blue-400 text-[10px] font-bold flex items-center justify-center">
+                  F
+                </span>
+              )}
+              <span>{profile?.funpay_username || "Аккаунт"}</span>
+              <span className="text-[10px] px-1.5 py-0.2 rounded bg-blue-600/20 text-blue-400 font-semibold">
+                FunPay
+              </span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {(appPrefs?.showHeaderBalance ?? true) && profile && (
+              <div className="px-2.5 py-1 rounded-lg bg-[#141418] border border-[#23232A] text-[11px] font-semibold text-zinc-200">
+                {Number(profile.balance || 0).toFixed(2)} ₽
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 px-2 text-[11px] text-zinc-400">
+              <span className={`w-2 h-2 rounded-full ${socketConnected ? "bg-[#22C55E]" : "bg-amber-400"}`} />
+              <span>{isLocal ? "Local" : "VPS"}</span>
+            </div>
+
+            {/* Help (?) Dropdown Menu (Image 1) */}
+            <div className="relative" ref={helpRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setHelpMenuOpen((v) => !v);
+                  setAvatarMenuOpen(false);
+                }}
+                className={`w-8 h-8 rounded-lg border flex items-center justify-center text-xs font-semibold transition ${
+                  helpMenuOpen
+                    ? "bg-[#18181D] border-[#2E2E38] text-white"
+                    : "bg-[#141418] border-[#23232A] text-zinc-300 hover:text-white"
+                }`}
+                title="Справка (F1)"
+              >
+                ?
+              </button>
+
+              {helpMenuOpen && (
+                <div className="absolute right-0 mt-2 w-64 bg-[#111114] border border-[#27272E] rounded-xl shadow-2xl py-2 z-50">
+                  <div className="px-4 py-1.5 text-xs font-semibold text-white">Справка</div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHelpMenuOpen(false);
+                      setDiagDoneMsg("");
+                      setDiagOpen(true);
+                    }}
+                    className="w-full text-left px-4 py-2 text-xs text-zinc-200 hover:bg-[#18181D] flex items-center gap-2.5"
+                  >
+                    <span>📄</span>
+                    <span>Диагностика для поддержки</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setDocNote(true)}
+                    className="w-full text-left px-4 py-2 text-xs text-zinc-300 hover:bg-[#18181D] flex items-center justify-between"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <span>📖</span>
+                      <span>Документация</span>
+                    </span>
+                    {docNote && <span className="text-[10px] text-zinc-500">Скоро</span>}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHelpMenuOpen(false);
+                      window.electronAPI?.openExternal?.("https://t.me/help_targetbot");
+                    }}
+                    className="w-full text-left px-4 py-2 text-xs text-zinc-200 hover:bg-[#18181D] flex items-center gap-2.5"
+                  >
+                    <span>✈</span>
+                    <span>Поддержка в Telegram</span>
+                  </button>
+
+                  <div className="mt-1.5 pt-2 px-4 border-t border-[#1F1F24] text-[10px] text-zinc-500">
+                    App: 1.0.0 • Worker: 2.6 • Hotkey: F1
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Notification Bell */}
+            <button
+              type="button"
+              onClick={() => onTabChange("settings")}
+              className="w-8 h-8 rounded-lg bg-[#141418] border border-[#23232A] flex items-center justify-center text-xs text-zinc-300 hover:text-white"
+              title="Настройки уведомлений"
+            >
+              🔔
+            </button>
+
+            {/* Top-right Avatar + Dropdown Menu */}
+            <div className="relative" ref={menuRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setAvatarMenuOpen((v) => !v);
+                  setHelpMenuOpen(false);
+                }}
+                className="w-8 h-8 rounded-full bg-[#13251B] border border-[#1F3D2B] flex items-center justify-center text-xs font-bold text-[#22C55E] overflow-hidden hover:border-[#22C55E] transition"
+                title={profile?.funpay_username || "Мой аккаунт"}
+              >
+                {profile?.avatar_url ? (
+                  <img src={profile.avatar_url} alt="" className="w-full h-full object-cover" />
+                ) : (
+                  (profile?.funpay_username || "FP").slice(0, 2).toUpperCase()
+                )}
+              </button>
+
+              {avatarMenuOpen && (
+                <div className="absolute right-0 mt-2 w-48 bg-[#111114] border border-[#27272E] rounded-xl shadow-2xl py-1.5 z-50">
+                  <div className="px-3.5 py-2 text-xs font-semibold text-white border-b border-[#1F1F24]">
+                    Мой аккаунт
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarMenuOpen(false);
+                      onTabChange("accounts");
+                    }}
+                    className="w-full text-left px-3.5 py-2 text-xs text-zinc-300 hover:bg-[#18181D] hover:text-white flex items-center gap-2.5"
+                  >
+                    <span>👤</span>
+                    <span>Профиль</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarMenuOpen(false);
+                      onTabChange("settings");
+                    }}
+                    className="w-full text-left px-3.5 py-2 text-xs text-zinc-300 hover:bg-[#18181D] hover:text-white flex items-center gap-2.5"
+                  >
+                    <span>⚙</span>
+                    <span>Настройки</span>
+                  </button>
+                  <div className="my-1 border-t border-[#1F1F24]" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvatarMenuOpen(false);
+                      onLogout();
+                    }}
+                    className="w-full text-left px-3.5 py-2 text-xs text-rose-400 hover:bg-rose-950/30 flex items-center gap-2.5"
+                  >
+                    <span>↪</span>
+                    <span>Выход</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 overflow-y-auto p-6">{children}</main>
+      </div>
+
+      {/* Diagnostics Modal (Image 2) */}
+      {diagOpen && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={handleCollectDiagnostics}
+            className="w-full max-w-lg bg-[#111114] border border-[#27272E] rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-base font-bold text-white">Диагностика для поддержки</h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Соберите сведения об ошибке, проверьте файл и приложите его к обращению в Telegram.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiagOpen(false)}
+                className="text-zinc-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-zinc-200">Плагин, если вопрос о нём</label>
+                <input
+                  type="text"
+                  value={diagPlugin}
+                  onChange={(e) => setDiagPlugin(e.target.value)}
+                  placeholder="Например, AutoStars"
+                  className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#22C55E]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-zinc-200">Номер заказа или операции</label>
+                <input
+                  type="text"
+                  value={diagOrder}
+                  onChange={(e) => setDiagOrder(e.target.value)}
+                  className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#22C55E]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-zinc-200">Что произошло</label>
+              <textarea
+                rows={3}
+                value={diagDesc}
+                onChange={(e) => setDiagDesc(e.target.value)}
+                placeholder="Ожидаемый результат и текст ошибки без паролей"
+                className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#22C55E]"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-zinc-200">Когда возникла ошибка</label>
+              <input
+                type="text"
+                value={diagWhen}
+                onChange={(e) => setDiagWhen(e.target.value)}
+                placeholder="Например, сегодня в 14:30 МСК"
+                className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#22C55E]"
+              />
+            </div>
+
+            {diagDoneMsg && <div className="text-xs text-[#22C55E]">{diagDoneMsg}</div>}
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="submit"
+                className="px-4 py-2.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200"
+              >
+                Собрать диагностику
+              </button>
+              <button
+                type="button"
+                onClick={() => window.electronAPI?.openExternal?.("https://t.me/help_targetbot")}
+                className="px-3.5 py-2.5 rounded-xl bg-[#13251B] border border-[#1F3D2B] text-xs text-[#22C55E] hover:bg-[#193325]"
+              >
+                Открыть @help_targetbot ↗
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

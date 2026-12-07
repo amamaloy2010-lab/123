@@ -1,0 +1,43 @@
+{
+    "enabled":  true,
+    "api_key":  "",
+    "delivery_method":  "gamepass",
+    "is_pre_order":  true,
+    "check_ownership":  true,
+    "max_rate_usd":  3.81,
+    "auto_sync_stock":  false,
+    "sync_lot_ids":  [
+
+                     ],
+    "calc_mode":  "exact",
+    "calc_percent":  0.0,
+    "lot_rules":  [
+
+                  ],
+    "only_robux_category":  true,
+    "extract_from_title":  true,
+    "robux_keywords":  "robux,робукс,робуксы,робуксов,рб,rbx,r$",
+    "fallback_unit_robux":  1,
+    "min_robux":  10,
+    "max_robux":  100000,
+    "ignore_keywords":  "",
+    "poll_interval":  20,
+    "templates":  {
+                      "ask_username":  "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\nℹ️ Режим выдачи: {calc_mode_label}\n\n1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).\n\n📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия",
+                      "invalid_username":  "⚠️ Не удалось распознать Roblox username. Используйте 3–20 латинских букв, цифр или _.",
+                      "ask_place_id":  "✅ Ник принят: {roblox_username}.\n\n2️⃣ Отправьте Place ID игры или ссылку вида https://www.roblox.com/games/1234567890/\n(Чтобы изменить ник — отправьте -)",
+                      "invalid_place_id":  "⚠️ Не удалось распознать Place ID. Отправьте только число или ссылку на игру Roblox (или - для сброса).",
+                      "confirm_data":  "📋 Проверьте данные заказа #{order_id}:\n\n👤 Roblox: {roblox_username}\n🎮 Place ID: {place_id}\n💎 К выдаче: {provider_robux} Robux\n\nНапишите +, чтобы подтвердить, или -, чтобы заполнить заново.",
+                      "confirm_hint":  "ℹ️ Для запуска выдачи по заказу #{order_id} отправьте +, или - чтобы ввести данные заново.",
+                      "order_accepted":  "⏳ Данные подтверждены. Заказ #{order_id} передан поставщику RBXCRATE. Статус проверяется автоматически.",
+                      "order_in_progress":  "⏳ Заказ #{order_id} уже в работе у поставщика ({roblox_username}, {provider_robux} R$). Ожидайте завершения.",
+                      "order_completed":  "✅ Заказ #{order_id} выполнен!\nВыдано: {provider_robux} Robux для {roblox_username}.\n\nСпасибо за покупку!",
+                      "gamepass_not_found":  "⚠️ Game Pass ровно на {provider_robux} Robux не найден в игре {place_id}. Создайте пасс за эту цену, отключите Regional Pricing и отправьте + (или - для сброса).",
+                      "regional_pricing":  "⚠️ RBXCRATE не смог обработать Game Pass из-за региональных цен. Отключите Regional Pricing, подождите 1–2 минуты и отправьте +.",
+                      "user_not_found":  "⚠️ Игрок {roblox_username} не найден или владелец Game Pass не совпадает. Отправьте - чтобы ввести ник заново.",
+                      "owner_called":  "⏳ По заказу #{order_id} сейчас недостаточно средств у поставщика. Мы уже позвали владельца в этот чат!",
+                      "rate_too_high":  "⏳ Заказ #{order_id} поставлен на проверку администратору (высокий курс поставщика). Скоро всё проверим!",
+                      "cmd_guide":  "📘 Как создать игру и GamePass в Roblox:\n\n1️⃣ Откройте create.roblox.com и выберите публичную игру (Public).\n2️⃣ Перейдите в Monetization → Passes → Create a Pass.\n3️⃣ Откройте созданный пасс → Sales → включите «Item for Sale».\n4️⃣ Укажите точную цену в Robux, отключите Regional Pricing и нажмите Save Changes.\n5️⃣ Откройте страницу игры на roblox.com и отправьте ссылку вида https://www.roblox.com/games/1234567890/",
+                      "cmd_mode":  "ℹ️ Режим выдачи Robux: {calc_mode_label}\n\nЕсли хотите уточнить расчёт по конкретному лоту — скиньте ссылку на лот!"
+                  }
+}

@@ -101,6 +101,22 @@ async def autorobux_cancel_order(order_id: str, request: Request) -> dict[str, A
     return await p.cancel_order(order_id)
 
 
+@router.post("/orders/{order_id}/greet")
+async def autorobux_greet_order(order_id: str, request: Request) -> dict[str, Any]:
+    """Вручную отправить покупателю стартовое сообщение по заказу (если бот промолчал)."""
+    p = _get_plugin(request)
+    sent = await p.send_opener(order_id)
+    return {"ok": sent, "order_id": order_id, "state": p.get_state()}
+
+
+@router.post("/resume-orders")
+async def autorobux_resume_orders(request: Request) -> dict[str, Any]:
+    """Принудительно дослать стартовые сообщения по всем незавершённым заказам."""
+    p = _get_plugin(request)
+    sent = await p.resume_stale_orders()
+    return {"sent": sent, "state": p.get_state()}
+
+
 @router.post("/test-sale")
 async def autorobux_test_sale(req: TestSaleReq, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)

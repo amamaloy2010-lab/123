@@ -1,0 +1,88 @@
+import axios from "axios";
+
+function getClient() {
+  const baseURL = localStorage.getItem("worker_url");
+  const token = localStorage.getItem("worker_token");
+
+  if (!baseURL) {
+    throw new Error("Адрес воркера не задан");
+  }
+
+  return axios.create({
+    baseURL,
+    timeout: 10000,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+}
+
+export async function fetchPlugins() {
+  const { data } = await getClient().get("/api/plugins");
+  return data;
+}
+
+export async function startPlugin(name) {
+  const { data } = await getClient().post(
+    `/api/plugins/${encodeURIComponent(name)}/start`
+  );
+  return data;
+}
+
+export async function stopPlugin(name) {
+  const { data } = await getClient().post(
+    `/api/plugins/${encodeURIComponent(name)}/stop`
+  );
+  return data;
+}
+
+export async function fetchAutoRobuxState(refresh = false) {
+  const { data } = await getClient().get("/api/autorobux/state", {
+    params: refresh ? { refresh: true } : {},
+    timeout: refresh ? 45000 : 10000,
+  });
+  return data;
+}
+
+export async function updateAutoRobuxConfig(patch) {
+  const { data } = await getClient().post("/api/autorobux/config", { patch });
+  return data;
+}
+
+export async function deleteAutoRobuxKey() {
+  const { data } = await getClient().delete("/api/autorobux/key");
+  return data;
+}
+
+export async function checkAutoRobuxConnection() {
+  const { data } = await getClient().post("/api/autorobux/check-rbx");
+  return data;
+}
+
+export async function syncAutoRobuxOrder(orderId) {
+  const { data } = await getClient().post(`/api/autorobux/orders/${encodeURIComponent(orderId)}/sync`);
+  return data;
+}
+
+export async function forceAutoRobuxOrder(orderId) {
+  const { data } = await getClient().post(`/api/autorobux/orders/${encodeURIComponent(orderId)}/force`);
+  return data;
+}
+
+export async function cancelAutoRobuxOrder(orderId) {
+  const { data } = await getClient().post(`/api/autorobux/orders/${encodeURIComponent(orderId)}/cancel`);
+  return data;
+}
+
+export async function greetAutoRobuxOrder(orderId) {
+  const { data } = await getClient().post(`/api/autorobux/orders/${encodeURIComponent(orderId)}/greet`);
+  return data;
+}
+
+export async function resumeAutoRobuxOrders() {
+  const { data } = await getClient().post("/api/autorobux/resume-orders");
+  return data;
+}
+
+export async function createAutoRobuxTestSale(robux = 30) {
+  const { data } = await getClient().post("/api/autorobux/test-sale", { robux });
+  return data;
+}

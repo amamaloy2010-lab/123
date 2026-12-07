@@ -495,6 +495,7 @@ async def system_update() -> dict[str, str]:
             "sleep 1 && "
             "curl -fsSL https://github.com/amamaloy2010-lab/123/archive/refs/heads/main.tar.gz -o /tmp/ft_upd.tar.gz && "
             "tar -xzf /tmp/ft_upd.tar.gz -C /tmp && "
+            "for d in /opt/funpay-target/worker/plugins/*/; do name=$(basename \"$d\"); [ ! -d \"/tmp/123-main/worker/plugins/$name\" ] && rm -rf \"$d\"; done && "
             "cp -rf /tmp/123-main/worker/* /opt/funpay-target/worker/ && "
             "rm -rf /tmp/ft_upd.tar.gz /tmp/123-main && "
             "systemctl restart funpay-worker"

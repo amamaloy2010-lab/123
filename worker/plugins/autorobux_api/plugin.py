@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import re
 import time
@@ -16,16 +17,47 @@ import httpx
 from app.core.plugin_base import BasePlugin
 
 RBXCRATE_BASE = "https://rbxcrate.com"
-DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "autorobux_api"
+DATA_DIR = Path(os.environ.get("AUTOROBUX_DATA_DIR") or (Path(__file__).resolve().parent.parent.parent / "data" / "autorobux_api"))
+# Каталог с «затравкой» данных, которая коммитится в репозиторий.
+# На Render диск эфемерный: после редеплоя DATA_DIR пуст, поэтому заказы читаем отсюда.
+SEED_DIR = Path(__file__).resolve().parent / "data"
 CONFIG_PATH = DATA_DIR / "config.json"
 ORDERS_PATH = DATA_DIR / "orders.json"
 LOGS_PATH = DATA_DIR / "logs.json"
+SEED_ORDERS_PATH = SEED_DIR / "orders.json"
 
 DEFAULT_TEMPLATES = {
     "ask_username": (
         "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\n"
         "ℹ️ Режим выдачи: {calc_mode_label}\n\n"
         "1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).\n\n"
+        "📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия"
+    ),
+    "continue_order": (
+        "💎 Заказ #{order_id} на {ordered_robux} Robux в работе.\n"
+        "{next_step_hint}\n\n"
+        "📌 Команды: !гайд | !режим | !старт — показать это сообщение заново"
+    ),
+    "continue_default_hint": (
+        "ℹ️ Продолжаем оформление — просто ответьте на сообщение выше, "
+        "или отправьте !старт, чтобы получить инструкцию заново."
+    ),
+    "continue_need_username": "1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).",
+    "continue_need_place_id": (
+        "2️⃣ Отправьте Place ID игры или ссылку вида https://www.roblox.com/games/1234567890/ "
+        "(ник: {roblox_username})."
+    ),
+    "continue_need_confirm": (
+        "📋 Данные приняты (ник {roblox_username}, Place ID {place_id}). "
+        "Напишите + для запуска выдачи или - чтобы заполнить заново."
+    ),
+    "continue_await_fix": "⚠️ Нужно поправить данные заказа. Отправьте - чтобы ввести ник заново или + чтобы повторить отправку.",
+    "continue_in_progress": "⏳ Заказ уже передан поставщику ({roblox_username}, {provider_robux} R$) и выполняется автоматически.",
+    "continue_completed": "✅ Заказ #{order_id} уже выполнен. Если нужен новый заказ — просто оформите его на FunPay.",
+    "no_active_order": (
+        "ℹ️ У вас нет активного заказа в работе.\n\n"
+        "Если вы только что оплатили лот — подождите пару секунд, заказ подхватится автоматически.\n"
+        "Если вы хотите сделать заказ — оформите его на FunPay, и я сразу напишу инструкцию.\n\n"
         "📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия"
     ),
     "invalid_username": (
@@ -40,14 +72,14 @@ DEFAULT_TEMPLATES = {
         "⚠️ Не удалось распознать Place ID. Отправьте только число или ссылку на игру Roblox (или - для сброса)."
     ),
     "confirm_data": (
-        "📋 Проверьте данные заказа #{order_id}:\n\n"
+        "3️⃣ Проверьте данные заказа #{order_id}:\n\n"
         "👤 Roblox: {roblox_username}\n"
         "🎮 Place ID: {place_id}\n"
         "💎 К выдаче: {provider_robux} Robux\n\n"
         "Напишите +, чтобы подтвердить, или -, чтобы заполнить заново."
     ),
     "confirm_hint": (
-        "ℹ️ Для запуска выдачи по заказу #{order_id} отправьте +, или - чтобы ввести данные заново."
+        "ℹ️ Для запуска выдачи по заказу #{order_id} отправьте +."
     ),
     "order_accepted": (
         "⏳ Данные подтверждены. Заказ #{order_id} передан поставщику RBXCRATE. Статус проверяется автоматически."
@@ -109,6 +141,9 @@ DEFAULT_CONFIG = {
     "max_robux": 100000,
     "ignore_keywords": "",
     "poll_interval": 20,
+    "chat_scan_limit": 5,
+    "resume_cooldown": 90,
+    "opener_repeat_limit": 1,
     "templates": dict(DEFAULT_TEMPLATES),
 }
 
@@ -130,19 +165,28 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self._market_cache: dict[str, Any] = {"ts": 0.0, "ok": False, "balance": None, "tiers": [], "stock": {}}
         self._poll_task: asyncio.Task[None] | None = None
         self._account_auth: dict[str, str] = {}
+        self._greet_attempt: dict[str, float] = {}
+        self._greet_count: dict[str, int] = {}
+        self._resume_task: asyncio.Task[None] | None = None
+        self._resume_checked: dict[str, float] = {}
         self._load_all()
 
     def _load_json(self, path: Path, default: Any) -> Any:
         try:
             if path.is_file():
-                return json.loads(path.read_text(encoding="utf-8"))
+                # utf-8-sig — чтобы корректно читать файлы с BOM (PowerShell пишет BOM)
+                return json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             pass
         return default
 
     def _save_json(self, path: Path, data: Any) -> None:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            # На Render каталог может быть read-only — не роняем плагин из-за этого
+            print(f"[AutoRobux API] Не удалось сохранить {path.name}: {exc}")
 
     def _load_all(self) -> None:
         raw_cfg = self._load_json(CONFIG_PATH, {})
@@ -155,9 +199,20 @@ class AutoRobuxAPIPlugin(BasePlugin):
         cfg["templates"] = tpl
         self.config = cfg
         raw_orders = self._load_json(ORDERS_PATH, {})
+        seeded = False
+        if not raw_orders and SEED_ORDERS_PATH.is_file():
+            # После редеплоя на Render DATA_DIR пуст — восстанавливаем заказы из бандла
+            raw_orders = self._load_json(SEED_ORDERS_PATH, {})
+            seeded = bool(raw_orders)
         self.orders = raw_orders if isinstance(raw_orders, dict) else {}
         raw_logs = self._load_json(LOGS_PATH, [])
         self.logs = raw_logs if isinstance(raw_logs, list) else []
+        if seeded:
+            try:
+                self._save_json(ORDERS_PATH, self.orders)
+            except Exception:
+                pass
+            self._add_log(f"Восстановлено заказов из бандла: {len(self.orders)}")
 
     def _add_log(self, message: str, level: str = "INFO") -> None:
         ts = datetime.now().strftime("%d.%m. %H:%M")
@@ -186,6 +241,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self._add_log("Плагин запущен")
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._poll_loop())
+        if self._resume_task is None or self._resume_task.done():
+            self._resume_task = asyncio.create_task(self._resume_loop())
         await self.log("AutoRobux API запущен")
 
     async def on_stop(self) -> None:
@@ -194,6 +251,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self._add_log("Плагин остановлен")
         if self._poll_task and not self._poll_task.done():
             self._poll_task.cancel()
+        if self._resume_task and not self._resume_task.done():
+            self._resume_task.cancel()
         await self.log("AutoRobux API остановлен")
 
     async def _poll_loop(self) -> None:
@@ -209,6 +268,19 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 break
             except Exception as exc:
                 self._add_log(f"Ошибка фоновой сверки: {exc}", "ERROR")
+
+    async def _resume_loop(self) -> None:
+        """Подхватывает «зависшие» заказы: приветствие не ушло, покупатель молчит и т.п."""
+        await asyncio.sleep(8)
+        while self.config.get("enabled"):
+            try:
+                await asyncio.sleep(max(15, int(self.config.get("poll_interval") or 20)))
+                if self._account_auth.get("golden_key"):
+                    await self.resume_stale_orders()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._add_log(f"Ошибка автовосстановления заказов: {exc}", "ERROR")
 
     async def _rbx_request(self, method: str, path: str, payload: dict | None = None) -> tuple[bool, Any]:
         key = str(self.config.get("api_key") or "").strip()
@@ -273,6 +345,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
             "logs": self.logs,
             "rbx_market": self._market_cache,
             "default_templates": DEFAULT_TEMPLATES,
+            "build": {
+                "plugin_version": self.version,
+                "has_resume": hasattr(self, "resume_stale_orders"),
+                "data_dir": str(DATA_DIR),
+                "seeded_orders": SEED_ORDERS_PATH.is_file(),
+            },
         }
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -462,11 +540,20 @@ class AutoRobuxAPIPlugin(BasePlugin):
         ua = (account or {}).get("user_agent") or self._account_auth.get("user_agent")
         if not gk:
             return 0
+        target = buyer_username.strip().lower()
+        try:
+            from app.routers.chats import _sync_chats_from_funpay  # noqa: PLC0415
+
+            chats = await asyncio.to_thread(_sync_chats_from_funpay, gk, ua)
+            for ch in chats or []:
+                if str(ch.get("name") or "").strip().lower() == target and ch.get("chat_id"):
+                    return int(ch["chat_id"])
+        except Exception:
+            pass
         try:
             from app.routers.funpay import _fetch_chats_sync  # noqa: PLC0415
 
             chats = await asyncio.to_thread(_fetch_chats_sync, gk, ua)
-            target = buyer_username.strip().lower()
             for ch in chats or []:
                 if str(ch.get("name") or "").strip().lower() == target and ch.get("chat_id"):
                     return int(ch["chat_id"])
@@ -474,18 +561,135 @@ class AutoRobuxAPIPlugin(BasePlugin):
             pass
         return 0
 
+    @staticmethod
+    def _is_noise_message(msg: str, bot_name: str = "") -> bool:
+        """Отсекает системные уведомления FunPay и наши же сообщения."""
+        low = (msg or "").strip().lower()
+        if not low:
+            return True
+        if bot_name and low == bot_name.strip().lower():
+            return True
+        noise = (
+            "оплатил заказ",
+            "вернул деньги",
+            "подтвердил успешное выполнение",
+            "не забудьте потом нажать",
+            "подтвердить получение валюты",
+            "оставил отзыв",
+            "не удалось распознать",
+            "отправьте ваш roblox username",
+            "укажите place id",
+            "проверьте данные заказа",
+            "заказ #",
+            "команды:",
+            "режим выдачи",
+            "ник принят",
+            "данные приняты",
+            "выдано:",
+            "ожидайте",
+            "gamepass",
+            "game pass",
+            "готов к принятию",
+        )
+        return any(x in low for x in noise)
+
+    async def _recent_messages(
+        self, chat_id: int, account: dict[str, Any] | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        gk = (account or {}).get("golden_key") or self._account_auth.get("golden_key")
+        ua = (account or {}).get("user_agent") or self._account_auth.get("user_agent")
+        if not gk or not chat_id:
+            return []
+        try:
+            from app.routers.chats import _fetch_chat_history_sync  # noqa: PLC0415
+
+            msgs = await asyncio.to_thread(_fetch_chat_history_sync, gk, ua, int(chat_id))
+        except Exception as exc:
+            self._add_log(f"Не удалось прочитать чат #{chat_id}: {exc}", "WARN")
+            return []
+        return [m for m in (msgs or []) if isinstance(m, dict)][-max(1, limit):]
+
+    async def _was_opener_sent(
+        self, rec: dict[str, Any], bot_name: str, account: dict[str, Any] | None = None
+    ) -> bool:
+        """Проверяет по истории чата, уходило ли уже приветствие по этому заказу."""
+        cid = int(rec.get("buyer_chat_id") or 0)
+        if not cid:
+            return False
+        oid = str(rec.get("order_id") or "").lower()
+        for m in await self._recent_messages(cid, account):
+            text = str(m.get("text") or m.get("last_message") or "").lower()
+            if not text:
+                continue
+            if oid and oid in text:
+                return True
+            if "принят" in text and "robux" in text:
+                return True
+            if "отправьте ваш roblox username" in text:
+                return True
+        return False
+
+    def _can_retry_opener(self, oid: str) -> bool:
+        cd = max(30, int(self.config.get("resume_cooldown") or 90))
+        limit = max(1, int(self.config.get("opener_repeat_limit") or 1))
+        if self._greet_count.get(oid, 0) >= limit:
+            return False
+        return (time.time() - self._greet_attempt.get(oid, 0.0)) >= cd
+
+    def _mark_opener_attempt(self, oid: str) -> None:
+        self._greet_attempt[oid] = time.time()
+        self._greet_count[oid] = self._greet_count.get(oid, 0) + 1
+
+    async def send_opener(self, oid: str, account: dict[str, Any] | None = None) -> bool:
+        """Гарантированно отправляет покупателю стартовое сообщение по заказу."""
+        rec = self.orders.get(oid)
+        if not rec or rec.get("state") == "cancelled":
+            return False
+        if not rec.get("greeted"):
+            # Приветствие не ушло — сначала пробуем штатный путь (он сам подтянет данные заказа)
+            await self._ensure_order_record(
+                {"order_id": oid, "status": rec.get("fp_status") or "PAID"},
+                account or {},
+                notify_buyer=True,
+            )
+            rec = self.orders.get(oid) or rec
+            if rec.get("greeted"):
+                return True
+        cid = int(rec.get("buyer_chat_id") or 0)
+        if not cid and rec.get("buyer_username"):
+            cid = await self._resolve_chat_id(str(rec["buyer_username"]), account)
+            if cid:
+                rec["buyer_chat_id"] = cid
+                self._save_json(ORDERS_PATH, self.orders)
+        if not cid:
+            self._add_log(
+                f"Заказ #{oid}: не удалось найти чат покупателя {rec.get('buyer_username')}", "WARN"
+            )
+            return False
+        self._mark_opener_attempt(oid)
+        await self._send_fp_chat(cid, self._render_tpl("ask_username", rec), account)
+        rec["greeted"] = True
+        rec["updated_at"] = int(time.time())
+        rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
+        self._save_json(ORDERS_PATH, self.orders)
+        self._add_log(f"Заказ #{oid}: покупателю отправлено стартовое сообщение")
+        return True
+
     async def _ensure_order_record(
         self, o: dict[str, Any], acc: dict[str, Any], notify_buyer: bool = False
     ) -> dict[str, Any] | None:
         oid = str(o.get("order_id") or "").strip()
         if not oid:
             return None
+        # Вызов со «сжатым» статусом из send_opener — деталей заказа нет, только ID
+        is_probe = not o.get("description") and not o.get("buyer") and len(o.keys()) <= 2
         fp_status = str(o.get("status") or "").upper()
         is_fp_refund = "REFUND" in fp_status
         is_fp_closed = any(x in fp_status for x in ("CLOSED", "COMPLET", "DONE"))
 
         existing = self.orders.get(oid)
         if existing is not None:
+            existing["fp_status"] = fp_status
             if is_fp_refund and existing.get("state") != "cancelled":
                 existing["state"] = "cancelled"
                 existing["rbx_status"] = "Возврат средств"
@@ -546,12 +750,13 @@ class AutoRobuxAPIPlugin(BasePlugin):
             "rbx_status": "Выдан на FunPay" if is_fp_closed else "Ждёт имя Roblox",
             "last_error": "",
             "greeted": False,
+            "fp_status": fp_status,
             "created_at": int(time.time()),
             "updated_at": int(time.time()),
             "updated_label": str(o.get("date") or datetime.now().strftime("%d.%m, %H:%M")),
         }
         # Check if already registered in RBXCRATE
-        if self.config.get("api_key"):
+        if self.config.get("api_key") and not is_probe:
             ok, info = await self._rbx_request("POST", "/api/orders/info", {"orderId": f"fp_{oid}"})
             if ok and isinstance(info, dict) and info.get("status"):
                 st = str(info.get("status", "")).lower()
@@ -576,6 +781,116 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 await self._send_fp_chat(rec["buyer_chat_id"], self._render_tpl("ask_username", rec), acc)
         return rec
 
+    def _next_step_key(self, rec: dict[str, Any]) -> str:
+        st = str(rec.get("state") or "")
+        if st == "await_username":
+            return "continue_need_username"
+        if st == "await_place_id":
+            return "continue_need_place_id"
+        if st == "await_confirm":
+            return "continue_need_confirm"
+        if st == "await_fix":
+            return "continue_await_fix"
+        if st == "processing":
+            return "continue_in_progress"
+        if st == "completed":
+            return "continue_completed"
+        return "continue_default_hint"
+
+    def _render_continue(self, rec: dict[str, Any]) -> str:
+        hint = self._render_tpl(self._next_step_key(rec), rec).strip()
+        if not hint:
+            hint = self._render_tpl("continue_default_hint", rec)
+        return self._render_tpl("continue_order", rec).replace("{next_step_hint}", hint)
+
+    async def _handle_resume_message(
+        self,
+        cid: int,
+        msg: str,
+        rec: dict[str, Any] | None,
+        account: dict[str, Any] | None = None,
+    ) -> None:
+        """Сообщение покупателя без активного шага — не молчим, а продолжаем оформление."""
+        if rec is None:
+            await self._send_fp_chat(cid, self._render_tpl("no_active_order"), account)
+            return
+        st = str(rec.get("state") or "")
+        low = msg.strip().lower()
+        uname = msg.lstrip("@").strip()
+        rec["buyer_chat_id"] = cid
+        if st == "await_username" and re.fullmatch(r"[A-Za-z0-9_]{3,20}", uname):
+            rec["roblox_username"] = uname
+            rec["state"] = "await_place_id"
+            rec["rbx_status"] = "Ждёт Place ID"
+            rec["updated_at"] = int(time.time())
+            self._save_json(ORDERS_PATH, self.orders)
+            await self._send_fp_chat(cid, self._render_tpl("ask_place_id", rec), account)
+            return
+        if st == "await_place_id":
+            m_pid = re.search(r"games/(\d+)", msg) or re.fullmatch(r"(\d{4,15})", msg)
+            if m_pid:
+                rec["place_id"] = int(m_pid.group(1))
+                rec["state"] = "await_confirm"
+                rec["rbx_status"] = "Ждёт подтверждения"
+                rec["updated_at"] = int(time.time())
+                self._save_json(ORDERS_PATH, self.orders)
+                await self._send_fp_chat(cid, self._render_tpl("confirm_data", rec), account)
+                return
+        if st in ("await_confirm", "await_fix") and low == "+":
+            res = await self.force_order(str(rec.get("order_id")))
+            if res.get("ok"):
+                await self._send_fp_chat(cid, self._render_tpl("order_accepted", rec), account)
+            else:
+                await self._send_fp_chat(cid, self._render_tpl("gamepass_not_found", rec), account)
+            return
+        if st in ("await_confirm", "await_fix") and low == "-":
+            rec["state"] = "await_username"
+            rec["roblox_username"] = ""
+            rec["place_id"] = 0
+            self._save_json(ORDERS_PATH, self.orders)
+            await self._send_fp_chat(cid, self._render_tpl("ask_username", rec), account)
+            return
+        self._save_json(ORDERS_PATH, self.orders)
+        await self._send_fp_chat(cid, self._render_continue(rec), account)
+
+    async def resume_stale_orders(self) -> int:
+        """Досылает стартовые сообщения по заказам, где бот промолчал (например, был выключен)."""
+        if not self.config.get("enabled"):
+            return 0
+        acc = dict(self._account_auth)
+        if not acc.get("golden_key"):
+            return 0
+        active_states = ("await_username", "await_place_id", "await_confirm", "await_fix")
+        bot_name = str(acc.get("username") or "")
+        sent = 0
+        for oid, rec in list(self.orders.items()):
+            try:
+                if rec.get("state") not in active_states:
+                    continue
+                cid = int(rec.get("buyer_chat_id") or 0)
+                if not cid:
+                    cid = await self._resolve_chat_id(str(rec.get("buyer_username") or ""), acc)
+                    if cid:
+                        rec["buyer_chat_id"] = cid
+                        self._save_json(ORDERS_PATH, self.orders)
+                if not cid:
+                    continue
+                if await self._was_opener_sent(rec, bot_name, acc):
+                    if not rec.get("greeted"):
+                        rec["greeted"] = True
+                        rec["buyer_chat_id"] = cid
+                        self._save_json(ORDERS_PATH, self.orders)
+                    continue
+                if not self._can_retry_opener(oid):
+                    continue
+                if await self.send_opener(oid, acc):
+                    sent += 1
+            except Exception as exc:
+                self._add_log(f"Заказ #{oid}: ошибка автовосстановления ({exc})", "WARN")
+        if sent:
+            self._add_log(f"Автовосстановление: отправлено стартовых сообщений — {sent}")
+        return sent
+
     async def on_event(self, data: dict[str, Any]) -> None:
         if not self.config.get("enabled"):
             return
@@ -585,8 +900,16 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
         etype = data.get("type")
         if etype == "sync_paid_orders":
-            for o in data.get("orders") or []:
+            orders = data.get("orders") or []
+            for o in orders:
                 await self._ensure_order_record(o, acc, notify_buyer=True)
+            if acc.get("golden_key"):
+                self._account_auth = {
+                    "golden_key": acc["golden_key"],
+                    "user_agent": acc.get("user_agent", ""),
+                    "username": acc.get("username", ""),
+                }
+            await self.resume_stale_orders()
             return
 
         if etype == "new_order":
@@ -600,20 +923,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
             msg = str(ch.get("last_message") or "").strip()
             if not cid or not msg:
                 return
-            low = msg.lower()
-            # Ignore FunPay system notifications and our own bot messages
-            if (
-                ("оплатил заказ" in low)
-                or ("вернул деньги" in low)
-                or ("подтвердил успешное выполнение" in low)
-                or ("не забудьте потом нажать" in low)
-                or ("подтвердить получение валюты" in low)
-                or ("оставил отзыв" in low)
-                or ("не удалось распознать" in low)
-                or ("отправьте ваш roblox username" in low)
-                or ("укажите place id" in low)
-                or ("проверьте данные заказа" in low)
-            ):
+            low = msg.lower().strip()
+            bot_name = str(acc.get("username") or "")
+            if self._is_noise_message(msg, bot_name):
                 return
             if low == "!гайд":
                 await self._send_fp_chat(cid, self._render_tpl("cmd_guide"), acc)
@@ -622,21 +934,48 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 await self._send_fp_chat(cid, self._render_tpl("cmd_mode"), acc)
                 return
 
-            # Find active order for this buyer/chat
+            # Ищем заказ этого покупателя: сначала активный, потом любой последний
             target_rec = None
+            last_rec = None
             buyer_name = str(ch.get("name") or "").lower()
             for rec in sorted(self.orders.values(), key=lambda x: x.get("created_at", 0), reverse=True):
-                if rec.get("state") in ("await_username", "await_place_id", "await_confirm", "await_fix"):
-                    if (rec.get("buyer_chat_id") and int(rec["buyer_chat_id"]) == cid) or (
-                        buyer_name and str(rec.get("buyer_username") or "").lower() == buyer_name
-                    ):
-                        target_rec = rec
-                        break
+                same_buyer = (rec.get("buyer_chat_id") and int(rec["buyer_chat_id"]) == cid) or (
+                    buyer_name and str(rec.get("buyer_username") or "").lower() == buyer_name
+                )
+                if not same_buyer:
+                    continue
+                if last_rec is None:
+                    last_rec = rec
+                if rec.get("state") in (
+                    "await_username",
+                    "await_place_id",
+                    "await_confirm",
+                    "await_fix",
+                    "processing",
+                ):
+                    target_rec = rec
+                    break
+
+            if low == "!старт" or low == "!start":
+                if target_rec or last_rec:
+                    rec = target_rec or last_rec
+                    rec["buyer_chat_id"] = cid
+                    self._save_json(ORDERS_PATH, self.orders)
+                    await self._send_fp_chat(cid, self._render_continue(rec), acc)
+                else:
+                    await self._send_fp_chat(cid, self._render_tpl("no_active_order"), acc)
+                return
+
             if not target_rec:
+                # Активного шага нет — не молчим, а продолжаем диалог
+                if buyer_name.startswith("funpay") or buyer_name in ("funpay", "support"):
+                    return
+                await self._handle_resume_message(cid, msg, last_rec, acc)
                 return
 
             oid = target_rec["order_id"]
             st = target_rec["state"]
+            target_rec["buyer_chat_id"] = cid
 
             if st == "await_username":
                 uname = msg.lstrip("@").strip()
@@ -704,3 +1043,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
                         await self._send_fp_chat(cid, self._render_tpl(tpl_k, target_rec), acc)
                     return
                 await self._send_fp_chat(cid, self._render_tpl("confirm_hint", target_rec), acc)
+                return
+
+            # Заказ уже в работе — не молчим, отправляем статус и подсказку
+            await self._send_fp_chat(cid, self._render_continue(target_rec), acc)
+
