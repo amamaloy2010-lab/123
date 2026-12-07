@@ -128,6 +128,8 @@ DEFAULT_CONFIG = {
     "is_pre_order": True,
     "check_ownership": False,
     "max_rate_usd": 0.0,
+    "min_balance_usd": 4.0,
+    "auto_disable_lots": True,
     "auto_sync_stock": False,
     "sync_lot_ids": [],
     "calc_mode": "after_fee",  # exact | add_percent | after_fee
@@ -320,7 +322,45 @@ class AutoRobuxAPIPlugin(BasePlugin):
         ) if ok_d and isinstance(dstk, list) else []
         stk_val = stk if ok_s and isinstance(stk, dict) else {}
         self._market_cache = {"ts": now, "ok": True, "balance": bal_val, "tiers": tiers, "stock": stk_val, "err": ""}
+        min_bal = float(self.config.get("min_balance_usd") or 4.0)
+        if (
+            bal_val is not None
+            and self.config.get("auto_disable_lots", True)
+            and float(bal_val) < min_bal
+            and (now - getattr(self, "_last_low_bal_check", 0.0)) > 300.0
+        ):
+            self._last_low_bal_check = now
+            asyncio.create_task(self._disable_gamepass_lots(float(bal_val), min_bal))
         return self._market_cache
+
+    async def _disable_gamepass_lots(self, bal_val: float, min_bal: float) -> None:
+        gk = self._account_auth.get("golden_key")
+        ua = self._account_auth.get("user_agent") or ""
+        if not gk:
+            return
+        try:
+            from app.routers.funpay import fetch_funpay_profile_sync  # noqa: PLC0415
+            from app.routers.lots import _update_lot_sync  # noqa: PLC0415
+
+            profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua)
+            disabled = 0
+            for lot in profile.get("lots") or []:
+                if not lot.get("active", True):
+                    continue
+                title = str(lot.get("title") or "").lower()
+                if any(k in title for k in ("gamepass", "геймпасс", "robux", "робукс")):
+                    try:
+                        await asyncio.to_thread(_update_lot_sync, gk, ua, int(lot["id"]), False, None)
+                        disabled += 1
+                    except Exception:
+                        pass
+            if disabled > 0:
+                self._add_log(
+                    f"⚠️ Баланс RBXCRATE (${bal_val:.2f}) ниже ${min_bal:.2f} — отключено лотов: {disabled}",
+                    "WARN",
+                )
+        except Exception as exc:
+            self._add_log(f"Ошибка автоотключения лотов при низком балансе: {exc}", "ERROR")
 
     def get_state(self) -> dict[str, Any]:
         orders_list = sorted(self.orders.values(), key=lambda x: x.get("created_at", 0), reverse=True)
