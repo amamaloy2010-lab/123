@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cache import clear_cache, get_cache, set_cache
 from app.config import settings
 from app.database import get_db
+from app.funpay_session import get_fp_account, get_fp_http_session
 from app.models import FunPayAccount
 from app.routers.funpay import fetch_funpay_profile_sync
 from app.security import require_worker_auth
@@ -56,6 +57,28 @@ async def _get_active_fp_account(db: AsyncSession) -> FunPayAccount:
     return acc
 
 
+def _get_with_retry(sess, url: str, timeout: int = 20):
+    import time  # noqa: PLC0415
+
+    for attempt in range(4):
+        resp = sess.get(url, timeout=timeout)
+        if resp.status_code != 429:
+            return resp
+        time.sleep(2.0 * (attempt + 1))
+    return resp
+
+
+def _post_with_retry(sess, url: str, headers: dict, data: dict, timeout: int = 20):
+    import time  # noqa: PLC0415
+
+    for attempt in range(4):
+        resp = sess.post(url, headers=headers, data=data, timeout=timeout)
+        if resp.status_code != 429:
+            return resp
+        time.sleep(2.0 * (attempt + 1))
+    return resp
+
+
 def _update_lot_sync(
     golden_key: str,
     user_agent: str,
@@ -63,72 +86,133 @@ def _update_lot_sync(
     active: bool | None = None,
     price: float | None = None,
 ) -> dict:
-    from FunPayAPI import Account  # noqa: PLC0415
+    from bs4 import BeautifulSoup  # noqa: PLC0415
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    lot_fields = account.get_lot_fields(lot_id)
+    sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    edit_url = f"https://funpay.com/lots/offerEdit?offer={lot_id}"
+    r = _get_with_retry(sess, edit_url, timeout=20)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    offer_inp = soup.find("input", {"name": "offer_id"})
+    if not offer_inp:
+        raise ValueError(f"Форма редактирования лота #{lot_id} не найдена")
+    form = offer_inp.find_parent("form")
+    if not form:
+        raise ValueError(f"Форма лота #{lot_id} не найдена")
+
+    fields: dict[str, str] = {"active": "", "deactivate_after_sale": ""}
+    for inp in form.find_all("input"):
+        name = inp.get("name")
+        if not name or name in ("active", "deactivate_after_sale", "deleted"):
+            continue
+        itype = (inp.get("type") or "").lower()
+        if itype == "checkbox":
+            if inp.has_attr("checked"):
+                fields[name] = inp.get("value") or "on"
+        elif itype == "radio":
+            if inp.has_attr("checked"):
+                fields[name] = inp.get("value") or ""
+        else:
+            fields[name] = inp.get("value") or ""
+
+    for inp in form.find_all("input", {"type": "checkbox"}):
+        name = inp.get("name")
+        if name in ("active", "deactivate_after_sale") and inp.has_attr("checked"):
+            fields[name] = "on"
+
+    for ta in form.find_all("textarea"):
+        name = ta.get("name")
+        if name:
+            fields[name] = ta.get_text() or ""
+
+    for sel in form.find_all("select"):
+        name = sel.get("name")
+        if not name:
+            continue
+        opt = sel.find("option", selected=True) or sel.find("option")
+        if opt:
+            fields[name] = opt.get("value") or ""
+
+    if not fields.get("csrf_token") and csrf:
+        fields["csrf_token"] = csrf
+    fields["location"] = "trade"
 
     if active is not None:
-        lot_fields.active = active
-        if hasattr(lot_fields, "fields"):
-            if active:
-                lot_fields.fields["active"] = "on"
-            else:
-                lot_fields.fields.pop("active", None)
-
+        fields["active"] = "on" if active else ""
     if price is not None:
-        lot_fields.price = price
-        if hasattr(lot_fields, "fields"):
-            lot_fields.fields["price"] = str(price)
+        fields["price"] = str(price)
 
-    account.save_lot(lot_fields)
-    return {"lot_id": lot_id, "active": active, "price": price}
+    headers = {
+        "accept": "*/*",
+        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "x-requested-with": "XMLHttpRequest",
+        "origin": "https://funpay.com",
+        "referer": edit_url,
+    }
+    save_resp = _post_with_retry(sess, "https://funpay.com/lots/offerSave", headers=headers, data=fields, timeout=20)
+    save_resp.raise_for_status()
+    j = save_resp.json()
+    if j.get("error") or not j.get("done"):
+        errs = j.get("errors") or []
+        raise ValueError(str(j.get("error") or errs or "Ошибка сохранения лота"))
+    return {
+        "lot_id": str(lot_id),
+        "active": fields.get("active") == "on",
+        "price": float(fields["price"]) if fields.get("price") else price,
+    }
 
 
 def _raise_lots_sync(
     golden_key: str, user_agent: str, category_ids: list[int] | None
 ) -> list[int]:
-    from FunPayAPI import Account  # noqa: PLC0415
-
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    targets = category_ids or []
-    if not targets and getattr(account, "id", None):
-        user_profile = account.get_user(account.id)
-        seen: set[int] = set()
+    account = get_fp_account(golden_key, user_agent)
+    sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent)
+    subcats_by_cat: dict[int, list[int]] = {}
+    if getattr(account, "id", None) or uid:
+        user_profile = account.get_user(getattr(account, "id", None) or uid)
         for lot in user_profile.get_lots() or []:
             sub = getattr(lot, "subcategory", None)
             cat = getattr(sub, "category", None)
             cid = getattr(cat, "id", None)
-            if cid and cid not in seen:
-                seen.add(cid)
-                targets.append(cid)
+            sid = getattr(sub, "id", None)
+            if cid and sid and (not category_ids or cid in category_ids):
+                subcats_by_cat.setdefault(cid, [])
+                if sid not in subcats_by_cat[cid]:
+                    subcats_by_cat[cid].append(sid)
 
     raised: list[int] = []
-    for cid in targets:
+    headers = {
+        "accept": "*/*",
+        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "x-requested-with": "XMLHttpRequest",
+        "origin": "https://funpay.com",
+        "referer": "https://funpay.com/",
+    }
+    for cid, sids in subcats_by_cat.items():
+        if not sids:
+            continue
         try:
-            account.raise_lots(cid)
-            raised.append(cid)
+            r = sess.post(
+                "https://funpay.com/lots/raise",
+                headers=headers,
+                data={"game_id": cid, "node_id": sids[0], "node_ids[]": sids},
+                timeout=15,
+            )
+            if r.status_code == 200 and not r.json().get("error"):
+                raised.append(cid)
         except Exception:
             pass
     return raised
 
 
 def _set_global_hide_sync(golden_key: str, user_agent: str, hidden: bool) -> bool:
-    from FunPayAPI import Account  # noqa: PLC0415
-
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    page_resp = account.method("get", "account/settings", {}, {})
-    html = page_resp.text if hasattr(page_resp, "text") else str(page_resp or "")
-    csrf_match = re.search(r'name=["\']csrf_token["\']\s+value=["\']([^"\']+)["\']', html)
-    payload: dict[str, str] = {}
-    if csrf_match:
-        payload["csrf_token"] = csrf_match.group(1)
+    sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    page_resp = sess.get("https://funpay.com/account/settings", timeout=20)
+    csrf_match = re.search(r'name=["\']csrf_token["\']\s+value=["\']([^"\']+)["\']', page_resp.text)
+    payload: dict[str, str] = {"csrf_token": csrf_match.group(1) if csrf_match else csrf}
     if hidden:
         payload["hide_lots"] = "on"
-    account.method("post", "account/settings", {}, payload)
+    sess.post("https://funpay.com/account/settings", data=payload, timeout=20)
     return hidden
 
 
@@ -138,7 +222,7 @@ async def list_lots(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     if not refresh:
-        cached = get_cache("lots", max_age_seconds=90.0)
+        cached = get_cache("lots", max_age_seconds=180.0)
         if cached is not None:
             return cached
 
@@ -156,6 +240,52 @@ async def list_lots(
     return data
 
 
+def _patch_lots_cache(updates: list[dict], funpay_id: int | None = None) -> None:
+    import json  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    by_id = {str(u["lot_id"]): u for u in updates if u and "lot_id" in u}
+    if not by_id:
+        return
+    cached = get_cache("lots")
+    if cached and isinstance(cached.get("lots"), list):
+        for lot in cached["lots"]:
+            u = by_id.get(str(lot.get("id")))
+            if u is not None:
+                if u.get("active") is not None:
+                    lot["active"] = bool(u["active"])
+                if u.get("price") is not None:
+                    lot["price"] = u["price"]
+        active_cnt = sum(1 for l in cached["lots"] if l.get("active"))
+        cached["active_lots_count"] = active_cnt
+        set_cache("lots", cached)
+        prof = get_cache("profile")
+        if isinstance(prof, dict):
+            prof["active_lots_count"] = active_cnt
+            set_cache("profile", prof)
+
+    if funpay_id:
+        store_file = Path(__file__).resolve().parent.parent.parent / "data" / f"lots_store_{funpay_id}.json"
+        if store_file.exists():
+            try:
+                raw = json.loads(store_file.read_text(encoding="utf-8"))
+                lbs = raw.get("lots_by_subcat") or {}
+                changed = False
+                for cat_lots in lbs.values():
+                    for lot in cat_lots:
+                        u = by_id.get(str(lot.get("id")))
+                        if u is not None:
+                            if u.get("active") is not None:
+                                lot["active"] = bool(u["active"])
+                            if u.get("price") is not None:
+                                lot["price"] = u["price"]
+                            changed = True
+                if changed:
+                    store_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+
 @router.post("/{lot_id}/toggle")
 async def toggle_lot(
     lot_id: int,
@@ -163,11 +293,17 @@ async def toggle_lot(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     acc = await _get_active_fp_account(db)
-    res = await asyncio.to_thread(
-        _update_lot_sync, acc.golden_key, acc.user_agent, lot_id, body.active, None
-    )
+    try:
+        res = await asyncio.to_thread(
+            _update_lot_sync, acc.golden_key, acc.user_agent, lot_id, body.active, None
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Не удалось обновить лот #{lot_id}: {exc}",
+        ) from exc
+    _patch_lots_cache([res], funpay_id=acc.funpay_id)
     await sio.emit("lots_update", {"action": "toggle", **res})
-    clear_cache("lots")
     return res
 
 
@@ -191,19 +327,36 @@ async def bulk_edit_lots(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     acc = await _get_active_fp_account(db)
-    updated: list[dict] = []
-    for lid in body.lot_ids:
-        res = await asyncio.to_thread(
-            _update_lot_sync,
-            acc.golden_key,
-            acc.user_agent,
-            lid,
-            body.active,
-            body.price,
+    sem = asyncio.Semaphore(1)
+    errors: list[str] = []
+
+    async def _one(lid: int) -> dict | None:
+        async with sem:
+            try:
+                res = await asyncio.to_thread(
+                    _update_lot_sync,
+                    acc.golden_key,
+                    acc.user_agent,
+                    lid,
+                    body.active,
+                    body.price,
+                )
+                await asyncio.sleep(0.45)
+                return res
+            except Exception as exc:
+                errors.append(f"#{lid}: {exc}")
+                return None
+
+    results = await asyncio.gather(*(_one(lid) for lid in body.lot_ids))
+    updated = [r for r in results if r is not None]
+    if not updated and errors:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=errors[0],
         )
-        updated.append(res)
+    _patch_lots_cache(updated, funpay_id=acc.funpay_id)
     await sio.emit("lots_update", {"action": "bulk", "updated": updated})
-    return {"updated_count": len(updated), "updated": updated}
+    return {"updated_count": len(updated), "updated": updated, "errors": errors[:5]}
 
 
 @router.post("/raise")

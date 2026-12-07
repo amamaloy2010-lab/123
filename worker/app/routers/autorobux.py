@@ -1,0 +1,108 @@
+"""FastAPI router for AutoRobux API plugin UI & controls."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
+
+from app.security import require_worker_auth
+
+router = APIRouter(
+    prefix="/api/autorobux",
+    tags=["autorobux"],
+    dependencies=[Depends(require_worker_auth)],
+)
+
+
+def _get_plugin(request: Request):
+    mgr = request.app.state.plugin_manager
+    for p in mgr.plugins:
+        if p.name == "AutoRobux API":
+            return p
+    raise HTTPException(status_code=404, detail="AutoRobux API plugin not loaded")
+
+
+class ConfigPatchReq(BaseModel):
+    patch: dict[str, Any]
+
+
+class TestSaleReq(BaseModel):
+    robux: int = 30
+
+
+@router.get("/state")
+async def autorobux_state(request: Request, refresh: bool = False) -> dict[str, Any]:
+    p = _get_plugin(request)
+    if p.config.get("api_key") and (refresh or not p._market_cache.get("ok")):
+        await p.fetch_rbx_market(force=refresh)
+    if refresh:
+        try:
+            import asyncio  # noqa: PLC0415
+            from sqlalchemy import select  # noqa: PLC0415
+            from app.database import async_session_factory  # noqa: PLC0415
+            from app.models import FunPayAccount  # noqa: PLC0415
+            from app.routers.orders import _fetch_orders_history_sync  # noqa: PLC0415
+
+            async with async_session_factory() as db:
+                acc = (
+                    await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+                ).scalar_one_or_none()
+            if acc:
+                hist = await asyncio.to_thread(_fetch_orders_history_sync, acc.golden_key, acc.user_agent, 4)
+                acc_dict = {
+                    "id": acc.id,
+                    "username": acc.funpay_username,
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent,
+                }
+                for o in hist:
+                    await p._ensure_order_record(o, acc_dict, notify_buyer=False)
+        except Exception:
+            pass
+    return p.get_state()
+
+
+@router.post("/config")
+async def autorobux_update_config(req: ConfigPatchReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    return p.update_config(req.patch)
+
+
+@router.delete("/key")
+async def autorobux_delete_key(request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    return p.delete_key()
+
+
+@router.post("/check-rbx")
+async def autorobux_check_rbx(request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    market = await p.fetch_rbx_market(force=True)
+    return {"market": market, "state": p.get_state()}
+
+
+@router.post("/orders/{order_id}/sync")
+async def autorobux_sync_order(order_id: str, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    return await p.sync_order(order_id)
+
+
+@router.post("/orders/{order_id}/force")
+async def autorobux_force_order(order_id: str, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    return await p.force_order(order_id)
+
+
+@router.post("/orders/{order_id}/cancel")
+async def autorobux_cancel_order(order_id: str, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    return await p.cancel_order(order_id)
+
+
+@router.post("/test-sale")
+async def autorobux_test_sale(req: TestSaleReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    rec = p.create_test_sale(max(1, req.robux))
+    return {"order": rec, "state": p.get_state()}

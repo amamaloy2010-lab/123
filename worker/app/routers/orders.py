@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
+from app.funpay_session import get_fp_account, invalidate_fp_account
 from app.models import AutoDeliveryRule, FunPayAccount, OrderRecord
 from app.security import require_worker_auth
 from app.sockets import emit_log, sio
@@ -48,32 +49,72 @@ async def _get_active_fp_account(db: AsyncSession) -> FunPayAccount:
 
 
 def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
-    from FunPayAPI import Account  # noqa: PLC0415
+    account = get_fp_account(golden_key, user_agent)
+    try:
+        _, sells = account.get_sells()
+    except Exception:
+        invalidate_fp_account(golden_key, user_agent)
+        account = get_fp_account(golden_key, user_agent, force_refresh=True)
+        _, sells = account.get_sells()
+    items = []
+    for s in (sells or []):
+        dt = getattr(s, "date", None)
+        date_str = dt.strftime("%d.%m %H:%M") if hasattr(dt, "strftime") else str(dt or "")
+        items.append(
+            {
+                "order_id": str(getattr(s, "id", "")),
+                "description": str(getattr(s, "description", "") or ""),
+                "subcategory": str(getattr(s, "subcategory_name", "") or ""),
+                "price": float(getattr(s, "price", 0.0) or 0.0),
+                "buyer": str(getattr(s, "buyer_username", "") or ""),
+                "buyer_id": getattr(s, "buyer_id", None),
+                "buyer_chat_id": getattr(s, "chat_id", None),
+                "status": str(
+                    getattr(getattr(s, "status", ""), "name", getattr(s, "status", "PAID"))
+                ),
+                "date": date_str,
+            }
+        )
+    return items
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    _, sells = account.get_sells()
-    return [
-        {
-            "order_id": str(getattr(s, "id", "")),
-            "description": str(getattr(s, "description", "") or ""),
-            "price": float(getattr(s, "price", 0.0) or 0.0),
-            "buyer": str(getattr(s, "buyer_username", "") or ""),
-            "buyer_chat_id": getattr(s, "chat_id", None),
-            "status": str(
-                getattr(getattr(s, "status", ""), "name", getattr(s, "status", "PAID"))
-            ),
-            "date": str(getattr(s, "date_text", "") or ""),
-        }
-        for s in (sells or [])[:40]
-    ]
+
+def _fetch_orders_history_sync(golden_key: str, user_agent: str, pages: int = 3) -> list[dict]:
+    account = get_fp_account(golden_key, user_agent)
+    all_sells = []
+    start_from = None
+    for _ in range(max(1, pages)):
+        next_id, sells = account.get_sells(start_from=start_from)
+        if not sells:
+            break
+        all_sells.extend(sells)
+        if not next_id or next_id == start_from:
+            break
+        start_from = next_id
+    items = []
+    seen = set()
+    for s in all_sells:
+        oid = str(getattr(s, "id", ""))
+        if not oid or oid in seen:
+            continue
+        seen.add(oid)
+        dt = getattr(s, "date", None)
+        date_str = dt.strftime("%d.%m %H:%M") if hasattr(dt, "strftime") else str(dt or "")
+        items.append(
+            {
+                "order_id": oid,
+                "description": str(getattr(s, "description", "")),
+                "price": float(getattr(s, "price", 0.0) or 0.0),
+                "buyer": str(getattr(s, "buyer_username", "")),
+                "buyer_chat_id": int(getattr(s, "buyer_id", 0) or 0),
+                "status": str(getattr(getattr(s, "status", ""), "name", getattr(s, "status", ""))),
+                "date": date_str,
+            }
+        )
+    return items
 
 
 def _get_order_detail_sync(golden_key: str, user_agent: str, order_id: str) -> dict:
-    from FunPayAPI import Account  # noqa: PLC0415
-
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
+    account = get_fp_account(golden_key, user_agent)
     order = account.get_order(order_id)
     return {
         "order_id": str(getattr(order, "id", order_id)),
@@ -88,30 +129,42 @@ def _get_order_detail_sync(golden_key: str, user_agent: str, order_id: str) -> d
 def _deliver_order_sync(
     golden_key: str, user_agent: str, order_id: str, text: str
 ) -> int | None:
-    from FunPayAPI import Account  # noqa: PLC0415
+    from app.routers.chats import _find_chat_by_username_sync, _send_chat_message_sync  # noqa: PLC0415
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
+    account = get_fp_account(golden_key, user_agent)
     order = account.get_order(order_id)
     chat_id = getattr(order, "chat_id", None)
     if chat_id is None and getattr(order, "buyer_username", None):
-        chat = account.get_chat_by_name(order.buyer_username, make_request=True)
-        chat_id = getattr(chat, "id", None)
+        chat_id = _find_chat_by_username_sync(golden_key, user_agent, order.buyer_username)
     if chat_id is None:
         raise ValueError("Не найден чат покупателя")
-    account.send_message(chat_id, text)
-    return chat_id
+    _send_chat_message_sync(golden_key, user_agent, int(chat_id), text)
+    return int(chat_id)
 
 
 def _change_order_status_sync(
     golden_key: str, user_agent: str, order_id: str, action: str
 ) -> str:
-    from FunPayAPI import Account  # noqa: PLC0415
+    from app.funpay_session import get_fp_http_session  # noqa: PLC0415
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
     if action == "refund":
-        account.refund(order_id)
+        sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+        resp = sess.post(
+            "https://funpay.com/orders/refund",
+            headers={
+                "accept": "*/*",
+                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "x-requested-with": "XMLHttpRequest",
+                "origin": "https://funpay.com",
+                "referer": f"https://funpay.com/orders/{order_id}/",
+            },
+            data={"id": order_id, "csrf_token": csrf},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        j = resp.json()
+        if j.get("error"):
+            raise ValueError(str(j["error"]))
         return "REFUNDED"
     return "CONFIRMED" if action in ("confirm", "complete") else action.upper()
 
@@ -131,11 +184,13 @@ async def list_orders(
         _fetch_orders_sync, acc.golden_key, acc.user_agent
     )
     now = datetime.now(timezone.utc)
+    oids = [o["order_id"] for o in orders]
+    existing_map: dict[str, OrderRecord] = {}
+    if oids:
+        rows = (await db.execute(select(OrderRecord).where(OrderRecord.order_id.in_(oids)))).scalars().all()
+        existing_map = {r.order_id: r for r in rows}
     for o in orders:
-        res = await db.execute(
-            select(OrderRecord).where(OrderRecord.order_id == o["order_id"])
-        )
-        rec = res.scalar_one_or_none()
+        rec = existing_map.get(o["order_id"])
         if rec is None:
             db.add(
                 OrderRecord(

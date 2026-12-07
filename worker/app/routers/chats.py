@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
+from app.funpay_session import get_fp_account, get_fp_http_session, invalidate_fp_account
 from app.models import AutoReplyRule, ChatCache, FunPayAccount
 from app.security import require_worker_auth
 from app.sockets import sio
@@ -31,7 +33,10 @@ class ChatMessageItem(BaseModel):
     id: str
     author: str
     text: str
+    image_link: str | None = None
     by_bot: bool = False
+    date_label: str = ""
+    time: str = ""
 
 
 class SendMessageRequest(BaseModel):
@@ -65,46 +70,161 @@ async def _get_active_fp_account(db: AsyncSession) -> FunPayAccount:
 
 
 def _sync_chats_from_funpay(golden_key: str, user_agent: str) -> list[dict]:
-    from FunPayAPI import Account  # noqa: PLC0415
+    from bs4 import BeautifulSoup  # noqa: PLC0415
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    chats = account.request_chats() or []
-    return [
-        {
-            "chat_id": int(getattr(c, "id", 0)),
-            "name": str(getattr(c, "name", "") or ""),
-            "last_message": str(getattr(c, "last_message_text", "") or ""),
-            "unread": bool(getattr(c, "unread", False)),
-        }
-        for c in chats[:40]
-        if getattr(c, "id", None)
-    ]
+    sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    resp = sess.get("https://funpay.com/chat/", timeout=15)
+    if resp.status_code in (401, 403):
+        sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+        resp = sess.get("https://funpay.com/chat/", timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    parsed: list[dict] = []
+    for el in soup.find_all("a", {"class": "contact-item"})[:50]:
+        raw_id = el.get("data-id")
+        if not raw_id or not str(raw_id).isdigit():
+            continue
+        name_el = el.find("div", {"class": "media-user-name"})
+        msg_el = el.find("div", {"class": "contact-item-message"})
+        classes = [c.lower() for c in (el.get("class") or [])]
+        parsed.append(
+            {
+                "chat_id": int(raw_id),
+                "name": name_el.get_text(" ", strip=True) if name_el else f"Чат #{raw_id}",
+                "last_message": msg_el.get_text(" ", strip=True) if msg_el else "",
+                "unread": "unread" in classes,
+            }
+        )
+    return parsed
 
 
 def _fetch_chat_history_sync(golden_key: str, user_agent: str, chat_id: int) -> list[dict]:
-    from FunPayAPI import Account  # noqa: PLC0415
+    from bs4 import BeautifulSoup  # noqa: PLC0415
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    messages = account.get_chat_history(chat_id) or []
-    return [
-        {
-            "id": str(getattr(m, "id", "")),
-            "author": str(getattr(m, "author", "") or ""),
-            "text": str(getattr(m, "text", "") or ""),
-            "by_bot": bool(getattr(m, "author_id", None) == account.id),
-        }
-        for m in messages
-    ]
+    sess, _csrf, uid, uname = get_fp_http_session(golden_key, user_agent)
+    resp = sess.get(f"https://funpay.com/chat/?node={chat_id}", timeout=15)
+    if resp.status_code in (401, 403):
+        sess, _csrf, uid, uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+        resp = sess.get(f"https://funpay.com/chat/?node={chat_id}", timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    result: list[dict] = []
+    last_author = "Собеседник"
+    last_by_bot = False
+    last_date_label = ""
+    last_time = ""
+    my_id_str = f"/{uid}/" if uid else ""
+    my_name = (uname or "").lower()
+
+    for item in soup.find_all("div", {"class": "chat-msg-item"}):
+        mid = str(item.get("id") or "").replace("message-", "") or str(len(result) + 1)
+
+        date_sep = item.find("div", {"class": "chat-message-list-date"})
+        if date_sep:
+            last_date_label = date_sep.get_text(" ", strip=True)
+
+        msg_time_el = item.find(["div", "span"], {"class": "chat-msg-date"})
+        if msg_time_el:
+            raw_title = str(msg_time_el.get("title") or "")
+            raw_txt = msg_time_el.get_text(" ", strip=True)
+            m_t = re.search(r"(\d{1,2}:\d{2})", raw_title) or re.search(r"(\d{1,2}:\d{2})", raw_txt)
+            if m_t:
+                t_val = m_t.group(1)
+                last_time = t_val if len(t_val) == 5 else f"0{t_val}"
+        msg_time = last_time
+
+        head = item.find("div", {"class": "media-user-name"})
+        if head:
+            author_link = head.find("a", {"class": "chat-msg-author-link"})
+            if author_link:
+                last_author = author_link.get_text(" ", strip=True)
+                href = str(author_link.get("href") or "")
+                last_by_bot = bool(my_id_str and my_id_str in href) or (
+                    bool(my_name) and last_author.lower() == my_name
+                )
+            else:
+                head_copy = BeautifulSoup(str(head), "html.parser")
+                for rm in head_copy.find_all(["div", "span"], {"class": ["chat-msg-date"]}):
+                    rm.decompose()
+                raw_author = head_copy.get_text(" ", strip=True)
+                last_author = raw_author or "FunPay"
+                last_by_bot = bool(my_name) and last_author.lower() == my_name
+
+        img_el = item.find("a", {"class": "chat-img-link"}) or item.find("img", {"class": "chat-img"})
+        img_url = None
+        if img_el:
+            img_url = img_el.get("href") or img_el.get("src")
+
+        text_el = item.find("div", {"class": "chat-msg-text"}) or item.find("div", {"class": "chat-msg-body"})
+        msg_text = text_el.get_text(" ", strip=True) if text_el else ""
+        if not msg_text and img_url:
+            msg_text = "[Изображение]"
+
+        result.append(
+            {
+                "id": mid,
+                "author": last_author,
+                "text": msg_text,
+                "image_link": str(img_url) if img_url else None,
+                "by_bot": last_by_bot,
+                "date_label": last_date_label,
+                "time": msg_time,
+            }
+        )
+    return result
 
 
 def _send_chat_message_sync(golden_key: str, user_agent: str, chat_id: int, text: str) -> None:
-    from FunPayAPI import Account  # noqa: PLC0415
+    import json  # noqa: PLC0415
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
-    account.send_message(chat_id, text)
+    sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    chat_url = f"https://funpay.com/chat/?node={chat_id}"
+    req_obj = {
+        "action": "chat_message",
+        "data": {"node": chat_id, "last_message": -1, "content": text},
+    }
+    objs = [
+        {
+            "type": "chat_node",
+            "id": chat_id,
+            "tag": "00000000",
+            "data": {"node": chat_id, "last_message": -1, "content": ""},
+        }
+    ]
+    headers = {
+        "accept": "*/*",
+        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "x-requested-with": "XMLHttpRequest",
+        "origin": "https://funpay.com",
+        "referer": chat_url,
+    }
+    payload = {
+        "objects": json.dumps(objs),
+        "request": json.dumps(req_obj),
+        "csrf_token": csrf,
+    }
+    resp = sess.post("https://funpay.com/runner/", headers=headers, data=payload, timeout=20)
+    if resp.status_code == 400 or resp.status_code == 403:
+        sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+        payload["csrf_token"] = csrf
+        resp = sess.post("https://funpay.com/runner/", headers=headers, data=payload, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    action_resp = data.get("response")
+    if isinstance(action_resp, dict) and action_resp.get("error"):
+        raise ValueError(str(action_resp["error"]))
+
+
+def _find_chat_by_username_sync(golden_key: str, user_agent: str, username: str) -> int | None:
+    chats = _sync_chats_from_funpay(golden_key, user_agent)
+    target = username.strip().lower()
+    for c in chats:
+        if c["name"].strip().lower() == target:
+            return c["chat_id"]
+    account = get_fp_account(golden_key, user_agent)
+    chat = account.get_chat_by_name(username, make_request=True)
+    return int(getattr(chat, "id", 0)) or None
 
 
 @router.get("", response_model=list[ChatItem])
@@ -122,12 +242,14 @@ async def list_chats(
         _sync_chats_from_funpay, acc.golden_key, acc.user_agent
     )
     now = datetime.now(timezone.utc)
+    cids = [item["chat_id"] for item in raw_chats]
+    existing_map: dict[int, ChatCache] = {}
+    if cids:
+        rows = (await db.execute(select(ChatCache).where(ChatCache.chat_id.in_(cids)))).scalars().all()
+        existing_map = {r.chat_id: r for r in rows}
 
     for item in raw_chats:
-        res = await db.execute(
-            select(ChatCache).where(ChatCache.chat_id == item["chat_id"])
-        )
-        cached = res.scalar_one_or_none()
+        cached = existing_map.get(item["chat_id"])
         if cached is None:
             db.add(
                 ChatCache(
@@ -152,13 +274,37 @@ async def list_chats(
 @router.get("/{chat_id}/messages", response_model=list[ChatMessageItem])
 async def get_chat_messages(
     chat_id: int,
+    refresh: bool = False,
     db: AsyncSession = Depends(get_db),
 ) -> list[ChatMessageItem]:
+    if not refresh:
+        cached = get_cache(f"chat_msgs_{chat_id}", max_age_seconds=25.0)
+        if isinstance(cached, list):
+            return [ChatMessageItem(**m) for m in cached]
+
     acc = await _get_active_fp_account(db)
     messages = await asyncio.to_thread(
         _fetch_chat_history_sync, acc.golden_key, acc.user_agent, chat_id
     )
+    set_cache(f"chat_msgs_{chat_id}", messages)
     return [ChatMessageItem(**m) for m in messages]
+
+
+@router.get("/by-user/{username}")
+async def get_chat_by_username(
+    username: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    acc = await _get_active_fp_account(db)
+    chat_id = await asyncio.to_thread(
+        _find_chat_by_username_sync, acc.golden_key, acc.user_agent, username
+    )
+    if chat_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Чат с пользователем не найден",
+        )
+    return {"chat_id": chat_id, "username": username}
 
 
 @router.post("/{chat_id}/send")

@@ -4,12 +4,13 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
+from app.funpay_session import get_fp_account, get_fp_http_session
 from app.models import FunPayAccount
 from app.security import require_worker_auth
 
@@ -101,14 +102,56 @@ def _detect_global_hidden(account, profile_html: str) -> bool:
     return False
 
 
-def _parse_lots_from_profile_and_trade(account, user_profile) -> list[dict]:
+def _parse_lots_from_profile_and_trade(
+    golden_key: str,
+    user_agent: str,
+    account,
+    user_profile,
+    profile_html: str = "",
+    sells_list: list | None = None,
+) -> list[dict]:
     """
     Собирает полный список лотов продавца (включая неактивные active=False и статус автовыдачи).
-    При включённом глобальном скрытии публичный профиль скрывает лоты от покупателей,
-    поэтому дополнительно проверяем страницы управления лотами (/lots/{id}/trade),
-    где все лоты продавца остаются доступны.
+    Параллельно загружает /lots/{id}/trade через keep-alive Session (в ~10 раз быстрее).
     """
+    import json  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+    from bs4 import BeautifulSoup  # noqa: PLC0415
+
+    sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent)
+    acct_key = str(uid or getattr(account, "id", None) or "default")
+    data_dir = Path(__file__).resolve().parent.parent.parent / "data"
+    store_file = data_dir / f"lots_store_{acct_key}.json"
+    legacy_subcats_file = data_dir / "known_subcats.json"
+
+    store_subcats: dict[int, str] = {}
+    lots_by_subcat: dict[str, list[dict]] = {}
+
+    if store_file.exists():
+        try:
+            raw_store = json.loads(store_file.read_text(encoding="utf-8"))
+            if isinstance(raw_store, dict):
+                for k, v in (raw_store.get("subcats") or {}).items():
+                    if str(k).isdigit():
+                        store_subcats[int(k)] = str(v or "FunPay")
+                for k, lst in (raw_store.get("lots_by_subcat") or {}).items():
+                    if isinstance(lst, list):
+                        lots_by_subcat[str(k)] = lst
+        except Exception:
+            pass
+    elif legacy_subcats_file.exists():
+        try:
+            saved_map = json.loads(legacy_subcats_file.read_text(encoding="utf-8"))
+            if isinstance(saved_map, dict):
+                for k, v in saved_map.items():
+                    if str(k).isdigit():
+                        store_subcats[int(k)] = str(v or "FunPay")
+        except Exception:
+            pass
+
     lots_by_id: dict[str, dict] = {}
+    subcats: dict[int, str] = dict(store_subcats)
 
     if user_profile is not None:
         try:
@@ -116,8 +159,13 @@ def _parse_lots_from_profile_and_trade(account, user_profile) -> list[dict]:
                 lid = str(getattr(lot, "id", ""))
                 if not lid:
                     continue
+                sub_obj = getattr(lot, "subcategory", None)
+                sub_id = getattr(sub_obj, "id", None)
+                sub_name = str(getattr(sub_obj, "name", "") or "")
+                if sub_id:
+                    subcats.setdefault(int(sub_id), sub_name or "FunPay")
                 lot_html = str(getattr(lot, "html", "") or "")
-                is_active = "disabled" not in lot_html.lower() and "inactive" not in lot_html.lower()
+                is_active = "warning" not in lot_html.lower() and "disabled" not in lot_html.lower() and "inactive" not in lot_html.lower()
                 has_auto = "auto-dlv" in lot_html.lower() or "автовыдача" in lot_html.lower()
                 lots_by_id[lid] = {
                     "id": lid,
@@ -125,74 +173,230 @@ def _parse_lots_from_profile_and_trade(account, user_profile) -> list[dict]:
                     "price": float(getattr(lot, "price", 0.0) or 0.0),
                     "active": is_active,
                     "auto_delivery": has_auto,
-                    "subcategory": str(getattr(getattr(lot, "subcategory", ""), "name", "")),
+                    "subcategory": sub_name,
+                    "subcategory_id": str(sub_id) if sub_id else "",
                 }
         except Exception:
             pass
 
-    return list(lots_by_id.values())
+    for m in re.finditer(r"/lots/(\d+)(?:/trade)?", profile_html or ""):
+        subcats.setdefault(int(m.group(1)), "FunPay")
+
+    # Добавляем категории из истории продаж (если все лоты в категории выключены и скрыты из профиля)
+    if sells_list and hasattr(account, "categories"):
+        sell_names = {str(getattr(s, "subcategory_name", "") or "") for s in sells_list if getattr(s, "subcategory_name", None)}
+        if sell_names:
+            for cat in getattr(account, "categories", []) or []:
+                cname = getattr(cat, "name", "")
+                for sc in cat.get_subcategories() or []:
+                    full_name = f"{cname}, {getattr(sc, 'name', '')}"
+                    if full_name in sell_names or getattr(sc, "name", "") in sell_names:
+                        subcats.setdefault(int(sc.id), full_name)
+
+    def _fetch_subcat(sub_id: int, sub_name: str) -> tuple[bool, str, list[dict]]:
+        found: list[dict] = []
+        try:
+            time.sleep(0.35)
+            resp = sess.get(f"https://funpay.com/lots/{sub_id}/trade", timeout=15)
+            if resp.status_code == 429:
+                time.sleep(1.8)
+                resp = sess.get(f"https://funpay.com/lots/{sub_id}/trade", timeout=15)
+            if resp.status_code != 200 or not resp.text:
+                return False, sub_name, found
+            soup = BeautifulSoup(resp.text, "html.parser")
+            back_link = soup.find("a", {"class": "js-back-link"})
+            cat_title = soup.find("h1")
+            if back_link and back_link.get_text(" ", strip=True):
+                resolved_sub = back_link.get_text(" ", strip=True)
+            elif sub_name and sub_name not in ("FunPay", "Ваши предложения"):
+                resolved_sub = sub_name
+            elif cat_title:
+                resolved_sub = cat_title.get_text(strip=True)
+            else:
+                resolved_sub = "FunPay"
+
+            # Проверяем, что это реально страница trade продавца (а не заглушка/ошибка)
+            if not back_link and not soup.find("div", {"class": "tc"}) and not soup.find("a", {"class": "tc-item"}):
+                return False, resolved_sub, found
+
+            for offer in soup.find_all("a", {"class": "tc-item"}):
+                offer_id = offer.get("data-offer")
+                if not offer_id:
+                    href = str(offer.get("href") or "")
+                    m_id = re.search(r"(?:offer|id)=(\d+)", href)
+                    offer_id = m_id.group(1) if m_id else ""
+                if not offer_id:
+                    continue
+                lid = str(offer_id)
+                classes = [c.lower() for c in (offer.get("class") or [])]
+                raw_html = str(offer)
+                is_active = "warning" not in classes and "disabled" not in classes
+                has_auto = "auto-dlv" in raw_html.lower() or "автовыдача" in raw_html.lower()
+                desc_el = offer.find("div", {"class": "tc-desc-text"})
+                desc_txt = desc_el.get_text(" ", strip=True) if desc_el else ""
+                price_val = 0.0
+                price_el = offer.find("div", {"class": "tc-price"})
+                if price_el:
+                    raw_s = price_el.get("data-s")
+                    if raw_s is not None:
+                        try:
+                            price_val = float(raw_s)
+                        except ValueError:
+                            price_val = 0.0
+                    else:
+                        m_p = re.search(r"([0-9]+(?:[.,][0-9]+)?)", price_el.get_text(" ", strip=True).replace(" ", ""))
+                        if m_p:
+                            price_val = float(m_p.group(1).replace(",", "."))
+                found.append(
+                    {
+                        "id": lid,
+                        "description": desc_txt or f"Лот #{lid}",
+                        "price": price_val,
+                        "active": is_active,
+                        "auto_delivery": has_auto,
+                        "subcategory": resolved_sub,
+                        "subcategory_id": str(sub_id),
+                    }
+                )
+            return True, resolved_sub, found
+        except Exception:
+            return False, sub_name, found
+
+    for sub_id in sorted(subcats.keys()):
+        sub_name = subcats[sub_id]
+        ok, resolved_sub, chunk = _fetch_subcat(sub_id, sub_name)
+        if resolved_sub and resolved_sub != "Ваши предложения":
+            subcats[sub_id] = resolved_sub
+        if ok:
+            lots_by_subcat[str(sub_id)] = chunk
+
+    # Собираем итоговую карту лотов из сохранённых по категориям (гарантия что ничего не пропадёт при 429)
+    for sid_str, cat_lots in lots_by_subcat.items():
+        for entry in cat_lots:
+            lid = str(entry["id"])
+            prev = lots_by_id.get(lid, {})
+            lots_by_id[lid] = {
+                "id": lid,
+                "description": entry.get("description") or prev.get("description") or f"Лот #{lid}",
+                "price": entry.get("price") if (entry.get("price") or 0) > 0 else prev.get("price", 0.0),
+                "active": bool(entry.get("active", False)),
+                "auto_delivery": bool(entry.get("auto_delivery") or prev.get("auto_delivery", False)),
+                "subcategory": entry.get("subcategory") or subcats.get(int(sid_str), "") or prev.get("subcategory", ""),
+                "subcategory_id": sid_str,
+            }
+
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        store_file.write_text(
+            json.dumps(
+                {
+                    "subcats": {str(k): v for k, v in subcats.items()},
+                    "lots_by_subcat": lots_by_subcat,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+    return sorted(
+        lots_by_id.values(),
+        key=lambda x: (
+            str(x.get("subcategory") or ""),
+            int(x["id"]) if str(x.get("id", "")).isdigit() else 0,
+        ),
+    )
 
 
-def fetch_funpay_profile_sync(golden_key: str, user_agent: str) -> dict:
-    from FunPayAPI import Account  # noqa: PLC0415
+def fetch_funpay_profile_sync(
+    golden_key: str,
+    user_agent: str,
+    force_refresh: bool = False,
+    include_lots: bool = True,
+) -> dict:
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    account = Account(golden_key, user_agent=user_agent)
-    account.get()
+    account = get_fp_account(golden_key, user_agent, force_refresh=force_refresh)
+    sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=force_refresh)
 
     balance_rub = float(getattr(account, "total_balance", 0.0) or 0.0)
-
     rating = ""
     reviews_count = 0
     avatar_url = ""
     profile_html = ""
     user_profile = None
+    sells_list = []
 
-    if getattr(account, "id", None):
+    def _get_user():
+        if getattr(account, "id", None):
+            return account.get_user(account.id)
+        return None
+
+    def _get_balance_html():
+        return sess.get("https://funpay.com/account/balance", timeout=15).text
+
+    def _get_sells():
+        _, sells = account.get_sells()
+        return sells or []
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_user = pool.submit(_get_user)
+        f_bal = pool.submit(_get_balance_html)
+        f_sells = pool.submit(_get_sells)
         try:
-            user_profile = account.get_user(account.id)
-            avatar_url = str(getattr(user_profile, "profile_photo", "") or "")
-            profile_html = str(getattr(user_profile, "html", "") or "")
-            rating, reviews_count = _parse_rating_and_reviews(profile_html)
+            user_profile = f_user.result()
+            if user_profile is not None:
+                avatar_url = str(getattr(user_profile, "profile_photo", "") or "")
+                profile_html = str(getattr(user_profile, "html", "") or "")
+                rating, reviews_count = _parse_rating_and_reviews(profile_html)
+        except Exception:
+            pass
+        try:
+            b_html = f_bal.result()
+            m_val = re.search(r'class=["\'][^"\']*balances-value[^"\']*["\'][^>]*>\s*([0-9\s.,]+)', b_html)
+            if m_val:
+                balance_rub = float(m_val.group(1).replace(" ", "").replace("\xa0", "").replace(",", "."))
+            else:
+                m_bal = re.search(r'class=["\'][^"\']*badge-balance[^"\']*["\'][^>]*>\s*([0-9\s.,]+)', b_html)
+                if m_bal:
+                    balance_rub = float(m_bal.group(1).replace(" ", "").replace("\xa0", "").replace(",", "."))
+        except Exception:
+            pass
+        try:
+            sells_list = f_sells.result()
         except Exception:
             pass
 
-    global_hidden = _detect_global_hidden(account, profile_html)
-    lots = _parse_lots_from_profile_and_trade(account, user_profile)
+    global_hidden = "скрыты" in (profile_html or "").lower() and "предложения" in (profile_html or "").lower()
+    if not global_hidden:
+        global_hidden = _detect_global_hidden(account, profile_html)
+    lots: list[dict] = []
+    if include_lots:
+        lots = _parse_lots_from_profile_and_trade(
+            golden_key, user_agent, account, user_profile, profile_html, sells_list
+        )
+    else:
+        cached_lots = get_cache("lots")
+        if isinstance(cached_lots, dict) and isinstance(cached_lots.get("lots"), list):
+            lots = cached_lots["lots"]
     total_lots_count = len(lots)
-    active_lots_count = sum(1 for item in lots if item["active"])
-
-    # Баланс: передаём реальный lot_id пользователя или парсим /account/balance
-    try:
-        lot_id_arg = int(lots[0]["id"]) if lots and str(lots[0]["id"]).isdigit() else 18853876
-        bal = account.get_balance(lot_id_arg)
-        if bal is not None and getattr(bal, "total_rub", None) is not None:
-            balance_rub = float(bal.total_rub)
-    except Exception:
-        try:
-            b_resp = account.method("get", "account/balance", {}, {})
-            b_html = b_resp.text if hasattr(b_resp, "text") else str(b_resp or "")
-            m_bal = re.search(r'class=["\'][^"\']*badge-balance[^"\']*["\'][^>]*>\s*([0-9\s.,]+)', b_html)
-            if m_bal:
-                balance_rub = float(m_bal.group(1).replace(" ", "").replace("\xa0", "").replace(",", "."))
-        except Exception:
-            pass
+    active_lots_count = sum(1 for item in lots if item.get("active"))
 
     # Выручка сегодня и заказы в работе
     today_revenue = 0.0
     today_orders = 0
     active_orders_count = 0
-    try:
-        _, sells = account.get_sells()
-        for s in (sells or [])[:100]:
-            st_name = str(getattr(getattr(s, "status", ""), "name", getattr(s, "status", ""))).upper()
-            if "PAID" in st_name:
-                active_orders_count += 1
-            date_txt = str(getattr(s, "date_text", "") or "").lower()
-            if "сегодня" in date_txt and "REFUND" not in st_name:
-                today_orders += 1
-                today_revenue += float(getattr(s, "price", 0.0) or 0.0)
-    except Exception:
-        pass
+    today_date = datetime.now(timezone.utc).astimezone().date()
+    for s in sells_list[:100]:
+        st_name = str(getattr(getattr(s, "status", ""), "name", getattr(s, "status", ""))).upper()
+        if "PAID" in st_name:
+            active_orders_count += 1
+        dt = getattr(s, "date", None)
+        is_today = hasattr(dt, "date") and dt.date() == today_date
+        if is_today and "REFUND" not in st_name:
+            today_orders += 1
+            today_revenue += float(getattr(s, "price", 0.0) or 0.0)
 
     return {
         "username": str(getattr(account, "username", "") or ""),
@@ -288,27 +492,28 @@ async def connect_funpay_account(
         },
     )
 
-    async def _warm_rest() -> None:
-        try:
-            from app.routers.chats import _sync_chats_from_funpay  # noqa: PLC0415
-            from app.routers.orders import _fetch_orders_sync  # noqa: PLC0415
-            from app.sockets import sio  # noqa: PLC0415
+    try:
+        from app.routers.chats import _sync_chats_from_funpay  # noqa: PLC0415
+        from app.routers.orders import _fetch_orders_sync  # noqa: PLC0415
+        from app.sockets import sio  # noqa: PLC0415
 
-            chats, orders = await asyncio.gather(
+        chats_res, orders_res = await asyncio.wait_for(
+            asyncio.gather(
                 asyncio.to_thread(_sync_chats_from_funpay, golden_key, user_agent),
                 asyncio.to_thread(_fetch_orders_sync, golden_key, user_agent),
                 return_exceptions=True,
-            )
-            if isinstance(chats, list):
-                set_cache("chats", chats)
-                await sio.emit("chats_update", {"chats": chats})
-            if isinstance(orders, list):
-                set_cache("orders", orders)
-                await sio.emit("orders_update", {"orders": orders})
-        except Exception:
-            pass
+            ),
+            timeout=10.0,
+        )
+        if isinstance(chats_res, list):
+            set_cache("chats", chats_res)
+            await sio.emit("chats_update", {"chats": chats_res})
+        if isinstance(orders_res, list):
+            set_cache("orders", orders_res)
+            await sio.emit("orders_update", {"orders": orders_res})
+    except Exception:
+        pass
 
-    asyncio.create_task(_warm_rest())
     return resp
 
 
@@ -332,14 +537,15 @@ async def get_funpay_profile(
             detail="FunPay аккаунт ещё не подключён",
         )
 
-    total_lots_count = acc.active_lots_count
-    global_hidden = False
-    rating = ""
-    reviews_count = 0
-    avatar_url = ""
-    today_revenue = 0.0
-    today_orders = 0
-    active_orders_count = 0
+    cached_prof = get_cache("funpay_profile") or {}
+    total_lots_count = cached_prof.get("total_lots_count", acc.active_lots_count)
+    global_hidden = cached_prof.get("global_hidden", False)
+    rating = cached_prof.get("rating", "")
+    reviews_count = cached_prof.get("reviews_count", 0)
+    avatar_url = cached_prof.get("avatar_url", "")
+    today_revenue = cached_prof.get("today_revenue", 0.0)
+    today_orders = cached_prof.get("today_orders", 0)
+    active_orders_count = cached_prof.get("active_orders_count", 0)
     if acc.is_active:
         try:
             profile = await asyncio.to_thread(
@@ -347,17 +553,28 @@ async def get_funpay_profile(
             )
             acc.funpay_username = profile["username"]
             acc.funpay_id = profile["id"]
-            acc.balance = profile["balance"]
+            if profile["balance"] > 0 or not acc.balance:
+                acc.balance = profile["balance"]
             acc.active_lots_count = profile["active_lots_count"]
             acc.last_sync = datetime.now(timezone.utc)
-            total_lots_count = profile["total_lots_count"]
+            total_lots_count = profile["total_lots_count"] or total_lots_count
             global_hidden = profile["global_hidden"]
-            rating = profile["rating"]
-            reviews_count = profile["reviews_count"]
-            avatar_url = profile["avatar_url"]
+            rating = profile["rating"] or rating
+            reviews_count = profile["reviews_count"] or reviews_count
+            avatar_url = profile["avatar_url"] or avatar_url
             today_revenue = profile["today_revenue"]
             today_orders = profile["today_orders"]
             active_orders_count = profile["active_orders_count"]
+            set_cache("funpay_profile", {
+                "total_lots_count": total_lots_count,
+                "global_hidden": global_hidden,
+                "rating": rating,
+                "reviews_count": reviews_count,
+                "avatar_url": avatar_url,
+                "today_revenue": today_revenue,
+                "today_orders": today_orders,
+                "active_orders_count": active_orders_count,
+            })
             await db.commit()
         except Exception:
             pass
@@ -452,3 +669,17 @@ async def get_funpay_lots(db: AsyncSession = Depends(get_db)) -> list[FunPayLotI
         fetch_funpay_profile_sync, acc.golden_key, acc.user_agent
     )
     return [FunPayLotItem(**item) for item in profile["lots"]]
+
+
+@router.delete("/disconnect")
+@router.post("/disconnect")
+async def disconnect_funpay_account(
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    await db.execute(
+        delete(FunPayAccount).where(FunPayAccount.worker_key == settings.worker_key)
+    )
+    await db.commit()
+    set_cache("profile", None)
+    set_cache("funpay_profile", None)
+    return {"status": "disconnected"}

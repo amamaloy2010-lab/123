@@ -49,6 +49,7 @@ class RegisterVpsRequest(BaseModel):
     ip: str
     port: int = 8000
     os_info: str = ""
+    worker_token: str | None = None
 
 
 class RegisterVpsResponse(BaseModel):
@@ -126,7 +127,12 @@ async def register_vps_node(
         select(VpsNode).where(VpsNode.ip == body.ip, VpsNode.port == body.port)
     )
     node = result.scalar_one_or_none()
-    worker_token = f"ft_{secrets.token_hex(16)}"
+    if body.worker_token and body.worker_token.strip().startswith("ft_"):
+        worker_token = body.worker_token.strip()
+    elif node is not None and node.worker_token:
+        worker_token = node.worker_token
+    else:
+        worker_token = f"ft_{secrets.token_hex(16)}"
 
     if node is None:
         node = VpsNode(
@@ -145,12 +151,32 @@ async def register_vps_node(
         node.status = "ready"
 
     await db.commit()
+    install_codes[f"DONE_{code_key}"] = {
+        "ip": body.ip,
+        "port": body.port,
+        "worker_token": worker_token,
+        "expires_at": time.time() + INSTALL_CODE_TTL_SECONDS,
+    }
     return RegisterVpsResponse(
         status="registered",
         worker_token=worker_token,
         ip=body.ip,
         port=body.port,
     )
+
+
+@router.get("/install-status/{code}")
+async def get_install_status(code: str) -> dict:
+    code_key = "".join(code.split()).upper()
+    done = install_codes.get(f"DONE_{code_key}")
+    if done and done.get("expires_at", 0) > time.time():
+        return {
+            "ready": True,
+            "ip": done["ip"],
+            "port": done["port"],
+            "worker_token": done["worker_token"],
+        }
+    return {"ready": False}
 
 
 @router.post("/connect", response_model=ConnectVpsResponse)
