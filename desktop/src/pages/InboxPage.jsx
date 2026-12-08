@@ -156,7 +156,7 @@ export default function InboxPage({ initialChatId }) {
       text: val,
       image_link: null,
       by_bot: true,
-      date_label: "Сегодня",
+      date_label: messages[messages.length - 1]?.date_label || "",
       time: nowTime,
     };
     setText("");

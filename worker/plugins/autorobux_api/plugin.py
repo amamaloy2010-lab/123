@@ -127,6 +127,10 @@ DEFAULT_TEMPLATES = {
         "ℹ️ Режим выдачи Robux: {calc_mode_label}\n\n"
         "Если хотите уточнить расчёт по конкретному лоту — скиньте ссылку на лот!"
     ),
+    "paused_to_cmd": (
+        "⏸ Похоже, вы сейчас общаетесь в чате. Автовыдача по заказу #{order_id} приостановлена, чтобы не мешать.\n"
+        "Когда будете готовы продолжить — напишите команду: !выдать"
+    ),
 }
 
 DEFAULT_CONFIG = {
@@ -1084,6 +1088,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
             async def _send_hint_once(tpl_k: str) -> None:
                 if target_rec.get("hint_sent_for_state") == st:
+                    target_rec["state"] = "await_start_cmd"
+                    target_rec["rbx_status"] = "Ждёт !выдать"
+                    target_rec["hint_sent_for_state"] = ""
+                    target_rec["updated_at"] = int(time.time())
+                    self._save_json(ORDERS_PATH, self.orders)
+                    await self._send_fp_chat(cid, self._render_tpl("paused_to_cmd", target_rec), acc)
                     return
                 target_rec["hint_sent_for_state"] = st
                 self._save_json(ORDERS_PATH, self.orders)
