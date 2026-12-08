@@ -582,6 +582,27 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                       >
                         {selectedOrder.paused ? "▶ Возобновить автовыдачу" : "⏸ Стоп автовыдачу"}
                       </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!window.confirm(`Сбросить заказ #${selectedOrder.order_id} и начать выдачу полностью заново?`)) return;
+                          try {
+                            const { createClient } = await import("../../api/workerApi");
+                            const { data } = await createClient().post(`/api/autorobux/orders/${selectedOrder.order_id}/reset`);
+                            await load(true);
+                            if (data?.ok === false) {
+                              window.alert(data?.error || data?.detail || "Не удалось сбросить заказ");
+                            } else {
+                              window.alert("✓ Заказ сброшен, покупателю отправлено стартовое сообщение");
+                            }
+                          } catch (e) {
+                            window.alert(e?.response?.data?.detail || e?.message || "Ошибка сброса заказа");
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-sky-400 hover:border-sky-400"
+                      >
+                        🔄 Начать выдачу заново
+                      </button>
                     </div>
                   </div>
                 )}

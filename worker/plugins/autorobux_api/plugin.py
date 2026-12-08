@@ -507,6 +507,27 @@ class AutoRobuxAPIPlugin(BasePlugin):
         )
         return {"ok": True, "paused": rec["paused"], "order": rec}
 
+    async def reset_order(self, oid: str, account: dict[str, Any] | None = None) -> dict[str, Any]:
+        rec = self.orders.get(oid)
+        if not rec:
+            return {"ok": False, "detail": "Заказ не найден"}
+        init_state = "await_start_cmd" if self.config.get("require_start_command", True) else "await_username"
+        init_rbx = "Ждёт !выдать" if self.config.get("require_start_command", True) else "Ждёт имя Roblox"
+        rec["roblox_username"] = ""
+        rec["place_id"] = 0
+        rec["last_error"] = ""
+        rec["paused"] = False
+        rec["hint_sent_for_state"] = ""
+        rec["greeted"] = False
+        rec["state"] = init_state
+        rec["rbx_status"] = init_rbx
+        rec["updated_at"] = int(time.time())
+        rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
+        self._save_json(ORDERS_PATH, self.orders)
+        self._add_log(f"Заказ #{oid}: выдача сброшена и начата заново")
+        sent = await self.send_opener(oid, account=account, force=True)
+        return {"ok": True, "sent": sent, "order": rec}
+
     def create_test_sale(self, ordered_robux: int = 30) -> dict[str, Any]:
         oid = f"TEST{int(time.time()) % 10000}"
         mode = str(self.config.get("calc_mode", "after_fee"))
