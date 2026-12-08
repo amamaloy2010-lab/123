@@ -207,8 +207,14 @@ export default function Dashboard() {
                     const { createClient } = await import("../api/workerApi");
                     const { data } = await createClient().post("/api/system/update");
                     localStorage.setItem("updated_to_version", updateVersion);
-                    setUpdateMsg(data?.message || "Обновление запущено. Перезапуск...");
-                    setTimeout(() => window.location.reload(), 4000);
+                    if (data?.status === "updated" && window.electronAPI?.stopLocalWorker && window.electronAPI?.startLocalWorker) {
+                      setUpdateMsg("Обновление скачано, перезапуск локального Worker...");
+                      await window.electronAPI.stopLocalWorker();
+                      await window.electronAPI.startLocalWorker();
+                    } else {
+                      setUpdateMsg(data?.message || "Обновление запущено. Перезапуск...");
+                    }
+                    setTimeout(() => window.location.reload(), 2000);
                   } catch (e) {
                     setUpdateMsg(e?.response?.data?.detail || "Не удалось запустить обновление");
                     setUpdating(false);

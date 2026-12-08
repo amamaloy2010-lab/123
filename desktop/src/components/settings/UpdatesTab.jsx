@@ -8,6 +8,8 @@ export default function UpdatesTab() {
   const [scheduledOnly, setScheduledOnly] = useState(appPrefs.scheduledUpdateOnly ?? false);
   const [statusText, setStatusText] = useState("");
   const [checking, setChecking] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState(null);
+  const [modalOpen, setModalOpen] = useState(false);
 
   const isLocal = workerUrl.includes("127.0.0.1") || workerUrl.includes("localhost");
 
@@ -22,10 +24,16 @@ export default function UpdatesTab() {
       if (res.ok) {
         const pkg = await res.json();
         if (pkg?.version && pkg.version !== "1.0.0") {
+          setUpdateInfo({
+            version: pkg.version,
+            changelog: Array.isArray(pkg.changelog) ? pkg.changelog : [],
+          });
+          setModalOpen(true);
           setStatusText(`Доступна новая версия v${pkg.version}. Нажмите «Обновить Worker».`);
           return;
         }
       }
+      setUpdateInfo(null);
       setStatusText("Установлена актуальная стабильная версия.");
     } catch {
       setStatusText("Не удалось проверить обновления.");
@@ -40,7 +48,14 @@ export default function UpdatesTab() {
     try {
       const { createClient } = await import("../../api/workerApi");
       const { data } = await createClient().post("/api/system/update");
-      setStatusText(data?.message || "Обновление запущено, воркер перезапускается...");
+      if (isLocal && data?.status === "updated" && window.electronAPI?.stopLocalWorker && window.electronAPI?.startLocalWorker) {
+        setStatusText("Обновление скачано, перезапуск локального воркера...");
+        await window.electronAPI.stopLocalWorker();
+        const res = await window.electronAPI.startLocalWorker();
+        setStatusText(res?.ok ? "Worker обновлён и перезапущен!" : res?.error || "Ошибка перезапуска");
+      } else {
+        setStatusText(data?.message || "Обновление запущено, воркер перезапускается...");
+      }
     } catch (e) {
       setStatusText(e?.response?.data?.detail || "Не удалось обновить VPS Worker");
     } finally {
@@ -85,18 +100,16 @@ export default function UpdatesTab() {
         </div>
         <div className="flex items-center gap-2">
           <span className="px-2.5 py-1 rounded-lg bg-[#13251B] border border-[#1F3D2B] text-[11px] text-[#22C55E]">
-            Актуален
+            {updateInfo ? `Доступна v${updateInfo.version}` : "Актуален"}
           </span>
-          {!isLocal && (
-            <button
-              type="button"
-              disabled={checking}
-              onClick={updateRemoteWorker}
-              className="px-3 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-60"
-            >
-              ↻ Обновить Worker
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={checking}
+            onClick={updateRemoteWorker}
+            className="px-3 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-60"
+          >
+            ↻ Обновить Worker
+          </button>
           {isLocal && (
             <button
               type="button"
@@ -146,6 +159,57 @@ export default function UpdatesTab() {
           </button>
         </div>
       </div>
+      {modalOpen && updateInfo && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-base font-semibold text-white">🚀 Доступно обновление • v{updateInfo.version}</div>
+                <div className="text-xs text-zinc-400 mt-0.5">Текущая версия: v1.0.0</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="w-7 h-7 rounded-lg text-zinc-400 hover:text-white hover:bg-[#1C1C22] flex items-center justify-center text-xs"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
+              <div className="text-xs font-medium text-zinc-300">Что нового:</div>
+              {updateInfo.changelog?.length > 0 ? (
+                <ul className="space-y-1 text-xs text-zinc-400 list-disc list-inside">
+                  {updateInfo.changelog.map((note, idx) => (
+                    <li key={idx}>{note}</li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-xs text-zinc-400">Исправления ошибок и улучшения стабильности.</div>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="px-3.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white transition"
+              >
+                Позже
+              </button>
+              <button
+                type="button"
+                disabled={checking}
+                onClick={async () => {
+                  setModalOpen(false);
+                  await updateRemoteWorker();
+                }}
+                className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition disabled:opacity-60"
+              >
+                Обновить сейчас
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

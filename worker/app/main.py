@@ -487,8 +487,11 @@ async def health() -> dict[str, str]:
 
 @app.post("/api/system/update")
 async def system_update() -> dict[str, str]:
+    import shutil
     import subprocess
     import sys
+    import tempfile
+    import urllib.request
 
     if sys.platform.startswith("linux"):
         cmd = (
@@ -502,7 +505,30 @@ async def system_update() -> dict[str, str]:
         )
         subprocess.Popen(["bash", "-c", cmd], start_new_session=True)
         return {"status": "updating", "message": "Обновление воркера запущено, перезапуск через пару секунд"}
-    return {"status": "ok", "message": "Локальный воркер: обновите файлы из репозитория"}
+
+    worker_root = Path(__file__).resolve().parent.parent
+    url = "https://github.com/amamaloy2010-lab/123/archive/refs/heads/main.tar.gz"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tgz_path = Path(tmpdir) / "main.tar.gz"
+        urllib.request.urlretrieve(url, tgz_path)
+        with tarfile.open(tgz_path, "r:gz") as tar:
+            tar.extractall(tmpdir)
+        src_worker = Path(tmpdir) / "123-main" / "worker"
+        if not src_worker.is_dir():
+            return {"status": "error", "message": "В архиве GitHub не найдена папка worker/"}
+        plugins_dst = worker_root / "plugins"
+        plugins_src = src_worker / "plugins"
+        if plugins_dst.is_dir() and plugins_src.is_dir():
+            for d in plugins_dst.iterdir():
+                if d.is_dir() and not (plugins_src / d.name).is_dir():
+                    shutil.rmtree(d, ignore_errors=True)
+        for item in src_worker.iterdir():
+            dst = worker_root / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(item, dst)
+    return {"status": "updated", "message": "Обновление скачано с GitHub!"}
 
 
 @app.get("/install.sh", response_class=PlainTextResponse)
