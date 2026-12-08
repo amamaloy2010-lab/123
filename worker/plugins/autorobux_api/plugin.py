@@ -480,6 +480,20 @@ class AutoRobuxAPIPlugin(BasePlugin):
             self._add_log(f"Заказ #{oid} отменён в RBXCRATE", "WARN")
         return {"ok": ok, "res": res, "order": rec}
 
+    def pause_order(self, oid: str, paused: bool = True) -> dict[str, Any]:
+        rec = self.orders.get(oid)
+        if not rec:
+            return {"ok": False, "detail": "Заказ не найден"}
+        rec["paused"] = bool(paused)
+        rec["updated_at"] = int(time.time())
+        rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
+        self._save_json(ORDERS_PATH, self.orders)
+        self._add_log(
+            f"Заказ #{oid}: автовыдача {'приостановлена' if rec['paused'] else 'возобновлена'}",
+            "WARN" if rec["paused"] else "INFO",
+        )
+        return {"ok": True, "paused": rec["paused"], "order": rec}
+
     def create_test_sale(self, ordered_robux: int = 30) -> dict[str, Any]:
         oid = f"TEST{int(time.time()) % 10000}"
         mode = str(self.config.get("calc_mode", "after_fee"))
@@ -1011,6 +1025,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 ):
                     target_rec = rec
                     break
+
+            if target_rec and target_rec.get("paused"):
+                return
 
             if low == "!старт" or low == "!start":
                 if target_rec or last_rec:

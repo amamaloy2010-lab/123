@@ -101,6 +101,15 @@ async def autorobux_cancel_order(order_id: str, request: Request) -> dict[str, A
     return await p.cancel_order(order_id)
 
 
+@router.post("/orders/{order_id}/pause")
+async def autorobux_pause_order(order_id: str, request: Request) -> dict[str, Any]:
+    """Остановить или возобновить автовыдачу по конкретному заказу."""
+    p = _get_plugin(request)
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    paused = bool(body.get("paused", True))
+    return p.pause_order(order_id, paused=paused)
+
+
 @router.post("/orders/{order_id}/greet")
 async def autorobux_greet_order(order_id: str, request: Request) -> dict[str, Any]:
     """Вручную отправить покупателю стартовое сообщение по заказу (если бот промолчал)."""

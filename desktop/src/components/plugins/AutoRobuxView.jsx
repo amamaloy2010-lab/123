@@ -561,6 +561,27 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                           🚀 Отправить в RBXCRATE
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const { createClient } = await import("../../api/workerApi");
+                            await createClient().post(`/api/plugins/autorobux/orders/${selectedOrder.order_id}/pause`, {
+                              paused: !selectedOrder.paused,
+                            });
+                            await load(true);
+                          } catch (e) {
+                            window.alert(e?.response?.data?.detail || e?.message || "Не удалось изменить статус паузы");
+                          }
+                        }}
+                        className={`px-3 py-1.5 rounded-lg bg-[#18181B] border text-xs ${
+                          selectedOrder.paused
+                            ? "border-[#22C55E]/50 text-[#22C55E]"
+                            : "border-amber-500/40 text-amber-400 hover:border-amber-400"
+                        }`}
+                      >
+                        {selectedOrder.paused ? "▶ Возобновить автовыдачу" : "⏸ Стоп автовыдачу"}
+                      </button>
                     </div>
                   </div>
                 )}
