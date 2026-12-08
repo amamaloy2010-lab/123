@@ -251,7 +251,7 @@ export function PulseProvider({ children }) {
       if (cancelled) return;
 
       syncAll(false);
-      intervalId = setInterval(() => syncAll(false), 10000);
+      intervalId = setInterval(() => syncAll(false), 4000);
 
       const wsUrl = workerUrl.replace(/^http/i, "ws");
       socket = io(wsUrl, {

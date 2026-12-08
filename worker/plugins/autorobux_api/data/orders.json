@@ -190,7 +190,8 @@
                      "greeted":  true,
                      "fp_status":  "PAID",
                      "created_at":  1796708166,
-                     "updated_at":  1796708852,
-                     "updated_label":  "08.12, 10:47"
+                     "updated_at":  1796710033,
+                     "updated_label":  "08.12, 11:07",
+                     "paused":  false
                  }
 }

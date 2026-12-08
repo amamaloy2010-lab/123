@@ -488,8 +488,22 @@ export default function ConnectScreen() {
 
                     <div className="flex items-center gap-2 text-[10px] text-zinc-500">
                       <div className="flex-1 h-px bg-[#1F1F24]" />
-                      <span>или вставьте токен вручную</span>
+                      <span>или подключитесь вручную (IP и токен)</span>
                       <div className="flex-1 h-px bg-[#1F1F24]" />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs text-zinc-400">IP-адрес и порт VPS</label>
+                        <span className="text-[11px] text-zinc-500">Например: 89.125.120.44:8000</span>
+                      </div>
+                      <input
+                        type="text"
+                        value={vpsHost}
+                        onChange={(e) => setVpsHost(e.target.value)}
+                        placeholder="89.125.120.44:8000 (оставьте пустым для авто-поиска)"
+                        className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-[#22C55E]"
+                      />
                     </div>
 
                     <div className="space-y-1.5">

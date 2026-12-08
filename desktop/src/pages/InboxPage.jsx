@@ -68,7 +68,7 @@ export default function InboxPage({ initialChatId }) {
     };
 
     load(true);
-    const id = setInterval(() => load(false), 3000);
+    const id = setInterval(() => load(false), 1200);
     return () => {
       cancelled = true;
       clearInterval(id);
@@ -333,6 +333,15 @@ export default function InboxPage({ initialChatId }) {
                   messages.map((m, idx) => {
                     const prevLabel = idx > 0 ? messages[idx - 1].date_label : "";
                     const showDate = Boolean(m.date_label && m.date_label !== prevLabel);
+                    const authorLow = String(m.author || "").toLowerCase();
+                    const isSystem =
+                      m.is_system ||
+                      authorLow === "funpay" ||
+                      authorLow === "система" ||
+                      (!m.by_bot &&
+                        /^(покупатель\s+\S+\s+(оплатил|подтвердил)|заказ\s+#[a-z0-9]+\s+(возвращён|отменён)|открыт\s+спор)/i.test(
+                          String(m.text || "").trim()
+                        ));
                     return (
                       <div key={m.id} className="space-y-2">
                         {showDate && (
@@ -342,29 +351,41 @@ export default function InboxPage({ initialChatId }) {
                             </span>
                           </div>
                         )}
-                        <div className={`flex ${m.by_bot ? "justify-end" : "justify-start"}`}>
-                          <div
-                            className={`max-w-[75%] rounded-2xl px-3.5 py-2 text-xs ${
-                              m.by_bot
-                                ? "bg-[#13251B] border border-[#1F3D2B] text-zinc-100"
-                                : "bg-[#18181D] border border-[#23232A] text-zinc-200"
-                            }`}
-                          >
-                            {m.image_link && (
-                              <img
-                                src={m.image_link}
-                                alt="Вложение"
-                                onClick={() => window.electronAPI?.openExternal?.(m.image_link)}
-                                className="max-w-xs rounded-lg mb-1.5 cursor-pointer border border-[#27272E]"
-                              />
-                            )}
-                            {m.text && <div className="whitespace-pre-wrap break-words">{m.text}</div>}
-                            <div className="flex items-center justify-end gap-1.5 mt-1 text-[10px] text-zinc-400">
-                              <span>{m.by_bot ? `${m.author} · ${m.time || ""}` : `${m.author} · ${m.time || ""}`}</span>
-                              {m.by_bot && <span className="text-[#22C55E]">✓</span>}
+                        {isSystem ? (
+                          <div className="flex justify-center my-1.5">
+                            <div className="max-w-[85%] rounded-xl px-3.5 py-2 bg-[#141824] border border-[#24304D] text-[11px] text-sky-200/90 text-center space-y-0.5">
+                              <div className="flex items-center justify-center gap-1.5 text-[10px] font-semibold text-sky-400">
+                                <span>🔔 FunPay · Оповещение</span>
+                                {m.time && <span className="text-sky-400/70">· {m.time}</span>}
+                              </div>
+                              {m.text && <div className="whitespace-pre-wrap break-words leading-relaxed">{m.text}</div>}
                             </div>
                           </div>
-                        </div>
+                        ) : (
+                          <div className={`flex ${m.by_bot ? "justify-end" : "justify-start"}`}>
+                            <div
+                              className={`max-w-[75%] rounded-2xl px-3.5 py-2 text-xs ${
+                                m.by_bot
+                                  ? "bg-[#13251B] border border-[#1F3D2B] text-zinc-100"
+                                  : "bg-[#18181D] border border-[#23232A] text-zinc-200"
+                              }`}
+                            >
+                              {m.image_link && (
+                                <img
+                                  src={m.image_link}
+                                  alt="Вложение"
+                                  onClick={() => window.electronAPI?.openExternal?.(m.image_link)}
+                                  className="max-w-xs rounded-lg mb-1.5 cursor-pointer border border-[#27272E]"
+                                />
+                              )}
+                              {m.text && <div className="whitespace-pre-wrap break-words">{m.text}</div>}
+                              <div className="flex items-center justify-end gap-1.5 mt-1 text-[10px] text-zinc-400">
+                                <span>{`${m.author} · ${m.time || ""}`}</span>
+                                {m.by_bot && <span className="text-[#22C55E]">✓</span>}
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })
