@@ -361,8 +361,13 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                 <button
                   type="button"
                   onClick={async () => {
-                    await resumeAutoRobuxOrders();
-                    await load(true);
+                    try {
+                      const res = await resumeAutoRobuxOrders();
+                      await load(true);
+                      window.alert(`Готово: отправлено приветствий — ${res?.sent ?? 0}`);
+                    } catch (e) {
+                      window.alert(e?.response?.data?.detail || e?.message || "Ошибка отправки приветствий");
+                    }
                   }}
                   className="text-xs px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-white hover:border-[#22C55E]/50"
                 >
@@ -527,8 +532,17 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                         <button
                           type="button"
                           onClick={async () => {
-                            await greetAutoRobuxOrder(selectedOrder.order_id);
-                            await load(true);
+                            try {
+                              const res = await greetAutoRobuxOrder(selectedOrder.order_id);
+                              await load(true);
+                              if (res?.ok === false) {
+                                window.alert(res?.error || res?.detail || "Не удалось отправить сообщение покупателю");
+                              } else {
+                                window.alert("✓ Приветствие отправлено покупателю в чат FunPay");
+                              }
+                            } catch (e) {
+                              window.alert(e?.response?.data?.detail || e?.message || "Ошибка отправки сообщения");
+                            }
                           }}
                           className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
                         >
@@ -670,22 +684,49 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                   onChange={(v) => saveCfg({ check_ownership: v })}
                 />
               </div>
-              <div className="space-y-1.5">
-                <label className="text-xs text-zinc-300 font-medium">🛡️ Лимит курса ($ за 1000 R$, 0 = без лимита)</label>
-                <div className="flex gap-2">
-                  <NumberInput
-                    step="0.05"
-                    value={cfgDraft.max_rate_usd ?? 0}
-                    onChange={(val) => setCfgDraft({ ...cfgDraft, max_rate_usd: val })}
-                    className="flex-1 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 text-xs text-white outline-none"
-                  />
+              <div className="space-y-2 pt-2 border-t border-[#1F1F24]">
+                <div className="flex items-center justify-between text-xs">
+                  <div>
+                    <div className="text-zinc-200 font-medium">Отключать лоты при низком балансе</div>
+                    <div className="text-[11px] text-zinc-400">
+                      Автоматически выключать лоты GamePass, если баланс RBXCRATE ниже порога
+                    </div>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => saveCfg({ max_rate_usd: Number(cfgDraft.max_rate_usd || 0) })}
-                    className="px-3 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white"
+                    onClick={() => {
+                      const next = !(cfgDraft.auto_disable_lots ?? true);
+                      setCfgDraft({ ...cfgDraft, auto_disable_lots: next });
+                      saveCfg({ auto_disable_lots: next });
+                    }}
+                    className={`w-10 h-5 rounded-full transition relative ${
+                      (cfgDraft.auto_disable_lots ?? true) ? "bg-[#22C55E]" : "bg-zinc-700"
+                    }`}
                   >
-                    Сохранить
+                    <span
+                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+                        (cfgDraft.auto_disable_lots ?? true) ? "left-5" : "left-0.5"
+                      }`}
+                    />
                   </button>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-xs text-zinc-400">Минимальный баланс RBXCRATE ($)</div>
+                  <div className="flex gap-2">
+                    <NumberInput
+                      step="0.5"
+                      value={cfgDraft.min_balance_usd ?? 4}
+                      onChange={(val) => setCfgDraft({ ...cfgDraft, min_balance_usd: val })}
+                      className="flex-1 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 text-xs text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => saveCfg({ min_balance_usd: Number(cfgDraft.min_balance_usd ?? 4) })}
+                      className="px-3 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white"
+                    >
+                      Сохранить
+                    </button>
+                  </div>
                 </div>
               </div>
               <div className="flex items-center justify-between text-xs pt-2 border-t border-[#1F1F24]">
@@ -697,6 +738,9 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                   checked={Boolean(cfgDraft.auto_sync_stock)}
                   onChange={(v) => saveCfg({ auto_sync_stock: v })}
                 />
+              </div>
+              <div className="text-[11px] text-zinc-400 pt-2 border-t border-[#1F1F24]">
+                💡 Минимальный и максимальный курс нужно задать на сайте RBXcrate.
               </div>
             </div>
 

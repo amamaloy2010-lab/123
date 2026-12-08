@@ -10,19 +10,19 @@ import httpx
 API_BASE_URL = os.getenv("TARGET_API_URL", "https://funpay-target-api.onrender.com").rstrip("/")
 SESSION_FILE = Path.home() / ".funpay_target_session.json"
 
-BG_MAIN = "#0B0E14"
-BG_RAIL = "#0F141F"
-BG_CARD = "#121722"
-BG_ELEVATED = "#171E2E"
-BORDER_SUBTLE = "#1E2638"
-ACCENT_INDIGO = "#6366F1"
+BG_MAIN = "#09090B"
+BG_RAIL = "#0D0D0F"
+BG_CARD = "#111114"
+BG_ELEVATED = "#18181B"
+BORDER_SUBTLE = "#232329"
+ACCENT_INDIGO = "#22C55E"
 ACCENT_CYAN = "#38BDF8"
-ACCENT_EMERALD = "#10B981"
+ACCENT_EMERALD = "#22C55E"
 ACCENT_AMBER = "#F59E0B"
-ACCENT_ROSE = "#F43F5E"
-TEXT_PRIMARY = "#F8FAFC"
-TEXT_SECONDARY = "#94A3B8"
-TEXT_MUTED = "#64748B"
+ACCENT_ROSE = "#EF4444"
+TEXT_PRIMARY = "#FAFAFA"
+TEXT_SECONDARY = "#A1A1AA"
+TEXT_MUTED = "#71717A"
 
 
 async def main(page: ft.Page) -> None:
@@ -55,11 +55,22 @@ async def main(page: ft.Page) -> None:
         "sio_task": None,
         "sync_task": None,
         "funpay_profile": None,
+        "funpay_golden_key": None,
         "funpay_rebind": False,
         "selected_chat_id": None,
         "stats_period": "week",
         "stats_data": None,
         "live_logs": [],
+        "lots_cache": None,
+        "orders_cache": None,
+        "chats_cache": None,
+        "plugins_cache": None,
+        "accounts_cache": None,
+        "auto_bump_cache": False,
+        "license_active_cache": True,
+        "dash_shell": None,
+        "dash_sidebar_box": None,
+        "dash_body_col": None,
     }
 
     def cancel_tasks() -> None:
@@ -80,6 +91,12 @@ async def main(page: ft.Page) -> None:
                         "worker_connected": state["worker_connected"],
                         "worker_url": state["worker_url"],
                         "token": state["token"],
+                        "funpay_golden_key": state["funpay_golden_key"],
+                        "funpay_profile": state["funpay_profile"],
+                        "lots_cache": state["lots_cache"],
+                        "chats_cache": state["chats_cache"],
+                        "orders_cache": state["orders_cache"],
+                        "stats_data": state["stats_data"],
                     }
                 ),
                 encoding="utf-8",
@@ -98,6 +115,16 @@ async def main(page: ft.Page) -> None:
             if data.get("worker_url"):
                 state["worker_url"] = data["worker_url"]
             state["token"] = data.get("token")
+            state["funpay_golden_key"] = data.get("funpay_golden_key")
+            state["funpay_profile"] = data.get("funpay_profile")
+            if data.get("lots_cache") is not None:
+                state["lots_cache"] = data["lots_cache"]
+            if data.get("chats_cache") is not None:
+                state["chats_cache"] = data["chats_cache"]
+            if data.get("orders_cache") is not None:
+                state["orders_cache"] = data["orders_cache"]
+            if data.get("stats_data") is not None:
+                state["stats_data"] = data["stats_data"]
         except Exception:
             pass
 
@@ -106,6 +133,11 @@ async def main(page: ft.Page) -> None:
             SESSION_FILE.unlink(missing_ok=True)
         except Exception:
             pass
+
+    http_client = httpx.AsyncClient(
+        timeout=15.0,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
 
     def format_time(seconds: int) -> str:
         seconds = max(0, seconds)
@@ -1061,69 +1093,124 @@ async def main(page: ft.Page) -> None:
 
 
     # =========================================================================
-    # STAGE 4: FULL DASHBOARD
+    # STAGE 4: FULL DASHBOARD (INSTANT CACHE + PARALLEL SYNC)
     # =========================================================================
-    async def render_dashboard_stage() -> None:
-        cancel_tasks()
+    async def refresh_dashboard_data() -> None:
+        headers = {"Authorization": f"Bearer {state['token']}"} if state["token"] else {}
+        base_url = state["worker_url"]
+        period = state.get("stats_period", "7d")
+
+        async def _fetch(key: str, url: str, params: dict | None = None) -> tuple[str, httpx.Response | None]:
+            try:
+                resp = await http_client.get(url, params=params, headers=headers)
+                return key, resp
+            except Exception:
+                return key, None
+
+        tasks = [
+            _fetch("license", f"{base_url}/api/license/check"),
+            _fetch("auto_bump", f"{base_url}/api/settings/auto_bump"),
+            _fetch("plugins", f"{base_url}/api/plugins"),
+            _fetch("profile", f"{base_url}/api/funpay/profile"),
+            _fetch("lots", f"{base_url}/api/lots"),
+            _fetch("chats", f"{base_url}/api/chats"),
+            _fetch("orders", f"{base_url}/api/orders"),
+            _fetch("stats", f"{base_url}/api/stats/summary", {"period": period}),
+        ]
+        need_rebind = False
+        try:
+            for fut in asyncio.as_completed(tasks):
+                key, resp = await fut
+                if resp is None:
+                    continue
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if key == "license":
+                        state["license_active_cache"] = bool(data.get("active", True))
+                    elif key == "auto_bump":
+                        state["auto_bump_cache"] = data.get("value") == "true"
+                    elif key == "plugins":
+                        state["plugins_cache"] = data
+                    elif key == "lots":
+                        state["lots_cache"] = data
+                    elif key == "chats":
+                        state["chats_cache"] = data
+                    elif key == "orders":
+                        state["orders_cache"] = data
+                    elif key == "stats":
+                        state["stats_data"] = data
+                    elif key == "profile":
+                        state["funpay_profile"] = data
+                elif key == "profile" and resp.status_code == 404 and state.get("funpay_golden_key"):
+                    need_rebind = True
+
+            if need_rebind and state.get("funpay_golden_key"):
+                re_resp = await http_client.post(
+                    f"{base_url}/api/funpay/connect",
+                    json={"golden_key": state["funpay_golden_key"]},
+                    headers=headers,
+                )
+                if re_resp.status_code == 200:
+                    state["funpay_profile"] = re_resp.json()
+                    for fut in asyncio.as_completed([
+                        _fetch("lots", f"{base_url}/api/lots"),
+                        _fetch("chats", f"{base_url}/api/chats"),
+                        _fetch("orders", f"{base_url}/api/orders"),
+                        _fetch("stats", f"{base_url}/api/stats/summary", {"period": period}),
+                    ]):
+                        k2, r2 = await fut
+                        if r2 is not None and r2.status_code == 200:
+                            d2 = r2.json()
+                            if k2 == "lots":
+                                state["lots_cache"] = d2
+                            elif k2 == "chats":
+                                state["chats_cache"] = d2
+                            elif k2 == "orders":
+                                state["orders_cache"] = d2
+                            elif k2 == "stats":
+                                state["stats_data"] = d2
+            save_session()
+        except Exception:
+            pass
+
+    async def render_dashboard_stage(fetch_fresh: bool = False) -> None:
         state["stage"] = "dashboard"
 
         headers = {"Authorization": f"Bearer {state['token']}"} if state["token"] else {}
         base_url = state["worker_url"]
 
-        auto_bump_enabled = False
-        plugins_list: list[dict] = []
-        accounts_list: list[dict] = []
-        license_active = True
+        if fetch_fresh:
+            await refresh_dashboard_data()
+        elif state["plugins_cache"] is None:
+            asyncio.create_task(refresh_dashboard_data())
+
+        auto_bump_enabled = state["auto_bump_cache"]
+        plugins_list: list[dict] = state["plugins_cache"] or []
+        accounts_list: list[dict] = state["accounts_cache"] or []
+        license_active = state["license_active_cache"]
         dash_error = ""
-
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                l_resp = await client.get(
-                    f"{base_url}/api/license/check", headers=headers
-                )
-                if l_resp.status_code == 200:
-                    license_active = bool(l_resp.json().get("active", True))
-
-                s_resp = await client.get(
-                    f"{base_url}/api/settings/auto_bump", headers=headers
-                )
-                if s_resp.status_code == 200:
-                    auto_bump_enabled = s_resp.json().get("value") == "true"
-
-                p_resp = await client.get(f"{base_url}/api/plugins", headers=headers)
-                if p_resp.status_code == 200:
-                    plugins_list = p_resp.json()
-
-                a_resp = await client.get(f"{base_url}/api/accounts", headers=headers)
-                if a_resp.status_code == 200:
-                    accounts_list = a_resp.json()
-
-                fp_resp = await client.get(
-                    f"{base_url}/api/funpay/profile", headers=headers
-                )
-                if fp_resp.status_code == 200:
-                    state["funpay_profile"] = fp_resp.json()
-        except httpx.RequestError:
-            dash_error = f"Нет связи с воркером ({base_url})"
 
         async def handle_logout(_: ft.ControlEvent) -> None:
             state["token"] = None
             state["worker_connected"] = False
             state["tg_verified"] = False
             state["tg_username"] = None
+            state["dash_shell"] = None
             clear_session()
             await render_auth_stage()
 
         def build_sidebar() -> ft.Container:
-            nav_items = [
+            nav_main = [
                 ("home", "Главная", ft.Icons.DASHBOARD),
-                ("messages", "Чаты", ft.Icons.CHAT_BUBBLE_OUTLINE),
-                ("lots", "Лоты", ft.Icons.INVENTORY_2_OUTLINED),
                 ("orders", "Заказы", ft.Icons.RECEIPT_LONG),
-                ("stats", "Статистика", ft.Icons.BAR_CHART),
+                ("messages", "Сообщения", ft.Icons.CHAT_BUBBLE_OUTLINE),
                 ("plugins", "Плагины", ft.Icons.EXTENSION),
                 ("accounts", "Аккаунты", ft.Icons.PERSON_OUTLINE),
                 ("settings", "Настройки", ft.Icons.SETTINGS_OUTLINED),
+            ]
+            nav_tools = [
+                ("lots", "Лоты", ft.Icons.INVENTORY_2_OUTLINED),
+                ("stats", "Финансы", ft.Icons.BAR_CHART),
             ]
 
             def nav_btn(key: str, label: str, icon: ft.IconData) -> ft.Container:
@@ -1134,12 +1221,12 @@ async def main(page: ft.Page) -> None:
                     await render_dashboard_stage()
 
                 return ft.Container(
-                    bgcolor=BG_ELEVATED if active else "transparent",
+                    bgcolor="#13251B" if active else "transparent",
                     border=ft.Border.all(
-                        1, ACCENT_INDIGO if active else "transparent"
+                        1, "#1F3D2B" if active else "transparent"
                     ),
-                    border_radius=10,
-                    padding=ft.Padding.symmetric(horizontal=12, vertical=10),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=9),
                     on_click=on_nav,
                     content=ft.Row(
                         spacing=10,
@@ -1147,68 +1234,63 @@ async def main(page: ft.Page) -> None:
                         controls=[
                             ft.Icon(
                                 icon,
-                                size=18,
-                                color=ACCENT_INDIGO if active else TEXT_SECONDARY,
+                                size=17,
+                                color=ACCENT_EMERALD if active else TEXT_SECONDARY,
                             ),
                             ft.Text(
                                 label,
                                 size=13,
                                 weight=ft.FontWeight.W_600 if active else ft.FontWeight.W_400,
-                                color=TEXT_PRIMARY if active else TEXT_SECONDARY,
+                                color=ACCENT_EMERALD if active else TEXT_SECONDARY,
                             ),
                         ],
                     ),
                 )
 
             return ft.Container(
-                width=230,
+                width=225,
                 bgcolor=BG_RAIL,
                 border=ft.Border.only(right=ft.BorderSide(1, BORDER_SUBTLE)),
-                padding=ft.Padding.symmetric(horizontal=14, vertical=20),
+                padding=ft.Padding.symmetric(horizontal=12, vertical=16),
                 content=ft.Column(
                     expand=True,
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     controls=[
                         ft.Column(
-                            spacing=20,
+                            spacing=16,
                             controls=[
                                 ft.Row(
                                     spacing=10,
                                     controls=[
                                         ft.Container(
-                                            width=34,
-                                            height=34,
-                                            border_radius=9,
-                                            bgcolor=ACCENT_INDIGO,
+                                            width=32,
+                                            height=32,
+                                            border_radius=8,
+                                            bgcolor="#FFFFFF",
                                             alignment=ft.Alignment.CENTER,
-                                            content=ft.Icon(
-                                                ft.Icons.TRACK_CHANGES,
-                                                color=TEXT_PRIMARY,
-                                                size=18,
-                                            ),
+                                            content=ft.Text("T", size=17, weight=ft.FontWeight.BOLD, color="#09090B"),
                                         ),
                                         ft.Column(
                                             spacing=0,
                                             controls=[
-                                                ft.Text(
-                                                    "Target",
-                                                    size=15,
-                                                    weight=ft.FontWeight.BOLD,
-                                                    color=TEXT_PRIMARY,
-                                                ),
-                                                ft.Text(
-                                                    "Общая панель",
-                                                    size=10,
-                                                    color=TEXT_MUTED,
-                                                ),
+                                                ft.Text("Target", size=14, weight=ft.FontWeight.BOLD, color=TEXT_PRIMARY),
+                                                ft.Text("Общая панель", size=10, color=TEXT_MUTED),
                                             ],
                                         ),
                                     ],
                                 ),
                                 ft.Column(
-                                    spacing=4,
+                                    spacing=2,
+                                    controls=[nav_btn(k, lbl, ic) for k, lbl, ic in nav_main],
+                                ),
+                                ft.Column(
+                                    spacing=2,
                                     controls=[
-                                        nav_btn(k, lbl, ic) for k, lbl, ic in nav_items
+                                        ft.Container(
+                                            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                                            content=ft.Text("Инструменты", size=11, color=TEXT_MUTED),
+                                        ),
+                                        *[nav_btn(k, lbl, ic) for k, lbl, ic in nav_tools],
                                     ],
                                 ),
                             ],
@@ -1705,7 +1787,7 @@ async def main(page: ft.Page) -> None:
 
                 avatar_url = fp_profile.get("avatar_url") or ""
                 avatar_widget = (
-                    ft.Image(src=avatar_url, width=48, height=48, border_radius=24, fit=ft.ImageFit.COVER)
+                    ft.Image(src=avatar_url, width=48, height=48, border_radius=24, fit=ft.BoxFit.COVER)
                     if avatar_url
                     else ft.Container(
                         width=48,
@@ -1843,14 +1925,22 @@ async def main(page: ft.Page) -> None:
                         ],
                     )
                 elif cur_tab == "lots":
-                    lots_items: list[dict] = []
-                    try:
-                        async with httpx.AsyncClient(timeout=10.0) as client:
-                            lr = await client.get(f"{base_url}/api/funpay/lots", headers=headers)
-                            if lr.status_code == 200:
-                                lots_items = lr.json()
-                    except Exception:
-                        pass
+                    lots_data = state["lots_cache"] or {}
+                    lots_items: list[dict] = lots_data.get("lots", [])
+
+                    async def _bg_acc_lots() -> None:
+                        try:
+                            async with httpx.AsyncClient(timeout=20.0) as client:
+                                lr = await client.get(f"{base_url}/api/lots", headers=headers)
+                                if lr.status_code == 200:
+                                    state["lots_cache"] = lr.json()
+                                    if state["stage"] == "dashboard" and state["nav"] == "accounts" and state.get("acc_tab") == "lots":
+                                        await render_dashboard_stage(fetch_fresh=False)
+                        except Exception:
+                            pass
+
+                    if state["lots_cache"] is None:
+                        asyncio.create_task(_bg_acc_lots())
                     tab_content = ft.Column(
                         spacing=8,
                         controls=[
@@ -1900,17 +1990,24 @@ async def main(page: ft.Page) -> None:
                             )
                             for l in lots_items
                         ]
-                        or [ft.Text("Активные лоты не найдены.", size=13, color=TEXT_MUTED)],
+                        or [ft.Text("Загрузка лотов..." if state["lots_cache"] is None else "Активные лоты не найдены.", size=13, color=TEXT_MUTED)],
                     )
                 elif cur_tab == "chats":
-                    chats_items: list[dict] = []
-                    try:
-                        async with httpx.AsyncClient(timeout=10.0) as client:
-                            cr = await client.get(f"{base_url}/api/funpay/chats", headers=headers)
-                            if cr.status_code == 200:
-                                chats_items = cr.json()
-                    except Exception:
-                        pass
+                    chats_items: list[dict] = state["chats_cache"] or []
+
+                    async def _bg_acc_chats() -> None:
+                        try:
+                            async with httpx.AsyncClient(timeout=20.0) as client:
+                                cr = await client.get(f"{base_url}/api/chats", headers=headers)
+                                if cr.status_code == 200:
+                                    state["chats_cache"] = cr.json()
+                                    if state["stage"] == "dashboard" and state["nav"] == "accounts" and state.get("acc_tab") == "chats":
+                                        await render_dashboard_stage(fetch_fresh=False)
+                        except Exception:
+                            pass
+
+                    if state["chats_cache"] is None:
+                        asyncio.create_task(_bg_acc_chats())
                     tab_content = ft.Column(
                         spacing=8,
                         controls=[
@@ -1942,17 +2039,24 @@ async def main(page: ft.Page) -> None:
                             )
                             for ch in chats_items
                         ]
-                        or [ft.Text("Чатов пока нет.", size=13, color=TEXT_MUTED)],
+                        or [ft.Text("Загрузка чатов..." if state["chats_cache"] is None else "Чатов пока нет.", size=13, color=TEXT_MUTED)],
                     )
                 elif cur_tab == "orders":
-                    orders_items: list[dict] = []
-                    try:
-                        async with httpx.AsyncClient(timeout=10.0) as client:
-                            orr = await client.get(f"{base_url}/api/funpay/orders", headers=headers)
-                            if orr.status_code == 200:
-                                orders_items = orr.json()
-                    except Exception:
-                        pass
+                    orders_items: list[dict] = state["orders_cache"] or []
+
+                    async def _bg_acc_orders() -> None:
+                        try:
+                            async with httpx.AsyncClient(timeout=20.0) as client:
+                                orr = await client.get(f"{base_url}/api/orders", headers=headers)
+                                if orr.status_code == 200:
+                                    state["orders_cache"] = orr.json()
+                                    if state["stage"] == "dashboard" and state["nav"] == "accounts" and state.get("acc_tab") == "orders":
+                                        await render_dashboard_stage(fetch_fresh=False)
+                        except Exception:
+                            pass
+
+                    if state["orders_cache"] is None:
+                        asyncio.create_task(_bg_acc_orders())
                     tab_content = ft.Column(
                         spacing=8,
                         controls=[
@@ -1968,7 +2072,7 @@ async def main(page: ft.Page) -> None:
                                             spacing=2,
                                             expand=True,
                                             controls=[
-                                                ft.Text(f"#{o.get('id')} • {o.get('description')}", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                                ft.Text(f"#{o.get('order_id') or o.get('id')} • {o.get('description')}", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
                                                 ft.Text(f"{o.get('buyer')} • {o.get('date')}", size=11, color=TEXT_MUTED),
                                             ],
                                         ),
@@ -1978,7 +2082,149 @@ async def main(page: ft.Page) -> None:
                             )
                             for o in orders_items
                         ]
-                        or [ft.Text("Заказов пока нет.", size=13, color=TEXT_MUTED)],
+                        or [ft.Text("Загрузка заказов..." if state["orders_cache"] is None else "Заказов пока нет.", size=13, color=TEXT_MUTED)],
+                    )
+                elif cur_tab == "settings":
+                    new_gk = ft.TextField(
+                        label="Новый Голден кей",
+                        hint_text="Вставьте новый golden_key",
+                        password=True,
+                        can_reveal_password=True,
+                        bgcolor=BG_MAIN,
+                        border_color=BORDER_SUBTLE,
+                        focused_border_color=ACCENT_INDIGO,
+                        color=TEXT_PRIMARY,
+                    )
+                    proxy_field = ft.TextField(
+                        label="Адрес прокси (необязательно)",
+                        hint_text="185.12.44.10:8000:login:pass или socks5://login:pass@host:port",
+                        bgcolor=BG_MAIN,
+                        border_color=BORDER_SUBTLE,
+                        focused_border_color=ACCENT_INDIGO,
+                        color=TEXT_PRIMARY,
+                    )
+
+                    async def update_gk(_: ft.ControlEvent) -> None:
+                        val = (new_gk.value or "").strip()
+                        if not val:
+                            return
+                        try:
+                            async with httpx.AsyncClient(timeout=45.0) as client:
+                                r = await client.post(
+                                    f"{base_url}/api/funpay/connect",
+                                    json={"golden_key": val},
+                                    headers=headers,
+                                )
+                                if r.status_code == 200:
+                                    state["funpay_profile"] = r.json()
+                                    state["funpay_golden_key"] = val
+                                    save_session()
+                        except Exception:
+                            pass
+                        await render_dashboard_stage()
+
+                    sw_s_bump = ft.Switch(value=auto_bump_enabled, active_color=TEXT_PRIMARY, active_track_color=ACCENT_EMERALD)
+                    sw_s_confirm = ft.Switch(value=False, active_color=TEXT_PRIMARY, active_track_color=ACCENT_EMERALD)
+                    sw_s_review = ft.Switch(value=False, active_color=TEXT_PRIMARY, active_track_color=ACCENT_EMERALD)
+                    sw_s_chat = ft.Switch(value=False, active_color=TEXT_PRIMARY, active_track_color=ACCENT_EMERALD)
+                    sw_s_remind = ft.Switch(value=False, active_color=TEXT_PRIMARY, active_track_color=ACCENT_EMERALD)
+
+                    async def save_all_acc_settings(_: ft.ControlEvent) -> None:
+                        pairs = [
+                            ("auto_bump", sw_s_bump.value),
+                            ("auto_confirm_reply", sw_s_confirm.value),
+                            ("auto_review_reply", sw_s_review.value),
+                            ("after_review_chat", sw_s_chat.value),
+                            ("remind_review", sw_s_remind.value),
+                        ]
+                        try:
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                for k, v in pairs:
+                                    await client.post(
+                                        f"{base_url}/api/settings",
+                                        json={"key": k, "value": str(bool(v)).lower()},
+                                        headers=headers,
+                                    )
+                                state["auto_bump_cache"] = bool(sw_s_bump.value)
+                        except Exception:
+                            pass
+                        await render_dashboard_stage()
+
+                    def setting_toggle_card(title: str, desc: str, sw: ft.Switch) -> ft.Container:
+                        return ft.Container(
+                            bgcolor=BG_CARD,
+                            border=ft.Border.all(1, BORDER_SUBTLE),
+                            border_radius=12,
+                            padding=ft.Padding.symmetric(horizontal=18, vertical=14),
+                            content=ft.Row(
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                controls=[
+                                    ft.Column(
+                                        spacing=2,
+                                        controls=[
+                                            ft.Text(title, size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                            ft.Text(desc, size=11, color=TEXT_MUTED),
+                                        ],
+                                    ),
+                                    sw,
+                                ],
+                            ),
+                        )
+
+                    tab_content = ft.Column(
+                        spacing=14,
+                        controls=[
+                            ft.Text("Настройки автоматизации", size=16, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                            ft.Container(
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=12,
+                                padding=18,
+                                content=ft.Column(
+                                    spacing=10,
+                                    controls=[
+                                        ft.Text("Подключение FunPay", size=14, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                        new_gk,
+                                        ft.OutlinedButton(
+                                            content="Обновить ключ",
+                                            on_click=update_gk,
+                                            style=ft.ButtonStyle(
+                                                color=TEXT_PRIMARY,
+                                                side=ft.BorderSide(1, BORDER_SUBTLE),
+                                                shape=ft.RoundedRectangleBorder(radius=8),
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                            ft.Container(
+                                bgcolor=BG_CARD,
+                                border=ft.Border.all(1, BORDER_SUBTLE),
+                                border_radius=12,
+                                padding=18,
+                                content=ft.Column(
+                                    spacing=10,
+                                    controls=[
+                                        ft.Text("Прокси аккаунта FunPay", size=14, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY),
+                                        proxy_field,
+                                    ],
+                                ),
+                            ),
+                            setting_toggle_card("Автоподнятие лотов", "Автоматически поднимать все лоты по расписанию", sw_s_bump),
+                            setting_toggle_card("Ответ при подтверждении", "Отправить сообщение после подтверждения заказа", sw_s_confirm),
+                            setting_toggle_card("Ответ на отзывы", "Отвечать на новые отзывы с оценкой 4–5 звёзд", sw_s_review),
+                            setting_toggle_card("Сообщение в чат", "Отправить покупателю сообщение после нового отзыва", sw_s_chat),
+                            setting_toggle_card("Напоминание оставить отзыв", "Напомнить после подтверждения заказа, если отзыва ещё нет", sw_s_remind),
+                            ft.Button(
+                                content="Сохранить настройки",
+                                bgcolor="#FFFFFF",
+                                color="#0A0A0A",
+                                height=44,
+                                width=float("inf"),
+                                on_click=save_all_acc_settings,
+                                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                            ),
+                        ],
                     )
                 else:
                     tab_content = ft.Container(
@@ -2060,19 +2306,22 @@ async def main(page: ft.Page) -> None:
                                         ],
                                     ),
                                     ft.Container(
-                                        bgcolor=BG_ELEVATED,
+                                        bgcolor=BG_MAIN,
                                         border=ft.Border.all(1, BORDER_SUBTLE),
                                         border_radius=10,
                                         content=ft.Row(
                                             spacing=0,
                                             controls=[
-                                                metric_cell("Баланс", f"{fp_profile.get('balance', 0.0):.2f} ₽", ACCENT_EMERALD),
+                                                metric_cell("Баланс", f"{fp_profile.get('balance', 0.0):.2f} ₽", TEXT_PRIMARY),
                                                 metric_cell(
-                                                    "Лоты (всего / акт.)",
-                                                    f"{fp_profile.get('total_lots_count', fp_profile.get('active_lots_count', 0))} / {fp_profile.get('active_lots_count', 0)}",
-                                                    ACCENT_CYAN,
+                                                    "Сегодня",
+                                                    f"{fp_profile.get('today_revenue', 0.0):.2f} ₽"
+                                                    if fp_profile.get("today_orders", 0) > 0
+                                                    else "Нет продаж",
+                                                    TEXT_PRIMARY,
                                                 ),
-                                                metric_cell("Рейтинг", fp_profile.get("rating") or "—", ACCENT_AMBER),
+                                                metric_cell("Заказов в работе", str(fp_profile.get("active_orders_count", 0)), TEXT_PRIMARY),
+                                                metric_cell("Рейтинг", fp_profile.get("rating") or "—", TEXT_PRIMARY),
                                                 metric_cell("Отзывы", str(fp_profile.get("reviews_count", 0)), TEXT_PRIMARY),
                                             ],
                                         ),
@@ -2111,6 +2360,7 @@ async def main(page: ft.Page) -> None:
                                     acc_subtab("chats", "Чаты", ft.Icons.CHAT_BUBBLE_OUTLINE),
                                     acc_subtab("orders", "Заказы", ft.Icons.RECEIPT_LONG_OUTLINED),
                                     acc_subtab("logs", "Логи", ft.Icons.TERMINAL),
+                                    acc_subtab("settings", "Настройки", ft.Icons.SETTINGS_OUTLINED),
                                 ],
                             ),
                         ),
@@ -2120,6 +2370,7 @@ async def main(page: ft.Page) -> None:
             else:
                 gk_field = ft.TextField(
                     label="golden_key",
+                    value=state.get("gk_draft", ""),
                     hint_text="Вставьте cookie golden_key из браузера",
                     password=True,
                     can_reveal_password=True,
@@ -2127,6 +2378,7 @@ async def main(page: ft.Page) -> None:
                     border_color=BORDER_SUBTLE,
                     focused_border_color=ACCENT_INDIGO,
                     color=TEXT_PRIMARY,
+                    on_change=lambda e: state.__setitem__("gk_draft", e.control.value),
                 )
                 bind_err = ft.Text("", size=12, color=ACCENT_ROSE, visible=False)
 
@@ -2142,7 +2394,7 @@ async def main(page: ft.Page) -> None:
                     page.update()
 
                     try:
-                        async with httpx.AsyncClient(timeout=15.0) as client:
+                        async with httpx.AsyncClient(timeout=45.0) as client:
                             r = await client.post(
                                 f"{base_url}/api/funpay/connect",
                                 json={"golden_key": val},
@@ -2150,13 +2402,18 @@ async def main(page: ft.Page) -> None:
                             )
                             if r.status_code == 200:
                                 state["funpay_profile"] = r.json()
+                                state["funpay_golden_key"] = val
                                 state["funpay_rebind"] = False
+                                save_session()
+                                asyncio.create_task(refresh_dashboard_data())
                                 await render_dashboard_stage()
                                 return
-                            detail = r.json().get("detail", "Ошибка авторизации FunPay")
+                            detail = r.json().get("detail", f"HTTP {r.status_code}")
                             bind_err.value = str(detail)
-                    except Exception:
-                        bind_err.value = "Сервер воркера недоступен"
+                    except httpx.ReadTimeout:
+                        bind_err.value = "FunPay отвечает слишком долго (таймаут 45с), попробуйте ещё раз"
+                    except Exception as exc:
+                        bind_err.value = f"Сервер воркера недоступен ({type(exc).__name__})"
                     bind_err.visible = True
                     page.update()
 
@@ -2267,14 +2524,21 @@ async def main(page: ft.Page) -> None:
                 ],
             )
         elif state["nav"] == "lots":
-            lots_payload: dict = {"total_lots_count": 0, "active_lots_count": 0, "global_hidden": False, "lots": []}
-            try:
-                async with httpx.AsyncClient(timeout=15.0) as client:
-                    lr = await client.get(f"{base_url}/api/lots", headers=headers)
-                    if lr.status_code == 200:
-                        lots_payload = lr.json()
-            except Exception:
-                pass
+            lots_payload: dict = state["lots_cache"] or {"total_lots_count": 0, "active_lots_count": 0, "global_hidden": False, "lots": []}
+
+            async def _bg_fetch_lots() -> None:
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        lr = await client.get(f"{base_url}/api/lots", headers=headers)
+                        if lr.status_code == 200:
+                            state["lots_cache"] = lr.json()
+                            if state["stage"] == "dashboard" and state["nav"] == "lots":
+                                await render_dashboard_stage(fetch_fresh=False)
+                except Exception:
+                    pass
+
+            if state["lots_cache"] is None:
+                asyncio.create_task(_bg_fetch_lots())
 
             async def toggle_global_hide(e: ft.ControlEvent) -> None:
                 try:
@@ -2443,14 +2707,20 @@ async def main(page: ft.Page) -> None:
         elif state["nav"] == "stats":
             period = state.get("stats_period", "week")
             stats_data = state.get("stats_data") or {}
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    sr = await client.get(f"{base_url}/api/stats/summary", params={"period": period}, headers=headers)
-                    if sr.status_code == 200:
-                        stats_data = sr.json()
-                        state["stats_data"] = stats_data
-            except Exception:
-                pass
+
+            async def _bg_fetch_stats() -> None:
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        sr = await client.get(f"{base_url}/api/stats/summary", params={"period": period}, headers=headers)
+                        if sr.status_code == 200:
+                            state["stats_data"] = sr.json()
+                            if state["stage"] == "dashboard" and state["nav"] == "stats":
+                                await render_dashboard_stage(fetch_fresh=False)
+                except Exception:
+                    pass
+
+            if not stats_data or stats_data.get("period") != period:
+                asyncio.create_task(_bg_fetch_stats())
 
             chart_rows = stats_data.get("revenue_chart", [])
             max_rev = max([float(c.get("revenue", 0.0)) for c in chart_rows] + [1.0])
@@ -2558,14 +2828,21 @@ async def main(page: ft.Page) -> None:
                 ],
             )
         elif state["nav"] == "orders":
-            orders_list: list[dict] = []
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    o_resp = await client.get(f"{base_url}/api/orders", headers=headers)
-                    if o_resp.status_code == 200:
-                        orders_list = o_resp.json()
-            except Exception:
-                pass
+            orders_list: list[dict] = state["orders_cache"] or []
+
+            async def _bg_fetch_orders() -> None:
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        o_resp = await client.get(f"{base_url}/api/orders", headers=headers)
+                        if o_resp.status_code == 200:
+                            state["orders_cache"] = o_resp.json()
+                            if state["stage"] == "dashboard" and state["nav"] == "orders":
+                                await render_dashboard_stage(fetch_fresh=False)
+                except Exception:
+                    pass
+
+            if state["orders_cache"] is None:
+                asyncio.create_task(_bg_fetch_orders())
 
             order_rows = []
             for o in orders_list:
@@ -2659,24 +2936,31 @@ async def main(page: ft.Page) -> None:
                 ],
             )
         else:
-            chats_list: list[dict] = []
-            chat_messages: list[dict] = []
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    c_resp = await client.get(f"{base_url}/api/chats", headers=headers)
-                    if c_resp.status_code == 200:
-                        chats_list = c_resp.json()
-                    if state.get("selected_chat_id") is None and chats_list:
-                        state["selected_chat_id"] = chats_list[0]["chat_id"]
-                    if state.get("selected_chat_id") is not None:
-                        m_resp = await client.get(
-                            f"{base_url}/api/chats/{state['selected_chat_id']}/messages",
-                            headers=headers,
-                        )
-                        if m_resp.status_code == 200:
-                            chat_messages = m_resp.json()
-            except Exception:
-                pass
+            chats_list: list[dict] = state["chats_cache"] or []
+            chat_messages: list[dict] = state.get("chat_messages_cache") or []
+
+            async def _bg_fetch_chats() -> None:
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        c_resp = await client.get(f"{base_url}/api/chats", headers=headers)
+                        if c_resp.status_code == 200:
+                            state["chats_cache"] = c_resp.json()
+                        if state.get("selected_chat_id") is None and state["chats_cache"]:
+                            state["selected_chat_id"] = state["chats_cache"][0]["chat_id"]
+                        if state.get("selected_chat_id") is not None:
+                            m_resp = await client.get(
+                                f"{base_url}/api/chats/{state['selected_chat_id']}/messages",
+                                headers=headers,
+                            )
+                            if m_resp.status_code == 200:
+                                state["chat_messages_cache"] = m_resp.json()
+                        if state["stage"] == "dashboard" and state["nav"] == "messages":
+                            await render_dashboard_stage(fetch_fresh=False)
+                except Exception:
+                    pass
+
+            if state["chats_cache"] is None:
+                asyncio.create_task(_bg_fetch_chats())
 
             msg_input = ft.TextField(
                 hint_text="Написать сообщение...",
@@ -2844,27 +3128,36 @@ async def main(page: ft.Page) -> None:
                 ),
             )
 
-        page.controls.clear()
-        page.add(
-            ft.Row(
+        if state["dash_shell"] is None:
+            sidebar_box = ft.Container(content=build_sidebar())
+            body_col = ft.Column(
+                expand=True,
+                scroll=ft.ScrollMode.AUTO,
+                controls=[body],
+            )
+            shell = ft.Row(
                 expand=True,
                 spacing=0,
                 controls=[
-                    build_sidebar(),
+                    sidebar_box,
                     ft.Container(
                         expand=True,
                         bgcolor=BG_MAIN,
                         padding=28,
-                        content=ft.Column(
-                            expand=True,
-                            scroll=ft.ScrollMode.AUTO,
-                            controls=[body],
-                        ),
+                        content=body_col,
                     ),
                 ],
             )
-        )
-        page.update()
+            state["dash_sidebar_box"] = sidebar_box
+            state["dash_body_col"] = body_col
+            state["dash_shell"] = shell
+            page.controls.clear()
+            page.add(shell)
+            page.update()
+        else:
+            state["dash_sidebar_box"].content = build_sidebar()
+            state["dash_body_col"].controls = [body]
+            state["dash_shell"].update()
         async def listen_funpay_socket() -> None:
             try:
                 import socketio  # noqa: PLC0415
@@ -2882,19 +3175,34 @@ async def main(page: ft.Page) -> None:
 
             @sio_client.on("chats_update")
             @sio_client.on("chat_message")
-            async def on_chats_update(_: dict) -> None:
-                if state["stage"] == "dashboard" and state["nav"] == "messages":
+            async def on_chats_update(data: dict) -> None:
+                if isinstance(data, dict) and isinstance(data.get("chats"), list):
+                    state["chats_cache"] = data["chats"]
+                if state["stage"] == "dashboard" and (
+                    state["nav"] == "messages"
+                    or (state["nav"] == "accounts" and state.get("acc_tab") == "chats")
+                ):
                     await render_dashboard_stage()
 
             @sio_client.on("lots_update")
-            async def on_lots_update(_: dict) -> None:
-                if state["stage"] == "dashboard" and state["nav"] == "lots":
+            async def on_lots_update(data: dict) -> None:
+                if isinstance(data, dict) and "lots" in data:
+                    state["lots_cache"] = data
+                if state["stage"] == "dashboard" and (
+                    state["nav"] == "lots"
+                    or (state["nav"] == "accounts" and state.get("acc_tab") == "lots")
+                ):
                     await render_dashboard_stage()
 
             @sio_client.on("orders_update")
             @sio_client.on("new_order")
-            async def on_orders_update(_: dict) -> None:
-                if state["stage"] == "dashboard" and state["nav"] == "orders":
+            async def on_orders_update(data: dict) -> None:
+                if isinstance(data, dict) and isinstance(data.get("orders"), list):
+                    state["orders_cache"] = data["orders"]
+                if state["stage"] == "dashboard" and (
+                    state["nav"] == "orders"
+                    or (state["nav"] == "accounts" and state.get("acc_tab") == "orders")
+                ):
                     await render_dashboard_stage()
 
             @sio_client.on("stats_update")
@@ -2924,21 +3232,27 @@ async def main(page: ft.Page) -> None:
             except Exception:
                 pass
 
-        state["sio_task"] = asyncio.create_task(listen_funpay_socket())
+        if state["sio_task"] is None or state["sio_task"].done():
+            state["sio_task"] = asyncio.create_task(listen_funpay_socket())
 
         async def auto_sync_loop() -> None:
             try:
                 while True:
-                    await asyncio.sleep(10)
+                    await asyncio.sleep(12)
                     if state["stage"] != "dashboard" or state.get("funpay_rebind"):
                         continue
-                    if state["nav"] in ("home", "accounts", "orders", "messages"):
-                        await render_dashboard_stage()
-                        return
+                    if state["nav"] == "accounts" and state.get("funpay_profile") is None:
+                        continue
+                    await refresh_dashboard_data()
+                    if state["nav"] in ("home", "accounts", "lots", "orders", "stats"):
+                        await render_dashboard_stage(fetch_fresh=False)
+                    elif state["nav"] == "messages" and state.get("selected_chat_id") is None:
+                        await render_dashboard_stage(fetch_fresh=False)
             except asyncio.CancelledError:
                 pass
 
-        state["sync_task"] = asyncio.create_task(auto_sync_loop())
+        if state["sync_task"] is None or state["sync_task"].done():
+            state["sync_task"] = asyncio.create_task(auto_sync_loop())
 
 
     load_session()

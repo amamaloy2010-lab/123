@@ -13,12 +13,36 @@ export default function UpdatesTab() {
 
   const checkUpdatesNow = async () => {
     setChecking(true);
-    setStatusText("Проверка соединения с воркером...");
+    setStatusText("Проверка обновлений...");
     try {
       await checkWorkerHealth(workerUrl);
+      const res = await fetch(
+        `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`
+      );
+      if (res.ok) {
+        const pkg = await res.json();
+        if (pkg?.version && pkg.version !== "1.0.0") {
+          setStatusText(`Доступна новая версия v${pkg.version}. Нажмите «Обновить Worker».`);
+          return;
+        }
+      }
       setStatusText("Установлена актуальная стабильная версия.");
     } catch {
-      setStatusText("Не удалось проверить удалённый воркер.");
+      setStatusText("Не удалось проверить обновления.");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const updateRemoteWorker = async () => {
+    setChecking(true);
+    setStatusText("Обновление VPS Worker с GitHub...");
+    try {
+      const { createClient } = await import("../../api/workerApi");
+      const { data } = await createClient().post("/api/system/update");
+      setStatusText(data?.message || "Обновление запущено, воркер перезапускается...");
+    } catch (e) {
+      setStatusText(e?.response?.data?.detail || "Не удалось обновить VPS Worker");
     } finally {
       setChecking(false);
     }
@@ -63,6 +87,16 @@ export default function UpdatesTab() {
           <span className="px-2.5 py-1 rounded-lg bg-[#13251B] border border-[#1F3D2B] text-[11px] text-[#22C55E]">
             Актуален
           </span>
+          {!isLocal && (
+            <button
+              type="button"
+              disabled={checking}
+              onClick={updateRemoteWorker}
+              className="px-3 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-60"
+            >
+              ↻ Обновить Worker
+            </button>
+          )}
           {isLocal && (
             <button
               type="button"

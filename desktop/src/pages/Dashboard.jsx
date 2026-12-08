@@ -38,6 +38,7 @@ export default function Dashboard() {
   const [workspaceMode, setWorkspaceMode] = useState("target");
   const [activeChatId, setActiveChatId] = useState(null);
   const [updateVersion, setUpdateVersion] = useState("");
+  const [updateNotes, setUpdateNotes] = useState([]);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
@@ -54,6 +55,7 @@ export default function Dashboard() {
         if (!cancelled && pkg?.version && isNewerVersion(pkg.version, APP_VERSION)) {
           if (localStorage.getItem("updated_to_version") !== pkg.version) {
             setUpdateVersion(pkg.version);
+            setUpdateNotes(Array.isArray(pkg.changelog) ? pkg.changelog : []);
           }
         }
       } catch {
@@ -152,43 +154,71 @@ export default function Dashboard() {
       onLogout={handleLogout}
     >
       {updateVersion && !updateDismissed && (
-        <div className="mb-4 bg-[#111114] border border-[#1F1F24] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="text-xs font-semibold text-white">Доступно обновление • v{updateVersion}</div>
-            <div className="text-[11px] text-zinc-400 mt-0.5">
-              {updateMsg || "Обновление готово к установке. Нажмите «Обновить сейчас» для перезапуска."}
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-base font-semibold text-white">🚀 Доступно обновление • v{updateVersion}</div>
+                <div className="text-xs text-zinc-400 mt-0.5">Текущая версия: v{APP_VERSION}</div>
+              </div>
+              <button
+                type="button"
+                disabled={updating}
+                onClick={() => setUpdateDismissed(true)}
+                className="w-7 h-7 rounded-lg text-zinc-400 hover:text-white hover:bg-[#1C1C22] flex items-center justify-center text-xs"
+                title="Закрыть"
+              >
+                ✕
+              </button>
             </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={updating}
-              onClick={async () => {
-                setUpdating(true);
-                setUpdateMsg("Скачиваем обновление и перезапускаем Worker...");
-                try {
-                  const { createClient } = await import("../api/workerApi");
-                  const { data } = await createClient().post("/api/system/update");
-                  localStorage.setItem("updated_to_version", updateVersion);
-                  setUpdateMsg(data?.message || "Обновление запущено. Перезапуск...");
-                  setTimeout(() => window.location.reload(), 4000);
-                } catch (e) {
-                  setUpdateMsg(e?.response?.data?.detail || "Не удалось запустить обновление");
-                  setUpdating(false);
-                }
-              }}
-              className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition disabled:opacity-60"
-            >
-              {updating ? "Обновление..." : "Обновить сейчас"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setUpdateDismissed(true)}
-              className="w-7 h-7 rounded-lg text-zinc-400 hover:text-white hover:bg-[#1C1C22] flex items-center justify-center text-xs"
-              title="Скрыть"
-            >
-              ✕
-            </button>
+            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
+              <div className="text-xs font-medium text-zinc-300">Что нового:</div>
+              {updateNotes.length > 0 ? (
+                <ul className="space-y-1 text-xs text-zinc-400 list-disc list-inside">
+                  {updateNotes.map((note, idx) => (
+                    <li key={idx}>{note}</li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-xs text-zinc-400">Исправления ошибок и улучшения стабильности.</div>
+              )}
+            </div>
+            {updateMsg && (
+              <div className="text-xs text-zinc-300 bg-[#18181B] border border-[#27272A] rounded-xl px-3 py-2">
+                {updateMsg}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={updating}
+                onClick={() => setUpdateDismissed(true)}
+                className="px-3.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white transition disabled:opacity-50"
+              >
+                Позже
+              </button>
+              <button
+                type="button"
+                disabled={updating}
+                onClick={async () => {
+                  setUpdating(true);
+                  setUpdateMsg("Скачиваем обновление и перезапускаем Worker...");
+                  try {
+                    const { createClient } = await import("../api/workerApi");
+                    const { data } = await createClient().post("/api/system/update");
+                    localStorage.setItem("updated_to_version", updateVersion);
+                    setUpdateMsg(data?.message || "Обновление запущено. Перезапуск...");
+                    setTimeout(() => window.location.reload(), 4000);
+                  } catch (e) {
+                    setUpdateMsg(e?.response?.data?.detail || "Не удалось запустить обновление");
+                    setUpdating(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition disabled:opacity-60"
+              >
+                {updating ? "Обновление..." : "Обновить сейчас"}
+              </button>
+            </div>
           </div>
         </div>
       )}

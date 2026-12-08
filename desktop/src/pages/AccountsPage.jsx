@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   bulkUpdateLots,
   connectFunPay,
@@ -31,6 +31,69 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
   const [goldenKeyInput, setGoldenKeyInput] = useState("");
   const [bindBusy, setBindBusy] = useState(false);
   const [bindError, setBindError] = useState("");
+  const [cardinalMsg, setCardinalMsg] = useState("");
+  const [editingReviewStar, setEditingReviewStar] = useState(null);
+  const [helpModal, setHelpModal] = useState(null);
+  const [cardinalCfg, setCardinalCfg] = useState({
+    greeting_enabled: false,
+    greeting_ignore_system: true,
+    greeting_only_new: true,
+    greeting_cooldown_days: 2,
+    greeting_text: "Привет, $chat_name!",
+    confirm_enabled: false,
+    confirm_watermark: true,
+    confirm_text: "$username, спасибо за подтверждение заказа $order_id!\nЕсли не сложно, оставь, пожалуйста, отзыв!",
+    reviews: {
+      1: { enabled: false, text: "😔 $username, жаль, что заказ #$order_id ($order_title) не оправдал ожиданий. Напишите нам в чат — всё решим!" },
+      2: { enabled: false, text: "🙏 $username, спасибо за обратную связь по заказу #$order_id! Напишите, что можно улучшить." },
+      3: { enabled: false, text: "🙂 $username, спасибо за оценку заказа #$order_id! Будем рады помочь снова." },
+      4: { enabled: false, text: "✨ $username, спасибо за хороший отзыв по заказу #$order_id ($game)! Ждём вас снова!" },
+      5: { enabled: false, text: "🔥 $username, огромное спасибо за 5★ по заказу #$order_id ($order_title)! Удачных покупок!" },
+    },
+  });
+
+  useEffect(() => {
+    try {
+      const cached = localStorage.getItem("cardinal_features");
+      if (cached) {
+        setCardinalCfg((prev) => ({ ...prev, ...JSON.parse(cached) }));
+      }
+    } catch {
+      // ignore
+    }
+    createClient()
+      .get("/api/settings")
+      .then((res) => {
+        const list = res?.data;
+        const item = (Array.isArray(list) ? list : []).find((s) => s.key === "cardinal_features");
+        if (item?.value) {
+          try {
+            const parsed = JSON.parse(item.value);
+            localStorage.setItem("cardinal_features", JSON.stringify(parsed));
+            setCardinalCfg((prev) => ({ ...prev, ...parsed }));
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const saveCardinalCfg = async (nextCfg) => {
+    setCardinalCfg(nextCfg);
+    try {
+      localStorage.setItem("cardinal_features", JSON.stringify(nextCfg));
+    } catch {
+      // ignore
+    }
+    try {
+      await setSetting("cardinal_features", JSON.stringify(nextCfg));
+      setCardinalMsg("✓ Настройки сохранены");
+      setTimeout(() => setCardinalMsg(""), 2500);
+    } catch {
+      setCardinalMsg("Сохранено локально (воркер недоступен)");
+    }
+  };
   const [actionMsg, setActionMsg] = useState("");
   const [togglingIds, setTogglingIds] = useState({});
 
@@ -652,7 +715,8 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
       )}
 
       {subTab === "settings" && (
-        <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-4 max-w-2xl">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-4">
           <h3 className="text-sm font-semibold text-white">Настройки аккаунта</h3>
           <div className="space-y-2">
             <label className="text-xs text-zinc-400">Новый golden_key</label>
@@ -718,6 +782,269 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
             >
               🗑 Удалить аккаунт
             </button>
+          </div>
+
+          {cardinalMsg && <div className="text-xs text-[#22C55E]">{cardinalMsg}</div>}
+        </div>
+
+          {/* 1. Приветственное сообщение */}
+          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-xs font-semibold text-white">👋 Приветственное сообщение</div>
+                <div className="text-[11px] text-zinc-400">Автоматическое приветствие новых покупателей в чате</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHelpModal("greeting")}
+                  className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white"
+                >
+                  📖 Инструкция
+                </button>
+                <button
+                  type="button"
+                  onClick={() => saveCardinalCfg({ ...cardinalCfg, greeting_enabled: !cardinalCfg.greeting_enabled })}
+                  className={`w-10 h-5 rounded-full transition relative ${cardinalCfg.greeting_enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
+                >
+                  <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${cardinalCfg.greeting_enabled ? "left-5" : "left-0.5"}`} />
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+              <label className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 cursor-pointer">
+                <span className="text-zinc-300">Игнорировать системные сообщения</span>
+                <input
+                  type="checkbox"
+                  checked={!!cardinalCfg.greeting_ignore_system}
+                  onChange={(e) => saveCardinalCfg({ ...cardinalCfg, greeting_ignore_system: e.target.checked })}
+                />
+              </label>
+              <label className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 cursor-pointer">
+                <span className="text-zinc-300">Только в новых диалогах</span>
+                <input
+                  type="checkbox"
+                  checked={!!cardinalCfg.greeting_only_new}
+                  onChange={(e) => saveCardinalCfg({ ...cardinalCfg, greeting_only_new: e.target.checked })}
+                />
+              </label>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-zinc-400">Кулдаун (дн.):</span>
+              <input
+                type="number"
+                min={0}
+                value={cardinalCfg.greeting_cooldown_days ?? 2}
+                onChange={(e) => setCardinalCfg({ ...cardinalCfg, greeting_cooldown_days: Number(e.target.value || 0) })}
+                className="w-20 bg-[#09090B] border border-[#23232A] rounded-lg px-2.5 py-1 text-xs text-white"
+              />
+            </div>
+            <textarea
+              rows={2}
+              value={cardinalCfg.greeting_text}
+              onChange={(e) => setCardinalCfg({ ...cardinalCfg, greeting_text: e.target.value })}
+              placeholder="Привет, $chat_name!"
+              className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white"
+            />
+            <button
+              type="button"
+              onClick={() => saveCardinalCfg(cardinalCfg)}
+              className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
+            >
+              Сохранить приветствие
+            </button>
+          </div>
+
+          {/* 2. Ответ на подтверждение заказа */}
+          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-xs font-semibold text-white">✅ Ответ на подтверждение заказа</div>
+                <div className="text-[11px] text-zinc-400">Переменные: $username, $order_id</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHelpModal("confirm")}
+                  className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white"
+                >
+                  📖 Инструкция
+                </button>
+                <button
+                  type="button"
+                  onClick={() => saveCardinalCfg({ ...cardinalCfg, confirm_enabled: !cardinalCfg.confirm_enabled })}
+                  className={`w-10 h-5 rounded-full transition relative ${cardinalCfg.confirm_enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
+                >
+                  <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${cardinalCfg.confirm_enabled ? "left-5" : "left-0.5"}`} />
+                </button>
+              </div>
+            </div>
+            <label className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-[11px] cursor-pointer">
+              <span className="text-zinc-300">Вотермарка сообщений</span>
+              <input
+                type="checkbox"
+                checked={!!cardinalCfg.confirm_watermark}
+                onChange={(e) => saveCardinalCfg({ ...cardinalCfg, confirm_watermark: e.target.checked })}
+              />
+            </label>
+            <textarea
+              rows={2}
+              disabled={!cardinalCfg.confirm_watermark}
+              value={cardinalCfg.confirm_text}
+              onChange={(e) => setCardinalCfg({ ...cardinalCfg, confirm_text: e.target.value })}
+              className={`w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white ${
+                !cardinalCfg.confirm_watermark ? "opacity-50 cursor-not-allowed" : ""
+              }`}
+            />
+            <button
+              type="button"
+              disabled={!cardinalCfg.confirm_watermark}
+              onClick={() => saveCardinalCfg(cardinalCfg)}
+              className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Сохранить ответ на подтверждение
+            </button>
+          </div>
+
+          {/* 3. Ответ на отзывы */}
+          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-white">⭐ Ответ на отзывы</div>
+                <div className="text-[11px] text-zinc-400">Автоответ на отзывы покупателей по количеству звёзд</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHelpModal("reviews")}
+                className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white shrink-0"
+              >
+                📖 Инструкция
+              </button>
+            </div>
+            {[1, 2, 3, 4, 5].map((stars) => {
+              const r = cardinalCfg.reviews?.[stars] || { enabled: false, text: "" };
+              const isEditing = editingReviewStar === stars;
+              return (
+                <div key={stars} className="bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-amber-400 w-20 shrink-0">{"★".repeat(stars)}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        saveCardinalCfg({
+                          ...cardinalCfg,
+                          reviews: { ...cardinalCfg.reviews, [stars]: { ...r, enabled: !r.enabled } },
+                        })
+                      }
+                      className={`w-9 h-5 rounded-full transition relative shrink-0 ${r.enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
+                    >
+                      <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${r.enabled ? "left-4" : "left-0.5"}`} />
+                    </button>
+                    <span className="flex-1 text-[11px] text-zinc-400 truncate">{r.text || "Текст не задан"}</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingReviewStar(isEditing ? null : stars)}
+                      className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-xs hover:border-[#22C55E]/50"
+                      title="Редактировать текст"
+                    >
+                      ✏️
+                    </button>
+                  </div>
+                  {isEditing && (
+                    <div className="space-y-2 pt-1 border-t border-[#1F1F24]">
+                      <textarea
+                        rows={2}
+                        value={r.text}
+                        onChange={(e) =>
+                          setCardinalCfg({
+                            ...cardinalCfg,
+                            reviews: { ...cardinalCfg.reviews, [stars]: { ...r, text: e.target.value } },
+                          })
+                        }
+                        placeholder={`Ответ на ${stars}★`}
+                        className="w-full bg-[#111114] border border-[#27272E] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
+                      />
+                      <div className="text-[10px] text-zinc-500">
+                        Переменные: $username, $order_id, $order_title, $game, $date, $time
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => saveCardinalCfg(cardinalCfg)}
+              className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
+            >
+              Сохранить ответы на отзывы
+            </button>
+          </div>
+        </div>
+      )}
+
+      {helpModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+          onClick={() => setHelpModal(null)}
+        >
+          <div
+            className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold text-white">
+                {helpModal === "greeting" && "👋 Приветственное сообщение"}
+                {helpModal === "confirm" && "✅ Ответ на подтверждение заказа"}
+                {helpModal === "reviews" && "⭐ Ответ на отзывы"}
+              </div>
+              <button
+                type="button"
+                onClick={() => setHelpModal(null)}
+                className="text-zinc-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="text-xs text-zinc-300 space-y-2 leading-relaxed">
+              {helpModal === "greeting" && (
+                <>
+                  <p>Отправляет приветствие покупателю, когда он впервые пишет вам в чат (с учётом кулдауна в днях).</p>
+                  <p className="text-zinc-400">Доступные переменные:</p>
+                  <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 font-mono text-[11px] text-[#22C55E] space-y-1">
+                    <div>$chat_name — имя/ник собеседника</div>
+                    <div>$date — текущая дата (ДД.ММ.ГГГГ)</div>
+                    <div>$time — текущее время (ЧЧ:ММ)</div>
+                  </div>
+                </>
+              )}
+              {helpModal === "confirm" && (
+                <>
+                  <p>Отправляет сообщение покупателю сразу после того, как он нажмёт «Подтвердить выполнение заказа».</p>
+                  <p className="text-zinc-400">Доступные переменные:</p>
+                  <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 font-mono text-[11px] text-[#22C55E] space-y-1">
+                    <div>$username — ник покупателя</div>
+                    <div>$order_id — ID заказа (без #)</div>
+                    <div>$order_title — название лота</div>
+                    <div>$date — текущая дата</div>
+                    <div>$time — текущее время</div>
+                  </div>
+                </>
+              )}
+              {helpModal === "reviews" && (
+                <>
+                  <p>Автоматически отвечает на новый отзыв покупателя в зависимости от поставленной оценки (от 1★ до 5★).</p>
+                  <p className="text-zinc-400">Доступные переменные:</p>
+                  <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 font-mono text-[11px] text-[#22C55E] space-y-1">
+                    <div>$username — ник покупателя</div>
+                    <div>$order_id — ID заказа (без #)</div>
+                    <div>$order_title — название заказа</div>
+                    <div>$game — название игры</div>
+                    <div>$date / $time — дата и время</div>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}

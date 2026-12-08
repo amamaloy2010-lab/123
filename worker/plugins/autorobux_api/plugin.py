@@ -654,8 +654,13 @@ class AutoRobuxAPIPlugin(BasePlugin):
         try:
             from app.routers.chats import _fetch_chat_history_sync  # noqa: PLC0415
 
+            if time.time() < getattr(self, "_chat_429_until", 0.0):
+                return []
+            await asyncio.sleep(1.2)
             msgs = await asyncio.to_thread(_fetch_chat_history_sync, gk, ua, int(chat_id))
         except Exception as exc:
+            if "429" in str(exc):
+                self._chat_429_until = time.time() + 30.0
             self._add_log(f"Не удалось прочитать чат #{chat_id}: {exc}", "WARN")
             return []
         return [m for m in (msgs or []) if isinstance(m, dict)][-max(1, limit):]

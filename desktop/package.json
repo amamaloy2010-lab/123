@@ -1,6 +1,11 @@
 {
   "name": "funpay-target-desktop",
   "version": "1.0.0",
+  "changelog": [
+    "Защита от 429 Too Many Requests и автоотключение лотов при низком балансе RBXCRATE",
+    "Настройки Cardinal (приветствия, подтверждение заказа, автоответы на отзывы 1★–5★)",
+    "Улучшенное подключение Worker и автообновление через GitHub"
+  ],
   "private": true,
   "main": "main.js",
   "scripts": {
