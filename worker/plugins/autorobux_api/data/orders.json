@@ -99,8 +99,8 @@
                      "greeted":  true,
                      "fp_status":  "PAID",
                      "created_at":  1796706384,
-                     "updated_at":  1796707705,
-                     "updated_label":  "08.12, 10:24"
+                     "updated_at":  1796708263,
+                     "updated_label":  "08.12, 10:37"
                  },
     "J2S2B36U":  {
                      "order_id":  "J2S2B36U",
@@ -173,5 +173,23 @@
                      "created_at":  1796706386,
                      "updated_at":  1796706386,
                      "updated_label":  "07.12 14:15"
+                 },
+    "DUAQ8LVJ":  {
+                     "order_id":  "DUAQ8LVJ",
+                     "buyer_username":  "Evelider4ik",
+                     "buyer_chat_id":  307827749,
+                     "account_label":  "amamaloy",
+                     "ordered_robux":  200,
+                     "provider_robux":  286,
+                     "roblox_username":  "",
+                     "place_id":  0,
+                     "state":  "await_username",
+                     "rbx_status":  "Ждёт имя Roblox",
+                     "last_error":  "",
+                     "greeted":  true,
+                     "fp_status":  "PAID",
+                     "created_at":  1796708166,
+                     "updated_at":  1796708263,
+                     "updated_label":  "08.12, 10:37"
                  }
 }

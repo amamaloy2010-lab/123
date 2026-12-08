@@ -566,7 +566,7 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                         onClick={async () => {
                           try {
                             const { createClient } = await import("../../api/workerApi");
-                            await createClient().post(`/api/plugins/autorobux/orders/${selectedOrder.order_id}/pause`, {
+                            await createClient().post(`/api/autorobux/orders/${selectedOrder.order_id}/pause`, {
                               paused: !selectedOrder.paused,
                             });
                             await load(true);
