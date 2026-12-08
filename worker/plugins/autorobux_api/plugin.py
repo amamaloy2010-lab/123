@@ -27,10 +27,17 @@ LOGS_PATH = DATA_DIR / "logs.json"
 SEED_ORDERS_PATH = SEED_DIR / "orders.json"
 
 DEFAULT_TEMPLATES = {
+    "ask_start_cmd": (
+        "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\n"
+        "ℹ️ Режим выдачи: {calc_mode_label}\n"
+        "🎫 Создайте GamePass на сумму: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n\n"
+        "▶️ Чтобы начать автовыдачу, напишите команду: !выдать\n\n"
+        "📌 Команды: !выдать — начать выдачу | !гайд — как создать игру и GamePass | !режим — как считается комиссия"
+    ),
     "ask_username": (
         "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\n"
         "ℹ️ Режим выдачи: {calc_mode_label}\n"
-        "🎫 Создайте GamePass на сумму: {provider_robux} R$\n\n"
+        "🎫 Создайте GamePass на сумму: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n\n"
         "1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).\n\n"
         "📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия"
     ),
@@ -124,6 +131,7 @@ DEFAULT_TEMPLATES = {
 
 DEFAULT_CONFIG = {
     "enabled": False,
+    "require_start_command": True,
     "api_key": "",
     "delivery_method": "gamepass",
     "is_pre_order": True,
@@ -711,7 +719,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self._greet_attempt[oid] = time.time()
         self._greet_count[oid] = self._greet_count.get(oid, 0) + 1
 
-    async def send_opener(self, oid: str, account: dict[str, Any] | None = None) -> bool:
+    async def send_opener(self, oid: str, account: dict[str, Any] | None = None, force: bool = False) -> bool:
         """Гарантированно отправляет покупателю стартовое сообщение по заказу."""
         rec = self.orders.get(oid)
         if not rec or rec.get("state") == "cancelled":
@@ -737,7 +745,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 f"Заказ #{oid}: не удалось найти чат покупателя {rec.get('buyer_username')}", "WARN"
             )
             return False
-        if await self._was_opener_sent(cid, oid, account):
+        if not force and await self._was_opener_sent(cid, oid, account):
             rec["greeted"] = True
             self._save_json(ORDERS_PATH, self.orders)
             return False
@@ -790,7 +798,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     existing["buyer_chat_id"] = cid
                     existing["greeted"] = True
                     self._save_json(ORDERS_PATH, self.orders)
-                    await self._send_fp_chat(cid, self._render_tpl("ask_username", existing), acc)
+                    tpl_key = "ask_start_cmd" if existing.get("state") == "await_start_cmd" else "ask_username"
+                    await self._send_fp_chat(cid, self._render_tpl(tpl_key, existing), acc)
             return None
 
         if is_fp_refund:
@@ -812,6 +821,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         prov = self._calc_provider_robux(ordered, mode, pct)
         fp_status = str(o.get("status") or "").upper()
         is_fp_closed = any(x in fp_status for x in ("CLOSED", "COMPLET", "DONE"))
+        init_state = "await_start_cmd" if self.config.get("require_start_command", True) else "await_username"
+        init_rbx = "Ждёт !выдать" if self.config.get("require_start_command", True) else "Ждёт имя Roblox"
         rec = {
             "order_id": oid,
             "buyer_username": str(o.get("buyer") or ""),
@@ -821,8 +832,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
             "provider_robux": prov,
             "roblox_username": "",
             "place_id": 0,
-            "state": "completed" if is_fp_closed else "await_username",
-            "rbx_status": "Выдан на FunPay" if is_fp_closed else "Ждёт имя Roblox",
+            "state": "completed" if is_fp_closed else init_state,
+            "rbx_status": "Выдан на FunPay" if is_fp_closed else init_rbx,
             "last_error": "",
             "greeted": False,
             "fp_status": fp_status,
@@ -847,13 +858,14 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self.orders[oid] = rec
         self._save_json(ORDERS_PATH, self.orders)
         self._add_log(f"Найден заказ #{oid} на {ordered} R$ ({rec['rbx_status']})")
-        if notify_buyer and rec["state"] == "await_username":
+        if notify_buyer and rec["state"] in ("await_username", "await_start_cmd"):
             if not rec["buyer_chat_id"] and rec.get("buyer_username"):
                 rec["buyer_chat_id"] = await self._resolve_chat_id(rec["buyer_username"], acc)
             if rec["buyer_chat_id"]:
                 rec["greeted"] = True
                 self._save_json(ORDERS_PATH, self.orders)
-                await self._send_fp_chat(rec["buyer_chat_id"], self._render_tpl("ask_username", rec), acc)
+                tpl_key = "ask_start_cmd" if rec["state"] == "await_start_cmd" else "ask_username"
+                await self._send_fp_chat(rec["buyer_chat_id"], self._render_tpl(tpl_key, rec), acc)
         return rec
 
     def _next_step_key(self, rec: dict[str, Any]) -> str:
@@ -1022,6 +1034,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 if last_rec is None:
                     last_rec = rec
                 if rec.get("state") in (
+                    "await_start_cmd",
                     "await_username",
                     "await_place_id",
                     "await_confirm",
@@ -1034,14 +1047,25 @@ class AutoRobuxAPIPlugin(BasePlugin):
             if target_rec and target_rec.get("paused"):
                 return
 
-            if low == "!старт" or low == "!start":
-                if target_rec or last_rec:
+            if low in ("!выдать", "!выдача", "!старт", "!start"):
+                if target_rec and target_rec.get("state") == "await_start_cmd":
+                    target_rec["state"] = "await_username"
+                    target_rec["rbx_status"] = "Ждёт имя Roblox"
+                    target_rec["buyer_chat_id"] = cid
+                    target_rec["updated_at"] = int(time.time())
+                    self._save_json(ORDERS_PATH, self.orders)
+                    await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
+                elif target_rec or last_rec:
                     rec = target_rec or last_rec
                     rec["buyer_chat_id"] = cid
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_continue(rec), acc)
-                else:
+                elif low in ("!старт", "!start"):
                     await self._send_no_active_order(cid, acc)
+                return
+
+            if target_rec and target_rec.get("state") == "await_start_cmd":
+                # Пока покупатель не написал !выдать — бот молчит, чтобы не мешать общению
                 return
 
             if not target_rec:

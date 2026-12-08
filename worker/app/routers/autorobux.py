@@ -114,8 +114,30 @@ async def autorobux_pause_order(order_id: str, request: Request) -> dict[str, An
 async def autorobux_greet_order(order_id: str, request: Request) -> dict[str, Any]:
     """Вручную отправить покупателю стартовое сообщение по заказу (если бот промолчал)."""
     p = _get_plugin(request)
-    sent = await p.send_opener(order_id)
-    return {"ok": sent, "order_id": order_id, "state": p.get_state()}
+    acc_dict: dict[str, Any] | None = None
+    try:
+        from sqlalchemy import select  # noqa: PLC0415
+        from app.database import async_session_factory  # noqa: PLC0415
+        from app.models import FunPayAccount  # noqa: PLC0415
+
+        async with async_session_factory() as db:
+            acc = (
+                await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+            ).scalar_one_or_none()
+        if acc:
+            acc_dict = {
+                "id": acc.id,
+                "username": acc.funpay_username,
+                "golden_key": acc.golden_key,
+                "user_agent": acc.user_agent,
+            }
+    except Exception:
+        pass
+    try:
+        sent = await p.send_opener(order_id, account=acc_dict, force=True)
+        return {"ok": sent, "order_id": order_id, "state": p.get_state()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "order_id": order_id}
 
 
 @router.post("/resume-orders")
