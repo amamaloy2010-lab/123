@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -155,6 +155,8 @@ def _fetch_chat_history_sync(golden_key: str, user_agent: str, chat_id: int) -> 
         img_url = None
         if img_el:
             img_url = img_el.get("href") or img_el.get("src")
+            if img_url and str(img_url).startswith("/"):
+                img_url = f"https://funpay.com{img_url}"
 
         text_el = item.find("div", {"class": "chat-msg-text"}) or item.find("div", {"class": "chat-msg-body"})
         msg_text = text_el.get_text(" ", strip=True) if text_el else ""
@@ -379,3 +381,32 @@ async def delete_autoreply_rule(
     await db.delete(rule)
     await db.commit()
     return {"status": "deleted"}
+
+
+def _fetch_fp_image_sync(golden_key: str, user_agent: str, url: str) -> tuple[bytes, str]:
+    sess = get_fp_http_session(golden_key, user_agent)
+    resp = sess.get(url, headers={"Referer": "https://funpay.com/"}, timeout=15)
+    resp.raise_for_status()
+    ctype = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+    return resp.content, ctype
+
+
+@router.get("/image-proxy")
+async def proxy_chat_image(url: str, db: AsyncSession = Depends(get_db)) -> Response:
+    from urllib.parse import urlparse  # noqa: PLC0415
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not (
+        host.endswith("funpay.com") or host.endswith("sfunpay.com")
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Недопустимый URL изображения")
+    result = await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+    acc = result.scalar_one_or_none()
+    gk = acc.golden_key if acc else ""
+    ua = acc.user_agent if acc else ""
+    try:
+        data, ctype = await asyncio.to_thread(_fetch_fp_image_sync, gk, ua, url)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Не удалось загрузить изображение: {exc}") from exc
+    return Response(content=data, media_type=ctype)

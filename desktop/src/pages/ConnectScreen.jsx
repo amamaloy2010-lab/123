@@ -149,27 +149,22 @@ export default function ConnectScreen() {
     setError("");
     setBusy(true);
     try {
-      let targetUrl = (mode === "remote" ? DEFAULT_REMOTE_URL : DEFAULT_LOCAL_URL).replace(/\/+$/, "");
-      if (mode === "remote" && vpsHost.trim()) {
-        let h = vpsHost.trim().replace(/\/+$/, "");
-        if (!/^https?:\/\//i.test(h)) h = `http://${h}`;
-        if (!/:\d+$/.test(h)) h = `${h}:8000`;
-        targetUrl = h;
-        localStorage.setItem("vps_host", vpsHost.trim());
+      const rawHost = vpsHost.trim().replace(/\/+$/, "");
+      if (!rawHost) {
+        throw new Error("Введите IP-адрес вашего VPS (например: 89.125.120.44)");
       }
-
-      if (mode === "local" && window.electronAPI?.startLocalWorker) {
-        setStatusMsg("Запускаем локальный воркер на 127.0.0.1:8000...");
-        const started = await window.electronAPI.startLocalWorker();
-        if (!started?.ok) {
-          throw new Error(started?.error || "Не удалось запустить локальный воркер");
-        }
+      if (/^(https?:\/\/)?(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?$/i.test(rawHost)) {
+        throw new Error("Локальное подключение запрещено. Укажите IP-адрес вашего VPS.");
       }
+      let targetUrl = rawHost;
+      if (!/^https?:\/\//i.test(targetUrl)) targetUrl = `http://${targetUrl}`;
+      if (!/:\d+$/.test(targetUrl)) targetUrl = `${targetUrl}:8000`;
+      localStorage.setItem("vps_host", rawHost);
 
-      setStatusMsg("Проверяем подключение к воркеру...");
+      setStatusMsg("Проверяем подключение к VPS...");
       await checkWorkerHealth(targetUrl);
 
-      const tok = workerToken.trim() || (mode === "local" ? "ft_local_dev_token" : "");
+      const tok = workerToken.trim();
       if (!tok) {
         throw new Error("Введите токен подключения (начинается с ft_...)");
       }
@@ -178,42 +173,14 @@ export default function ConnectScreen() {
       let finalToken = tok;
       const { createClient } = await import("../api/workerApi");
 
-      if (mode === "local") {
+      try {
         const authRes = await createClient(finalUrl, "").post("/api/auth", { worker_key: tok });
         finalToken = authRes.data?.access_token || tok;
-      } else if (vpsHost.trim()) {
-        try {
-          const authRes = await createClient(finalUrl, "").post("/api/auth", { worker_key: tok });
-          finalToken = authRes.data?.access_token || tok;
-        } catch (err) {
-          if (err?.response?.status === 401 || err?.response?.status === 403) {
-            throw new Error("Неверный токен доступа для этой VPS");
-          }
-          throw err;
+      } catch (err) {
+        if (err?.response?.status === 401 || err?.response?.status === 403) {
+          throw new Error("Неверный токен доступа для этой VPS");
         }
-      } else {
-        try {
-          const vpsRes = await connectWorker(targetUrl, tok);
-          if (vpsRes?.worker_url) {
-            finalUrl = vpsRes.worker_url.replace(/\/+$/, "");
-          } else if (vpsRes?.ip) {
-            finalUrl = `http://${vpsRes.ip}:${vpsRes.port || 8000}`;
-          }
-          if (finalUrl !== targetUrl) {
-            try {
-              const authRes = await createClient(finalUrl, "").post("/api/auth", { worker_key: tok });
-              finalToken = authRes.data?.access_token || tok;
-            } catch {
-              finalToken = vpsRes?.access_token || tok;
-            }
-          } else {
-            finalToken = vpsRes?.access_token || tok;
-          }
-        } catch (err) {
-          if (err?.response?.status === 401) {
-            throw new Error("Неверный токен подключения или VPS ещё не привязана");
-          }
-        }
+        throw err;
       }
 
       localStorage.setItem("worker_raw_token", tok);
@@ -372,38 +339,9 @@ export default function ConnectScreen() {
                 </div>
 
                 {/* Mode Switcher: Remote VPS first (default), Local second */}
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode("remote");
-                      setWorkerUrl(DEFAULT_REMOTE_URL);
-                    }}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      mode === "remote"
-                        ? "bg-[#18181D] border-[#2E2E38] text-white"
-                        : "bg-[#0D0D10] border-[#1F1F24] text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <div className="text-xs font-semibold">На VPS</div>
-                    <div className="text-[11px] text-zinc-500 mt-0.5">Работает круглосуточно</div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode("local");
-                      setWorkerUrl(DEFAULT_LOCAL_URL);
-                    }}
-                    className={`p-3 rounded-xl border text-left transition ${
-                      mode === "local"
-                        ? "bg-[#18181D] border-[#2E2E38] text-white"
-                        : "bg-[#0D0D10] border-[#1F1F24] text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    <div className="text-xs font-semibold">Локально</div>
-                    <div className="text-[11px] text-zinc-500 mt-0.5">На этом компьютере</div>
-                  </button>
+                <div className="p-3 rounded-xl border bg-[#18181D] border-[#2E2E38] text-white">
+                  <div className="text-xs font-semibold">☁️ Подключение к VPS (24/7)</div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5">Работает круглосуточно на вашем сервере (порт :8000 добавляется автоматически)</div>
                 </div>
 
                 {mode === "remote" && (
@@ -494,14 +432,15 @@ export default function ConnectScreen() {
 
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <label className="text-xs text-zinc-400">IP-адрес и порт VPS</label>
-                        <span className="text-[11px] text-zinc-500">Например: 89.125.120.44:8000</span>
+                        <label className="text-xs text-zinc-400">IP-адрес VPS (обязательно)</label>
+                        <span className="text-[11px] text-zinc-500">Порт :8000 добавится сам</span>
                       </div>
                       <input
                         type="text"
+                        required
                         value={vpsHost}
                         onChange={(e) => setVpsHost(e.target.value)}
-                        placeholder="89.125.120.44:8000 (оставьте пустым для авто-поиска)"
+                        placeholder="89.125.120.44"
                         className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-[#22C55E]"
                       />
                     </div>

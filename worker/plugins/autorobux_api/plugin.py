@@ -1079,6 +1079,16 @@ class AutoRobuxAPIPlugin(BasePlugin):
             st = target_rec["state"]
             target_rec["buyer_chat_id"] = cid
 
+            if msg == "[Изображение]":
+                return
+
+            async def _send_hint_once(tpl_k: str) -> None:
+                if target_rec.get("hint_sent_for_state") == st:
+                    return
+                target_rec["hint_sent_for_state"] = st
+                self._save_json(ORDERS_PATH, self.orders)
+                await self._send_fp_chat(cid, self._render_tpl(tpl_k, target_rec), acc)
+
             if st == "await_username":
                 uname = msg.lstrip("@").strip()
                 if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", uname):
@@ -1088,11 +1098,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
                         self._save_json(ORDERS_PATH, self.orders)
                         await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
                         return
-                    await self._send_fp_chat(cid, self._render_tpl("invalid_username", target_rec), acc)
+                    await _send_hint_once("invalid_username")
                     return
                 target_rec["roblox_username"] = uname
                 target_rec["buyer_chat_id"] = cid
                 target_rec["state"] = "await_place_id"
+                target_rec["hint_sent_for_state"] = ""
                 target_rec["rbx_status"] = "Ждёт Place ID"
                 target_rec["updated_at"] = int(time.time())
                 self._save_json(ORDERS_PATH, self.orders)
@@ -1102,16 +1113,18 @@ class AutoRobuxAPIPlugin(BasePlugin):
             if st == "await_place_id":
                 if msg == "-":
                     target_rec["state"] = "await_username"
+                    target_rec["hint_sent_for_state"] = ""
                     target_rec["roblox_username"] = ""
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
                     return
                 m_pid = re.search(r"games/(\d+)", msg) or re.fullmatch(r"(\d{4,15})", msg)
                 if not m_pid:
-                    await self._send_fp_chat(cid, self._render_tpl("invalid_place_id", target_rec), acc)
+                    await _send_hint_once("invalid_place_id")
                     return
                 target_rec["place_id"] = int(m_pid.group(1))
                 target_rec["state"] = "await_confirm"
+                target_rec["hint_sent_for_state"] = ""
                 target_rec["rbx_status"] = "Ждёт подтверждения"
                 target_rec["updated_at"] = int(time.time())
                 self._save_json(ORDERS_PATH, self.orders)
@@ -1121,12 +1134,14 @@ class AutoRobuxAPIPlugin(BasePlugin):
             if st in ("await_confirm", "await_fix"):
                 if msg == "-":
                     target_rec["state"] = "await_username"
+                    target_rec["hint_sent_for_state"] = ""
                     target_rec["roblox_username"] = ""
                     target_rec["place_id"] = 0
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
                     return
                 if msg == "+":
+                    target_rec["hint_sent_for_state"] = ""
                     res = await self.force_order(oid)
                     if res.get("ok"):
                         await self._send_fp_chat(cid, self._render_tpl("order_accepted", target_rec), acc)
@@ -1144,9 +1159,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
                             tpl_k = "gamepass_not_found"
                         await self._send_fp_chat(cid, self._render_tpl(tpl_k, target_rec), acc)
                     return
-                await self._send_fp_chat(cid, self._render_tpl("confirm_hint", target_rec), acc)
+                await _send_hint_once("confirm_hint")
                 return
 
-            # Заказ уже в работе — не молчим, отправляем статус и подсказку
-            await self._send_fp_chat(cid, self._render_continue(target_rec), acc)
+            # Заказ уже в работе — не спамим, подсказываем максимум 1 раз
+            if target_rec.get("hint_sent_for_state") != st:
+                target_rec["hint_sent_for_state"] = st
+                self._save_json(ORDERS_PATH, self.orders)
+                await self._send_fp_chat(cid, self._render_continue(target_rec), acc)
 

@@ -1,12 +1,66 @@
 import { useEffect, useRef, useState } from "react";
 import {
   createAutoReplyRule,
+  createClient,
   deleteAutoReplyRule,
   deliverOrder,
   getChatMessages,
   sendChatMessage,
 } from "../api/workerApi";
 import { usePulse } from "../context/PulseContext";
+
+const _imgBlobCache = new Map();
+
+function ChatImage({ url }) {
+  const [src, setSrc] = useState(() => _imgBlobCache.get(url) || "");
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!url) return undefined;
+    if (_imgBlobCache.has(url)) {
+      setSrc(_imgBlobCache.get(url));
+      return undefined;
+    }
+    let cancelled = false;
+    createClient()
+      .get("/api/chats/image-proxy", { params: { url }, responseType: "blob" })
+      .then((res) => {
+        if (cancelled) return;
+        const blobUrl = URL.createObjectURL(res.data);
+        _imgBlobCache.set(url, blobUrl);
+        setSrc(blobUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [url]);
+
+  if (failed) {
+    return (
+      <button
+        type="button"
+        onClick={() => window.electronAPI?.openExternal?.(url)}
+        className="text-[11px] text-sky-400 underline mb-1.5 block"
+      >
+        Открыть изображение в браузере ↗
+      </button>
+    );
+  }
+  if (!src) {
+    return <div className="w-40 h-24 rounded-lg bg-[#141418] border border-[#27272E] animate-pulse mb-1.5" />;
+  }
+  return (
+    <img
+      src={src}
+      alt="Вложение"
+      onClick={() => window.electronAPI?.openExternal?.(url)}
+      className="max-w-xs max-h-64 object-contain rounded-lg mb-1.5 cursor-pointer border border-[#27272E]"
+    />
+  );
+}
 
 export default function InboxPage({ initialChatId }) {
   const { chats, orders, profile, syncAll, autoReplyRules, setAutoReplyRules, chatMsgsCacheRef } = usePulse();
@@ -49,13 +103,28 @@ export default function InboxPage({ initialChatId }) {
       setLoadingMsgs(false);
     }
 
+    const mergePending = (serverMsgs, prevMsgs) => {
+      const now = Date.now();
+      const recentTail = serverMsgs.slice(-8);
+      const pending = (prevMsgs || []).filter((m) => {
+        if (!String(m.id || "").startsWith("opt-")) return false;
+        const ts = Number(String(m.id).slice(4)) || 0;
+        if (now - ts > 25000) return false;
+        return !recentTail.some((s) => s.by_bot && String(s.text || "").trim() === String(m.text || "").trim());
+      });
+      return pending.length > 0 ? [...serverMsgs, ...pending] : serverMsgs;
+    };
+
     const load = async (initial) => {
       if (initial && !msgCacheRef.current[selectedChatId]) setLoadingMsgs(true);
       try {
         const res = await getChatMessages(selectedChatId);
         if (!cancelled && Array.isArray(res)) {
-          msgCacheRef.current[selectedChatId] = res;
-          setMessages(res);
+          setMessages((prev) => {
+            const merged = mergePending(res, prev);
+            msgCacheRef.current[selectedChatId] = merged;
+            return merged;
+          });
           if (initial) {
             setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "auto" }), 30);
           }
@@ -101,8 +170,16 @@ export default function InboxPage({ initialChatId }) {
       await sendChatMessage(selectedChatId, val);
       const updated = await getChatMessages(selectedChatId);
       if (Array.isArray(updated)) {
-        msgCacheRef.current[selectedChatId] = updated;
-        setMessages(updated);
+        setMessages((prev) => {
+          const recentTail = updated.slice(-8);
+          const stillPending = prev.filter((m) => {
+            if (!String(m.id || "").startsWith("opt-")) return false;
+            return !recentTail.some((s) => s.by_bot && String(s.text || "").trim() === String(m.text || "").trim());
+          });
+          const merged = stillPending.length > 0 ? [...updated, ...stillPending] : updated;
+          msgCacheRef.current[selectedChatId] = merged;
+          return merged;
+        });
       }
       syncAll(false);
     } catch {
@@ -358,7 +435,7 @@ export default function InboxPage({ initialChatId }) {
                                 <span>🔔 FunPay · Оповещение</span>
                                 {m.time && <span className="text-sky-400/70">· {m.time}</span>}
                               </div>
-                              {m.text && <div className="whitespace-pre-wrap break-words leading-relaxed">{m.text}</div>}
+                              {m.text && <div className="whitespace-pre-wrap break-words leading-relaxed select-text cursor-text">{m.text}</div>}
                             </div>
                           </div>
                         ) : (
@@ -370,15 +447,8 @@ export default function InboxPage({ initialChatId }) {
                                   : "bg-[#18181D] border border-[#23232A] text-zinc-200"
                               }`}
                             >
-                              {m.image_link && (
-                                <img
-                                  src={m.image_link}
-                                  alt="Вложение"
-                                  onClick={() => window.electronAPI?.openExternal?.(m.image_link)}
-                                  className="max-w-xs rounded-lg mb-1.5 cursor-pointer border border-[#27272E]"
-                                />
-                              )}
-                              {m.text && <div className="whitespace-pre-wrap break-words">{m.text}</div>}
+                              {m.image_link && <ChatImage url={m.image_link} />}
+                              {m.text && <div className="whitespace-pre-wrap break-words select-text cursor-text">{m.text}</div>}
                               <div className="flex items-center justify-end gap-1.5 mt-1 text-[10px] text-zinc-400">
                                 <span>{`${m.author} · ${m.time || ""}`}</span>
                                 {m.by_bot && <span className="text-[#22C55E]">✓</span>}
@@ -394,24 +464,37 @@ export default function InboxPage({ initialChatId }) {
               </div>
 
               <form onSubmit={handleSend} className="p-3 border-t border-[#1F1F24] space-y-1">
-                <div className="flex gap-2">
-                  <input
-                    type="text"
+                <div className="flex items-end gap-2">
+                  <textarea
+                    rows={1}
                     value={text}
-                    onChange={(e) => setText(e.target.value)}
+                    onChange={(e) => {
+                      setText(e.target.value);
+                      e.target.style.height = "auto";
+                      e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        if (text.trim() && !sending) {
+                          e.currentTarget.style.height = "auto";
+                          handleSend(e);
+                        }
+                      }
+                    }}
                     placeholder={`Написать как ${profile?.funpay_username || "продавец"}...`}
-                    className="flex-1 bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-[#22C55E]"
+                    className="flex-1 bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-[#22C55E] resize-none overflow-y-auto max-h-[140px] leading-relaxed"
                   />
                   <button
                     type="submit"
                     disabled={sending || !text.trim()}
-                    className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-50"
+                    className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-50 shrink-0"
                   >
                     ✈ Отправить
                   </button>
                 </div>
                 <div className="text-[10px] text-zinc-500">
-                  Enter — отправить. Сообщение уйдёт от аккаунта {profile?.funpay_username || "FunPay"}.
+                  Enter — отправить, Shift+Enter — новая строка. Сообщение уйдёт от аккаунта {profile?.funpay_username || "FunPay"}.
                 </div>
               </form>
             </>

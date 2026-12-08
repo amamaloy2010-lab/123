@@ -1,4 +1,5 @@
 import { useState } from "react";
+import appPkg from "../../../package.json";
 import { checkWorkerHealth } from "../../api/workerApi";
 import { usePulse } from "../../context/PulseContext";
 
@@ -11,6 +12,7 @@ export default function UpdatesTab() {
   const [updateInfo, setUpdateInfo] = useState(null);
   const [modalOpen, setModalOpen] = useState(false);
 
+  const APP_VERSION = appPkg.version || "1.0.0";
   const isLocal = workerUrl.includes("127.0.0.1") || workerUrl.includes("localhost");
 
   const checkUpdatesNow = async () => {
@@ -23,7 +25,7 @@ export default function UpdatesTab() {
       );
       if (res.ok) {
         const pkg = await res.json();
-        if (pkg?.version && pkg.version !== "1.0.0") {
+        if (pkg?.version && pkg.version !== APP_VERSION) {
           setUpdateInfo({
             version: pkg.version,
             changelog: Array.isArray(pkg.changelog) ? pkg.changelog : [],
@@ -81,7 +83,7 @@ export default function UpdatesTab() {
       <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 flex items-center justify-between gap-4">
         <div>
           <div className="text-xs font-semibold text-white">Target Desktop</div>
-          <div className="text-[11px] text-zinc-400">Приложение на этом компьютере • Установлена v1.0.0</div>
+          <div className="text-[11px] text-zinc-400">Приложение на этом компьютере • Установлена v{APP_VERSION}</div>
         </div>
         <button
           type="button"
@@ -165,7 +167,7 @@ export default function UpdatesTab() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="text-base font-semibold text-white">🚀 Доступно обновление • v{updateInfo.version}</div>
-                <div className="text-xs text-zinc-400 mt-0.5">Текущая версия: v1.0.0</div>
+                <div className="text-xs text-zinc-400 mt-0.5">Текущая версия: v{APP_VERSION}</div>
               </div>
               <button
                 type="button"

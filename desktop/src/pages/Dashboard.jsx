@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import appPkg from "../../package.json";
 import ProxiesTab from "../components/settings/ProxiesTab";
 import { usePulse } from "../context/PulseContext";
 import DashboardLayout from "../layouts/DashboardLayout";
@@ -17,7 +18,7 @@ import PluginsPage from "./PluginsPage";
 import SettingsPage from "./SettingsPage";
 import SubscriptionPage from "./SubscriptionPage";
 
-const APP_VERSION = "1.0.0";
+const APP_VERSION = appPkg.version || "1.0.0";
 
 function isNewerVersion(remote, current) {
   const r = String(remote || "").replace(/^v/i, "").split(".").map(Number);
