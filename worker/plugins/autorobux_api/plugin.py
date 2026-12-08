@@ -29,7 +29,8 @@ SEED_ORDERS_PATH = SEED_DIR / "orders.json"
 DEFAULT_TEMPLATES = {
     "ask_username": (
         "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\n"
-        "ℹ️ Режим выдачи: {calc_mode_label}\n\n"
+        "ℹ️ Режим выдачи: {calc_mode_label}\n"
+        "🎫 Создайте GamePass на сумму: {provider_robux} R$\n\n"
         "1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).\n\n"
         "📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия"
     ),
@@ -735,6 +736,10 @@ class AutoRobuxAPIPlugin(BasePlugin):
             self._add_log(
                 f"Заказ #{oid}: не удалось найти чат покупателя {rec.get('buyer_username')}", "WARN"
             )
+            return False
+        if await self._was_opener_sent(cid, oid, account):
+            rec["greeted"] = True
+            self._save_json(ORDERS_PATH, self.orders)
             return False
         self._mark_opener_attempt(oid)
         await self._send_fp_chat(cid, self._render_tpl("ask_username", rec), account)
