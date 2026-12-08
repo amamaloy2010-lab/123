@@ -96,7 +96,7 @@ DEFAULT_TEMPLATES = {
         "⏳ Заказ #{order_id} уже в работе у поставщика ({roblox_username}, {provider_robux} R$). Ожидайте завершения."
     ),
     "order_completed": (
-        "✅ Заказ #{order_id} выполнен!\nВыдано: {provider_robux} Robux для {roblox_username}.\n\nСпасибо за покупку!"
+        "✅ Заказ #{order_id} выполнен! Пожалуйста, подтвердите выполнение заказа на FunPay."
     ),
     "gamepass_not_found": (
         "⚠️ Game Pass ровно на {provider_robux} Robux не найден в игре {place_id}. "
@@ -770,12 +770,14 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 f"Заказ #{oid}: не удалось найти чат покупателя {rec.get('buyer_username')}", "WARN"
             )
             return False
-        if not force and await self._was_opener_sent(cid, oid, account):
+        bot_name = str((account or {}).get("username") or self._account_auth.get("username") or "")
+        if not force and await self._was_opener_sent(rec, bot_name, account):
             rec["greeted"] = True
             self._save_json(ORDERS_PATH, self.orders)
             return False
         self._mark_opener_attempt(oid)
-        await self._send_fp_chat(cid, self._render_tpl("ask_username", rec), account)
+        tpl_key = "ask_start_cmd" if rec.get("state") == "await_start_cmd" else "ask_username"
+        await self._send_fp_chat(cid, self._render_tpl(tpl_key, rec), account)
         rec["greeted"] = True
         rec["updated_at"] = int(time.time())
         rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
@@ -922,9 +924,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         rec: dict[str, Any] | None,
         account: dict[str, Any] | None = None,
     ) -> None:
-        """Сообщение покупателя без активного шага — не молчим, а продолжаем оформление."""
-        if rec is None:
-            await self._send_no_active_order(cid, account)
+        """Сообщение покупателя без активного шага — молчим, если нет активного заказа."""
+        if rec is None or rec.get("paused") or rec.get("state") in ("completed", "cancelled", "await_start_cmd"):
             return
         st = str(rec.get("state") or "")
         low = msg.strip().lower()
@@ -972,12 +973,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
         acc = dict(self._account_auth)
         if not acc.get("golden_key"):
             return 0
-        active_states = ("await_username", "await_place_id", "await_confirm", "await_fix")
+        active_states = ("await_start_cmd", "await_username", "await_place_id", "await_confirm", "await_fix")
         bot_name = str(acc.get("username") or "")
         sent = 0
         for oid, rec in list(self.orders.items()):
             try:
-                if rec.get("state") not in active_states:
+                if rec.get("paused") or rec.get("greeted") or rec.get("state") not in active_states:
                     continue
                 cid = int(rec.get("buyer_chat_id") or 0)
                 if not cid:

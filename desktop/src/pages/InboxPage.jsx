@@ -31,7 +31,7 @@ function ChatImage({ url }) {
         setSrc(blobUrl);
       })
       .catch(() => {
-        if (!cancelled) setFailed(true);
+        if (!cancelled) setSrc(url);
       });
     return () => {
       cancelled = true;
@@ -56,6 +56,8 @@ function ChatImage({ url }) {
     <img
       src={src}
       alt="Вложение"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
       onClick={() => window.electronAPI?.openExternal?.(url)}
       className="max-w-xs max-h-64 object-contain rounded-lg mb-1.5 cursor-pointer border border-[#27272E]"
     />
@@ -413,7 +415,7 @@ export default function InboxPage({ initialChatId }) {
                     const authorLow = String(m.author || "").toLowerCase();
                     const isSystem =
                       m.is_system ||
-                      authorLow === "funpay" ||
+                      authorLow.includes("funpay") ||
                       authorLow === "система" ||
                       (!m.by_bot &&
                         /^(покупатель\s+\S+\s+(оплатил|подтвердил)|заказ\s+#[a-z0-9]+\s+(возвращён|отменён)|открыт\s+спор)/i.test(
