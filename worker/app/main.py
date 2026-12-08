@@ -150,10 +150,141 @@ async def funpay_sync_loop() -> None:
         await asyncio.sleep(FUNPAY_SYNC_INTERVAL_SECONDS)
 
 
+def _fetch_order_review_info_sync(golden_key: str, user_agent: str, order_id: str) -> tuple[int, str, str]:
+    import re as _re  # noqa: PLC0415
+    from bs4 import BeautifulSoup  # noqa: PLC0415
+    from app.funpay_session import get_fp_http_session  # noqa: PLC0415
+
+    sess, *_ = get_fp_http_session(golden_key, user_agent)
+    resp = sess.get(f"https://funpay.com/orders/{order_id}/", timeout=12)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    stars = 5
+    rating_el = soup.find(class_=_re.compile(r"\brating-[1-5]\b"))
+    if rating_el:
+        for cls in rating_el.get("class") or []:
+            m = _re.fullmatch(r"rating-([1-5])", str(cls))
+            if m:
+                stars = int(m.group(1))
+                break
+    order_title = ""
+    game = ""
+    for p in soup.find_all("div", class_="param-item"):
+        h = p.find("h5")
+        v = p.find("div")
+        if not h or not v:
+            continue
+        ht = h.get_text(" ", strip=True).lower()
+        vt = v.get_text(" ", strip=True)
+        if "краткое описание" in ht or "описание" in ht:
+            order_title = vt
+        elif "игра" in ht or "категория" in ht:
+            game = vt
+    return stars, order_title, game
+
+
+async def _process_cardinal_features(
+    cfg: dict,
+    acc: FunPayAccount,
+    cid: int,
+    sender_name: str,
+    msg_text: str,
+    greeted_map: dict[str, float],
+    greeted_path: Path,
+) -> None:
+    import json as _json  # noqa: PLC0415
+    import re as _re  # noqa: PLC0415
+    import time as _time  # noqa: PLC0415
+
+    if not cfg:
+        return
+    low = msg_text.lower()
+    is_sys = (
+        sender_name.lower().startswith("funpay")
+        or "оплатил заказ" in low
+        or "подтвердил успешное выполнение" in low
+        or "написал отзыв к заказу" in low
+        or "изменил отзыв к заказу" in low
+        or "возвращён" in low
+    )
+
+    # 1. Ответ на подтверждение заказа
+    if cfg.get("confirm_enabled") and "подтвердил успешное выполнение заказа" in low:
+        m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
+        oid = m_ord.group(1) if m_ord else ""
+        m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
+        uname = m_user.group(1) if m_user else sender_name
+        tpl = str(cfg.get("confirm_text") or "").strip()
+        if tpl:
+            reply = tpl.replace("$username", uname).replace("$order_id", oid)
+            await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            await emit_log("info", f"Cardinal: ответ на подтверждение заказа #{oid}", plugin="Cardinal")
+        return
+
+    # 2. Ответ на отзывы 1★–5★
+    reviews_cfg = cfg.get("reviews") or {}
+    if isinstance(reviews_cfg, dict) and ("написал отзыв к заказу" in low or "изменил отзыв к заказу" in low):
+        m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
+        oid = m_ord.group(1) if m_ord else ""
+        m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
+        uname = m_user.group(1) if m_user else sender_name
+        stars, order_title, game = 5, "", ""
+        if oid:
+            try:
+                stars, order_title, game = await asyncio.to_thread(
+                    _fetch_order_review_info_sync, acc.golden_key, acc.user_agent, oid
+                )
+            except Exception:
+                pass
+        rcfg = reviews_cfg.get(str(stars)) or reviews_cfg.get(stars) or {}
+        if rcfg.get("enabled") and str(rcfg.get("text") or "").strip():
+            reply = (
+                str(rcfg["text"])
+                .replace("$username", uname)
+                .replace("$order_id", oid)
+                .replace("$order_title", order_title)
+                .replace("$game", game)
+            )
+            await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            await emit_log("info", f"Cardinal: автоответ на отзыв {stars}★ по заказу #{oid}", plugin="Cardinal")
+        return
+
+    # 3. Приветственное сообщение
+    if cfg.get("greeting_enabled"):
+        if cfg.get("greeting_ignore_system", True) and is_sys:
+            return
+        now = _time.time()
+        key = str(cid)
+        prev_ts = float(greeted_map.get(key) or 0.0)
+        if cfg.get("greeting_only_new", True) and prev_ts > 0:
+            return
+        cd_days = max(0.0, float(cfg.get("greeting_cooldown_days") or 0))
+        if prev_ts > 0 and cd_days > 0 and (now - prev_ts) < cd_days * 86400:
+            return
+        tpl = str(cfg.get("greeting_text") or "").strip()
+        if tpl:
+            reply = tpl.replace("$chat_name", sender_name).replace("$username", sender_name)
+            await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            greeted_map[key] = now
+            try:
+                greeted_path.parent.mkdir(parents=True, exist_ok=True)
+                greeted_path.write_text(_json.dumps(greeted_map), encoding="utf-8")
+            except Exception:
+                pass
+            await emit_log("info", f"Cardinal: приветствие отправлено в чат #{cid}", plugin="Cardinal")
+
+
 async def chats_sync_loop() -> None:
+    import json as _json  # noqa: PLC0415
+
     last_seen: dict[int, str] = {}
     seeded_accounts: set[int] = set()
     preloaded_chats: set[int] = set()
+    greeted_path = Path(__file__).resolve().parent.parent / "data" / "cardinal_greeted.json"
+    try:
+        greeted_map: dict[str, float] = _json.loads(greeted_path.read_text(encoding="utf-8")) if greeted_path.exists() else {}
+    except Exception:
+        greeted_map = {}
     await asyncio.sleep(3)
     while True:
         try:
@@ -166,6 +297,11 @@ async def chats_sync_loop() -> None:
                     select(AutoReplyRule).where(AutoReplyRule.is_active.is_(True))
                 )
                 rules = rules_res.scalars().all()
+                cardinal_row = await db.get(Setting, "cardinal_features")
+                try:
+                    cardinal_cfg = _json.loads(cardinal_row.value) if cardinal_row and cardinal_row.value else {}
+                except Exception:
+                    cardinal_cfg = {}
 
                 for acc in accounts:
                     chats = await asyncio.to_thread(
@@ -248,6 +384,18 @@ async def chats_sync_loop() -> None:
                                         plugin="AutoReply",
                                     )
                                     break
+                            try:
+                                await _process_cardinal_features(
+                                    cardinal_cfg,
+                                    acc,
+                                    cid,
+                                    sender_name,
+                                    msg_text,
+                                    greeted_map,
+                                    greeted_path,
+                                )
+                            except Exception as c_exc:
+                                logger.debug("Cardinal feature error: %s", c_exc)
                     # Фоновая предзагрузка топ-15 чатов в кэш, чтобы в приложении всё открывалось мгновенно
                     to_preload = [ch["chat_id"] for ch in chats[:15] if ch["chat_id"] not in preloaded_chats][:2]
                     for pcid in to_preload:

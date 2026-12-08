@@ -99,6 +99,7 @@ export default function InboxPage({ initialChatId }) {
   useEffect(() => {
     if (!selectedChatId) return undefined;
     let cancelled = false;
+    let inFlight = false;
     const cached = msgCacheRef.current[selectedChatId];
     if (cached) {
       setMessages(cached);
@@ -118,6 +119,8 @@ export default function InboxPage({ initialChatId }) {
     };
 
     const load = async (initial) => {
+      if (inFlight) return;
+      inFlight = true;
       if (initial && !msgCacheRef.current[selectedChatId]) setLoadingMsgs(true);
       try {
         const res = await getChatMessages(selectedChatId);
@@ -134,12 +137,13 @@ export default function InboxPage({ initialChatId }) {
       } catch {
         // keep current messages on transient poll failure
       } finally {
+        inFlight = false;
         if (!cancelled && initial) setLoadingMsgs(false);
       }
     };
 
     load(true);
-    const id = setInterval(() => load(false), 1200);
+    const id = setInterval(() => load(false), 2500);
     return () => {
       cancelled = true;
       clearInterval(id);

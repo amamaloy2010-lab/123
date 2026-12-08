@@ -384,7 +384,7 @@ async def delete_autoreply_rule(
 
 
 def _fetch_fp_image_sync(golden_key: str, user_agent: str, url: str) -> tuple[bytes, str]:
-    sess = get_fp_http_session(golden_key, user_agent)
+    sess, *_ = get_fp_http_session(golden_key, user_agent)
     resp = sess.get(url, headers={"Referer": "https://funpay.com/"}, timeout=15)
     resp.raise_for_status()
     ctype = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
