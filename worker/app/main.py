@@ -848,7 +848,7 @@ app.include_router(autorobux_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.0.22"}
+    return {"status": "ok", "version": "1.0.23"}
 
 
 @app.post("/api/system/update")
@@ -857,15 +857,22 @@ async def system_update() -> dict[str, str]:
     import subprocess
     import sys
     import tempfile
-    import urllib.request
 
     worker_root = Path(__file__).resolve().parent.parent
     url = "https://github.com/amamaloy2010-lab/123/archive/refs/heads/main.tar.gz"
 
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=90.0) as client:
+            r = await client.get(url)
+            r.raise_for_status()
+            archive_bytes = r.content
+    except Exception as exc:
+        return {"status": "error", "message": f"Не удалось скачать обновление с GitHub: {exc}"}
+
     def _apply_archive() -> str | None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tgz_path = Path(tmpdir) / "main.tar.gz"
-            urllib.request.urlretrieve(url, tgz_path)
+            tgz_path.write_bytes(archive_bytes)
             with tarfile.open(tgz_path, "r:gz") as tar:
                 tar.extractall(tmpdir)
             src_worker = Path(tmpdir) / "123-main" / "worker"

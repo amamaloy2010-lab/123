@@ -122,48 +122,96 @@ async function isLegacyUpdaterOnVps(client) {
   }
 }
 
-export async function runFullSystemUpdate({ workerUrl, targetVersion, onStatus }) {
+export async function checkAllVersions(workerUrl, fallbackUiVer = "1.0.0") {
+  const url = (workerUrl || getWorkerBaseUrl() || "").replace(/\/+$/, "");
+  const uiVer = (await window.electronAPI?.getUiVersion?.()) || fallbackUiVer;
+
+  let workerVer = "";
+  let workerReachable = false;
+  if (url) {
+    try {
+      const h = await createClient(url).get("/health", { timeout: 10000 });
+      workerVer = h?.data?.version || "";
+      workerReachable = true;
+    } catch {
+      workerReachable = false;
+    }
+  }
+
+  let remoteVer = "";
+  let changelog = [];
+  const res = await fetch(
+    `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`
+  );
+  if (!res.ok) {
+    throw new Error("Не удалось проверить версию на GitHub");
+  }
+  const pkg = await res.json();
+  remoteVer = pkg?.version || "";
+  changelog = Array.isArray(pkg?.changelog) ? pkg.changelog : [];
+
+  return {
+    uiVer,
+    workerVer,
+    workerReachable,
+    remoteVer,
+    changelog,
+    uiNeedsUpdate: Boolean(remoteVer && isNewerVersion(remoteVer, uiVer)),
+    workerNeedsUpdate: Boolean(url && remoteVer && (!workerVer || isNewerVersion(remoteVer, workerVer))),
+  };
+}
+
+export async function runFullSystemUpdate({
+  workerUrl,
+  targetVersion,
+  updateWorker = true,
+  updateUi = true,
+  onStatus,
+}) {
   const url = (workerUrl || getWorkerBaseUrl() || "").replace(/\/+$/, "");
   const isLocal = url.includes("127.0.0.1") || url.includes("localhost");
   const client = createClient();
 
-  onStatus?.("Скачиваем обновление на Worker...");
-  let legacyDetected = !isLocal && (await isLegacyUpdaterOnVps(client));
+  if (updateWorker && url) {
+    onStatus?.("Скачиваем обновление на Worker...");
+    let legacyDetected = !isLocal && (await isLegacyUpdaterOnVps(client));
 
-  if (legacyDetected) {
-    // Старый /api/system/update на Linux падает на цикле `for`, если ни одна папка в plugins/ не удалена.
-    // Загружаем временный маркер zzz_upd_cleanup, который удалится сам при обновлении и разблокирует cp/restart.
-    try {
-      const zipBlob = buildStoreZip([
-        {
-          name: "zzz_upd_cleanup/manifest.json",
-          content: JSON.stringify({ name: "zzz_upd_cleanup", version: "1.0.0", entry: "plugin.py" }),
-        },
-        {
-          name: "zzz_upd_cleanup/plugin.py",
-          content: "class Plugin:\n    async def on_start(self):\n        pass\n    async def on_stop(self):\n        pass\n",
-        },
-      ]);
-      const fd = new FormData();
-      fd.append("file", zipBlob, "zzz_upd_cleanup.zip");
-      await client.post("/api/plugins/upload", fd);
-    } catch {
-      // ignore if upload not available
+    if (legacyDetected) {
+      try {
+        const zipBlob = buildStoreZip([
+          {
+            name: "zzz_upd_cleanup/manifest.json",
+            content: JSON.stringify({ name: "zzz_upd_cleanup", version: "1.0.0", entry: "plugin.py" }),
+          },
+          {
+            name: "zzz_upd_cleanup/plugin.py",
+            content: "class Plugin:\n    async def on_start(self):\n        pass\n    async def on_stop(self):\n        pass\n",
+          },
+        ]);
+        const fd = new FormData();
+        fd.append("file", zipBlob, "zzz_upd_cleanup.zip");
+        await client.post("/api/plugins/upload", fd, { timeout: 30000 });
+      } catch {
+        // ignore if upload not available
+      }
+    }
+
+    const { data } = await client.post("/api/system/update", {}, { timeout: 120000 });
+    if (data?.status === "error") {
+      throw new Error(data.message || "Ошибка обновления Worker");
+    }
+
+    if (isLocal && data?.status === "updated" && window.electronAPI?.stopLocalWorker && window.electronAPI?.startLocalWorker) {
+      onStatus?.("Перезапуск локального Worker...");
+      await window.electronAPI.stopLocalWorker();
+      await window.electronAPI.startLocalWorker();
+    } else {
+      onStatus?.("Ожидаем перезапуск VPS Worker...");
+      await waitForWorkerBack(url);
     }
   }
 
-  const { data } = await client.post("/api/system/update");
-
-  if (isLocal && data?.status === "updated" && window.electronAPI?.stopLocalWorker && window.electronAPI?.startLocalWorker) {
-    onStatus?.("Перезапуск локального Worker...");
-    await window.electronAPI.stopLocalWorker();
-    await window.electronAPI.startLocalWorker();
-  } else {
-    onStatus?.("Ожидаем перезапуск VPS Worker...");
-    await waitForWorkerBack(url);
-  }
-
-  if (window.electronAPI?.updateDesktopUI) {
+  if (updateUi && window.electronAPI?.updateDesktopUI) {
     onStatus?.("Обновляем интерфейс приложения...");
     const uiRes = await window.electronAPI.updateDesktopUI();
     if (!uiRes?.ok) {
@@ -180,7 +228,7 @@ export async function runFullSystemUpdate({ workerUrl, targetVersion, onStatus }
   if (targetVersion) {
     localStorage.setItem("updated_to_version", targetVersion);
   }
-  onStatus?.("✓ Worker обновлён! Перезагрузка...");
+  onStatus?.("✓ Обновление завершено! Перезагрузка...");
   setTimeout(() => window.location.reload(), 1200);
   return { ok: true, reloadedByMain: false };
 }
