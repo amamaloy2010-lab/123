@@ -29,15 +29,18 @@ SEED_ORDERS_PATH = SEED_DIR / "orders.json"
 DEFAULT_TEMPLATES = {
     "ask_start_cmd": (
         "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\n"
-        "ℹ️ Режим выдачи: {calc_mode_label}\n"
-        "🎫 Создайте GamePass на сумму: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n\n"
-        "▶️ Чтобы начать автовыдачу, напишите команду: !выдать\n\n"
-        "📌 Команды: !выдать — начать выдачу | !гайд — как создать игру и GamePass | !режим — как считается комиссия"
+        "ℹ️ Режим выдачи: {calc_mode_label}\n\n"
+        "📋 Что нужно сделать для успешной выдачи:\n"
+        "1️⃣ Создайте GamePass ровно на {provider_robux} R$ (вам придёт {ordered_robux} R$) и отключите Regional Pricing.\n"
+        "2️⃣ Сделайте ваш плейс (игру) публичным (Public).\n"
+        "3️⃣ Подготовьте ссылку именно на страницу игры (плейс) вида https://www.roblox.com/games/1234567890/ (НЕ ссылку на сам GamePass!).\n\n"
+        "▶️ Когда будете готовы, напишите команду: !выдать\n\n"
+        "📌 Команды: !выдать — начать выдачу | !гайд — подробная инструкция | !режим — как считается комиссия"
     ),
     "ask_username": (
         "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\n"
         "ℹ️ Режим выдачи: {calc_mode_label}\n"
-        "🎫 Создайте GamePass на сумму: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n\n"
+        "🎫 Нужный GamePass: ровно {provider_robux} R$ (вам придёт {ordered_robux} R$), плейс должен быть Public.\n\n"
         "1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).\n\n"
         "📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия"
     ),
@@ -73,7 +76,8 @@ DEFAULT_TEMPLATES = {
     ),
     "ask_place_id": (
         "✅ Ник принят: {roblox_username}.\n\n"
-        "2️⃣ Отправьте Place ID игры или ссылку вида https://www.roblox.com/games/1234567890/\n"
+        "2️⃣ Отправьте ссылку ИМЕННО на вашу публичную игру (плейс) вида https://www.roblox.com/games/1234567890/ "
+        "(НЕ на сам GamePass!) — внутри должен быть пасс на {provider_robux} R$.\n"
         "(Чтобы изменить ник — отправьте -)"
     ),
     "invalid_place_id": (
@@ -90,7 +94,8 @@ DEFAULT_TEMPLATES = {
         "ℹ️ Для запуска выдачи по заказу #{order_id} отправьте +."
     ),
     "order_accepted": (
-        "⏳ Данные подтверждены. Заказ #{order_id} передан поставщику RBXCRATE. Статус проверяется автоматически."
+        "⏳ Данные подтверждены. Заказ #{order_id} передан поставщику RBXCRATE на автовыдачу "
+        "(если сейчас идёт очередь/ожидание курса — выдача сработает автоматически, просто ожидайте)."
     ),
     "order_in_progress": (
         "⏳ Заказ #{order_id} уже в работе у поставщика ({roblox_username}, {provider_robux} R$). Ожидайте завершения."
@@ -1200,6 +1205,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
                             tpl_k = "user_not_found"
                         elif "balance" in err_low or "insufficient" in err_low:
                             tpl_k = "owner_called"
+                        elif "rate" in err_low or "price" in err_low or "limit" in err_low:
+                            tpl_k = "rate_too_high"
                         else:
                             tpl_k = "gamepass_not_found"
                         await self._send_fp_chat(cid, self._render_tpl(tpl_k, target_rec), acc)
