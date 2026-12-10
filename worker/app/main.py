@@ -160,10 +160,10 @@ def _fetch_order_review_info_sync(golden_key: str, user_agent: str, order_id: st
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     stars = 5
-    rating_el = soup.find(class_=_re.compile(r"\brating-[1-5]\b"))
+    rating_el = soup.find(class_=_re.compile(r"\brating-?[1-5]\b"))
     if rating_el:
         for cls in rating_el.get("class") or []:
-            m = _re.fullmatch(r"rating-([1-5])", str(cls))
+            m = _re.fullmatch(r"rating-?([1-5])", str(cls))
             if m:
                 stars = int(m.group(1))
                 break
@@ -189,8 +189,8 @@ async def _process_cardinal_features(
     cid: int,
     sender_name: str,
     msg_text: str,
-    greeted_map: dict[str, float],
-    greeted_path: Path,
+    state_map: dict,
+    state_path: Path,
 ) -> None:
     import json as _json  # noqa: PLC0415
     import re as _re  # noqa: PLC0415
@@ -198,9 +198,21 @@ async def _process_cardinal_features(
 
     if not cfg:
         return
+    greeted_map = state_map.setdefault("greeted", {})
+    confirmed_set = set(state_map.setdefault("confirmed_orders", []))
+    reviewed_set = set(state_map.setdefault("reviewed_orders", []))
+
+    def _save_state() -> None:
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(_json.dumps(state_map), encoding="utf-8")
+        except Exception:
+            pass
+
     low = msg_text.lower()
     is_sys = (
-        sender_name.lower().startswith("funpay")
+        "funpay" in sender_name.lower()
+        or sender_name.lower() == "система"
         or "оплатил заказ" in low
         or "подтвердил успешное выполнение" in low
         or "написал отзыв к заказу" in low
@@ -208,24 +220,31 @@ async def _process_cardinal_features(
         or "возвращён" in low
     )
 
-    # 1. Ответ на подтверждение заказа
+    # 1. Ответ на подтверждение заказа (строго 1 раз на заказ)
     if cfg.get("confirm_enabled") and "подтвердил успешное выполнение заказа" in low:
         m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
         oid = m_ord.group(1) if m_ord else ""
+        if oid and oid in confirmed_set:
+            return
         m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
         uname = m_user.group(1) if m_user else sender_name
         tpl = str(cfg.get("confirm_text") or "").strip()
         if tpl:
             reply = tpl.replace("$username", uname).replace("$order_id", oid)
             await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            if oid:
+                state_map["confirmed_orders"] = list(confirmed_set | {oid})[-500:]
+                _save_state()
             await emit_log("info", f"Cardinal: ответ на подтверждение заказа #{oid}", plugin="Cardinal")
         return
 
-    # 2. Ответ на отзывы 1★–5★
+    # 2. Ответ на отзывы 1★–5★ (строго 1 раз на заказ)
     reviews_cfg = cfg.get("reviews") or {}
     if isinstance(reviews_cfg, dict) and ("написал отзыв к заказу" in low or "изменил отзыв к заказу" in low):
         m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
         oid = m_ord.group(1) if m_ord else ""
+        if oid and oid in reviewed_set and "изменил отзыв" not in low:
+            return
         m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
         uname = m_user.group(1) if m_user else sender_name
         stars, order_title, game = 5, "", ""
@@ -246,13 +265,50 @@ async def _process_cardinal_features(
                 .replace("$game", game)
             )
             await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            if oid:
+                state_map["reviewed_orders"] = list(reviewed_set | {oid})[-500:]
+                _save_state()
             await emit_log("info", f"Cardinal: автоответ на отзыв {stars}★ по заказу #{oid}", plugin="Cardinal")
         return
 
-    # 3. Приветственное сообщение
+    # 3. Пользовательские команды и триггеры (!робуксы и др.)
+    custom_cmds = cfg.get("custom_commands") or []
+    if isinstance(custom_cmds, list) and not is_sys:
+        low_stripped = low.strip()
+        for item in custom_cmds:
+            if not isinstance(item, dict) or item.get("enabled") is False:
+                continue
+            trig_raw = str(item.get("trigger") or "").strip().lower()
+            ans = str(item.get("reply") or "").strip()
+            if not trig_raw or not ans:
+                continue
+            aliases = [t.strip() for t in _re.split(r"[,|]", trig_raw) if t.strip()]
+            matched = False
+            for t in aliases:
+                if t.startswith("!"):
+                    if low_stripped == t or low_stripped.startswith(t + " "):
+                        matched = True
+                        break
+                elif t in low:
+                    matched = True
+                    break
+            if matched:
+                reply = ans.replace("$chat_name", sender_name).replace("$username", sender_name)
+                await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+                await emit_log("info", f"Cardinal: сработала команда '{trig_raw}' в чате #{cid}", plugin="Cardinal")
+                return
+
+    # 4. Приветственное сообщение (никогда не приветствуем самого бота FunPay)
     if cfg.get("greeting_enabled"):
+        if "funpay" in sender_name.lower() or sender_name.lower() == "система":
+            return
         if cfg.get("greeting_ignore_system", True) and is_sys:
             return
+        triggers_raw = str(cfg.get("greeting_triggers") or "").strip().lower()
+        if triggers_raw:
+            trigs = [t.strip() for t in triggers_raw.split(",") if t.strip()]
+            if trigs and not any(t in low for t in trigs):
+                return
         now = _time.time()
         key = str(cid)
         prev_ts = float(greeted_map.get(key) or 0.0)
@@ -266,11 +322,7 @@ async def _process_cardinal_features(
             reply = tpl.replace("$chat_name", sender_name).replace("$username", sender_name)
             await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
             greeted_map[key] = now
-            try:
-                greeted_path.parent.mkdir(parents=True, exist_ok=True)
-                greeted_path.write_text(_json.dumps(greeted_map), encoding="utf-8")
-            except Exception:
-                pass
+            _save_state()
             await emit_log("info", f"Cardinal: приветствие отправлено в чат #{cid}", plugin="Cardinal")
 
 
@@ -281,11 +333,17 @@ async def chats_sync_loop() -> None:
     last_mid: dict[int, int] = {}
     seeded_accounts: set[int] = set()
     preloaded_chats: set[int] = set()
-    greeted_path = Path(__file__).resolve().parent.parent / "data" / "cardinal_greeted.json"
+    state_path = Path(__file__).resolve().parent.parent / "data" / "cardinal_state.json"
+    legacy_greeted_path = Path(__file__).resolve().parent.parent / "data" / "cardinal_greeted.json"
     try:
-        greeted_map: dict[str, float] = _json.loads(greeted_path.read_text(encoding="utf-8")) if greeted_path.exists() else {}
+        if state_path.exists():
+            state_map: dict = _json.loads(state_path.read_text(encoding="utf-8"))
+        elif legacy_greeted_path.exists():
+            state_map = {"greeted": _json.loads(legacy_greeted_path.read_text(encoding="utf-8"))}
+        else:
+            state_map = {}
     except Exception:
-        greeted_map = {}
+        state_map = {}
 
     def _to_int_id(val: object) -> int:
         s = str(val or "").strip()
@@ -390,8 +448,8 @@ async def chats_sync_loop() -> None:
                                         cid,
                                         m_author,
                                         m_text,
-                                        greeted_map,
-                                        greeted_path,
+                                        state_map,
+                                        state_path,
                                     )
                                 except Exception as c_exc:
                                     logger.debug("Cardinal feature error: %s", c_exc)
@@ -699,7 +757,7 @@ app.include_router(autorobux_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.0.9"}
+    return {"status": "ok", "version": "1.0.11"}
 
 
 @app.post("/api/system/update")

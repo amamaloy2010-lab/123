@@ -34,12 +34,17 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
   const [cardinalMsg, setCardinalMsg] = useState("");
   const [editingReviewStar, setEditingReviewStar] = useState(null);
   const [helpModal, setHelpModal] = useState(null);
+  const [newCmdTrigger, setNewCmdTrigger] = useState("");
+  const [newCmdReply, setNewCmdReply] = useState("");
   const [cardinalCfg, setCardinalCfg] = useState({
+    always_online: true,
     greeting_enabled: false,
     greeting_ignore_system: true,
     greeting_only_new: true,
     greeting_cooldown_days: 2,
+    greeting_triggers: "",
     greeting_text: "Привет, $chat_name!",
+    custom_commands: [],
     confirm_enabled: false,
     confirm_watermark: true,
     confirm_text: "$username, спасибо за подтверждение заказа $order_id!\nЕсли не сложно, оставь, пожалуйста, отзыв!",
@@ -787,6 +792,29 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
           {cardinalMsg && <div className="text-xs text-[#22C55E]">{cardinalMsg}</div>}
         </div>
 
+          {/* 0. Вечный онлайн */}
+          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 flex items-center justify-between gap-4">
+            <div>
+              <div className="text-xs font-semibold text-white">🟢 Вечный онлайн</div>
+              <div className="text-[11px] text-zinc-400">
+                Поддерживает статус «Онлайн» на FunPay 24/7 за счёт регулярной активности сессии
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => saveCardinalCfg({ ...cardinalCfg, always_online: !(cardinalCfg.always_online ?? true) })}
+              className={`w-10 h-5 rounded-full transition relative ${
+                (cardinalCfg.always_online ?? true) ? "bg-[#22C55E]" : "bg-zinc-700"
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+                  (cardinalCfg.always_online ?? true) ? "left-5" : "left-0.5"
+                }`}
+              />
+            </button>
+          </div>
+
           {/* 1. Приветственное сообщение */}
           <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between">
@@ -839,6 +867,18 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 className="w-20 bg-[#09090B] border border-[#23232A] rounded-lg px-2.5 py-1 text-xs text-white"
               />
             </div>
+            <div className="space-y-1">
+              <div className="text-[11px] text-zinc-400">
+                Триггеры приветствия (через запятую, например: <code className="text-zinc-300">привет, тут, здравствуй</code> — пусто = на любое первое сообщение)
+              </div>
+              <input
+                type="text"
+                value={cardinalCfg.greeting_triggers || ""}
+                onChange={(e) => setCardinalCfg({ ...cardinalCfg, greeting_triggers: e.target.value })}
+                placeholder="привет, тут, здравствуй, ку (или оставьте пустым)"
+                className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white"
+              />
+            </div>
             <textarea
               rows={2}
               value={cardinalCfg.greeting_text}
@@ -887,6 +927,18 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 onChange={(e) => saveCardinalCfg({ ...cardinalCfg, confirm_watermark: e.target.checked })}
               />
             </label>
+            <div className="space-y-1">
+              <div className="text-[11px] text-zinc-400">
+                Триггеры приветствия (через запятую, например: <code className="text-zinc-300">привет, тут, здравствуй</code> — пусто = на любое первое сообщение)
+              </div>
+              <input
+                type="text"
+                value={cardinalCfg.greeting_triggers || ""}
+                onChange={(e) => setCardinalCfg({ ...cardinalCfg, greeting_triggers: e.target.value })}
+                placeholder="привет, тут, здравствуй, ку (или оставьте пустым)"
+                className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white"
+              />
+            </div>
             <textarea
               rows={2}
               disabled={!cardinalCfg.confirm_watermark}
@@ -979,6 +1031,85 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
             >
               Сохранить ответы на отзывы
             </button>
+          </div>
+
+          {/* 4. Команды и триггеры в чате (!робуксы, тут? и др.) */}
+          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
+            <div>
+              <div className="text-xs font-semibold text-white">🤖 Команды и триггеры в чате</div>
+              <div className="text-[11px] text-zinc-400">
+                Задайте команды (например, <code className="text-zinc-300">!робуксы</code>) или слова-триггеры (например, <code className="text-zinc-300">тут?</code>) — бот сам ответит в чат
+              </div>
+            </div>
+            <div className="space-y-2">
+              {(cardinalCfg.custom_commands || []).map((cmd, idx) => (
+                <div key={idx} className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 flex items-start gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = [...(cardinalCfg.custom_commands || [])];
+                      next[idx] = { ...cmd, enabled: cmd.enabled === false };
+                      saveCardinalCfg({ ...cardinalCfg, custom_commands: next });
+                    }}
+                    className={`w-9 h-5 rounded-full transition relative shrink-0 mt-0.5 ${
+                      cmd.enabled !== false ? "bg-[#22C55E]" : "bg-zinc-700"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+                        cmd.enabled !== false ? "left-4" : "left-0.5"
+                      }`}
+                    />
+                  </button>
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <div className="text-xs font-mono font-semibold text-[#22C55E]">{cmd.trigger}</div>
+                    <div className="text-[11px] text-zinc-300 whitespace-pre-wrap break-words">{cmd.reply}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = (cardinalCfg.custom_commands || []).filter((_, i) => i !== idx);
+                      saveCardinalCfg({ ...cardinalCfg, custom_commands: next });
+                    }}
+                    className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-red-400 hover:border-red-500/40"
+                    title="Удалить команду"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2">
+              <input
+                type="text"
+                value={newCmdTrigger}
+                onChange={(e) => setNewCmdTrigger(e.target.value)}
+                placeholder="Команда или слово (напр. !робуксы или тут?, работаешь?)"
+                className="w-full bg-[#111114] border border-[#27272E] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
+              />
+              <textarea
+                rows={2}
+                value={newCmdReply}
+                onChange={(e) => setNewCmdReply(e.target.value)}
+                placeholder="Ответ бота (можно использовать $username / $chat_name)"
+                className="w-full bg-[#111114] border border-[#27272E] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const trig = newCmdTrigger.trim();
+                  const rep = newCmdReply.trim();
+                  if (!trig || !rep) return;
+                  const next = [...(cardinalCfg.custom_commands || []), { trigger: trig, reply: rep, enabled: true }];
+                  setNewCmdTrigger("");
+                  setNewCmdReply("");
+                  saveCardinalCfg({ ...cardinalCfg, custom_commands: next });
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200"
+              >
+                + Добавить команду
+              </button>
+            </div>
           </div>
         </div>
       )}
