@@ -1,10 +1,54 @@
-const { app, BrowserWindow, ipcMain, Notification, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, Menu, nativeImage, Notification, shell, Tray } = require("electron");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const os = require("os");
 const { execFile, spawn } = require("child_process");
+
+let tray = null;
+let isQuitting = false;
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+}
+
+function createTargetIcon() {
+  const w = 32;
+  const h = 32;
+  const buf = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const idx = (y * w + x) * 4;
+      const inCorner =
+        (x < 4 && y < 4 && (x - 4) ** 2 + (y - 4) ** 2 > 16) ||
+        (x >= w - 4 && y < 4 && (x - (w - 5)) ** 2 + (y - 4) ** 2 > 16) ||
+        (x < 4 && y >= h - 4 && (x - 4) ** 2 + (y - (h - 5)) ** 2 > 16) ||
+        (x >= w - 4 && y >= h - 4 && (x - (w - 5)) ** 2 + (y - (h - 5)) ** 2 > 16);
+      if (inCorner) {
+        buf[idx + 3] = 0;
+        continue;
+      }
+      const isTopBar = y >= 7 && y <= 11 && x >= 7 && x <= 24;
+      const isStem = y >= 11 && y <= 25 && x >= 14 && x <= 17;
+      if (isTopBar || isStem) {
+        // #22C55E (BGRA)
+        buf[idx] = 0x5e;
+        buf[idx + 1] = 0xc5;
+        buf[idx + 2] = 0x22;
+        buf[idx + 3] = 0xff;
+      } else {
+        // #111114 (BGRA)
+        buf[idx] = 0x14;
+        buf[idx + 1] = 0x11;
+        buf[idx + 2] = 0x11;
+        buf[idx + 3] = 0xff;
+      }
+    }
+  }
+  return nativeImage.createFromBitmap(buf, { width: w, height: h });
+}
 
 function compareSemver(a, b) {
   const pa = String(a || "").replace(/^v/i, "").split(".").map(Number);
@@ -204,6 +248,7 @@ function stopLocalWorker() {
 }
 
 function createWindow() {
+  const appIcon = createTargetIcon();
   mainWindow = new BrowserWindow({
     width: 1320,
     height: 840,
@@ -211,12 +256,20 @@ function createWindow() {
     minHeight: 680,
     backgroundColor: "#09090B",
     autoHideMenuBar: true,
+    icon: appIcon,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
       webSecurity: false,
     },
+  });
+
+  mainWindow.on("close", (e) => {
+    if (!isQuitting) {
+      e.preventDefault();
+      mainWindow.hide();
+    }
   });
 
   const { indexPath } = getActiveDistInfo();
@@ -297,20 +350,52 @@ app.whenReady().then(() => {
 
   createWindow();
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+  const showMainWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
       createWindow();
+      return;
     }
-  });
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  };
+
+  if (!tray) {
+    tray = new Tray(createTargetIcon());
+    tray.setToolTip("FunPay Target");
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: "Открыть FunPay Target", click: showMainWindow },
+        { type: "separator" },
+        {
+          label: "Выход",
+          click: () => {
+            isQuitting = true;
+            stopLocalWorker();
+            app.quit();
+          },
+        },
+      ])
+    );
+    tray.on("click", showMainWindow);
+    tray.on("double-click", showMainWindow);
+  }
+
+  app.on("second-instance", showMainWindow);
+
+  app.on("activate", showMainWindow);
 });
 
 app.on("before-quit", () => {
+  isQuitting = true;
   stopLocalWorker();
 });
 
 app.on("window-all-closed", () => {
-  stopLocalWorker();
-  if (process.platform !== "darwin") {
-    app.quit();
+  if (isQuitting) {
+    stopLocalWorker();
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
   }
 });
