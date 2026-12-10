@@ -35,7 +35,7 @@ class TestSaleReq(BaseModel):
 @router.get("/state")
 async def autorobux_state(request: Request, refresh: bool = False) -> dict[str, Any]:
     p = _get_plugin(request)
-    if p.config.get("api_key") and (refresh or not p._market_cache.get("ok")):
+    if p.config.get("api_key"):
         await p.fetch_rbx_market(force=refresh)
     if refresh:
         try:

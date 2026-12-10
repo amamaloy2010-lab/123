@@ -12,12 +12,147 @@ export function isNewerVersion(remote, current) {
   return false;
 }
 
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildStoreZip(entries) {
+  const enc = new TextEncoder();
+  const parts = [];
+  const centrals = [];
+  let offset = 0;
+
+  for (const { name, content } of entries) {
+    const nameBytes = enc.encode(name);
+    const dataBytes = enc.encode(content);
+    const crc = crc32(dataBytes);
+
+    const lh = new ArrayBuffer(30 + nameBytes.length);
+    const lv = new DataView(lh);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0, true);
+    lv.setUint16(8, 0, true); // STORE
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    new Uint8Array(lh, 30).set(nameBytes);
+
+    const cd = new ArrayBuffer(46 + nameBytes.length);
+    const cv = new DataView(cd);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    new Uint8Array(cd, 46).set(nameBytes);
+
+    parts.push(new Uint8Array(lh), dataBytes);
+    centrals.push(new Uint8Array(cd));
+    offset += 30 + nameBytes.length + dataBytes.length;
+  }
+
+  let cdSize = 0;
+  for (const c of centrals) cdSize += c.length;
+  const eocd = new ArrayBuffer(22);
+  const ev = new DataView(eocd);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  return new Blob([...parts, ...centrals, new Uint8Array(eocd)], { type: "application/zip" });
+}
+
+async function waitForWorkerBack(url) {
+  await new Promise((r) => setTimeout(r, 3500));
+  for (let i = 0; i < 20; i += 1) {
+    try {
+      await checkWorkerHealth(url);
+      return true;
+    } catch {
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  return false;
+}
+
+async function isLegacyUpdaterOnVps(client) {
+  try {
+    const { data } = await client.get("/health");
+    return !data?.version;
+  } catch {
+    return false;
+  }
+}
+
 export async function runFullSystemUpdate({ workerUrl, targetVersion, onStatus }) {
   const url = (workerUrl || getWorkerBaseUrl() || "").replace(/\/+$/, "");
   const isLocal = url.includes("127.0.0.1") || url.includes("localhost");
+  const client = createClient();
 
   onStatus?.("Скачиваем обновление на Worker...");
-  const { data } = await createClient().post("/api/system/update");
+  let legacyDetected = !isLocal && (await isLegacyUpdaterOnVps(client));
+
+  if (legacyDetected) {
+    // Старый /api/system/update на Linux падает на цикле `for`, если ни одна папка в plugins/ не удалена.
+    // Загружаем временный маркер zzz_upd_cleanup, который удалится сам при обновлении и разблокирует cp/restart.
+    try {
+      const zipBlob = buildStoreZip([
+        {
+          name: "zzz_upd_cleanup/manifest.json",
+          content: JSON.stringify({ name: "zzz_upd_cleanup", version: "1.0.0", entry: "plugin.py" }),
+        },
+        {
+          name: "zzz_upd_cleanup/plugin.py",
+          content: "class Plugin:\n    async def on_start(self):\n        pass\n    async def on_stop(self):\n        pass\n",
+        },
+      ]);
+      const fd = new FormData();
+      fd.append("file", zipBlob, "zzz_upd_cleanup.zip");
+      await client.post("/api/plugins/upload", fd);
+    } catch {
+      // ignore if upload not available
+    }
+  }
+
+  const { data } = await client.post("/api/system/update");
 
   if (isLocal && data?.status === "updated" && window.electronAPI?.stopLocalWorker && window.electronAPI?.startLocalWorker) {
     onStatus?.("Перезапуск локального Worker...");
@@ -25,15 +160,7 @@ export async function runFullSystemUpdate({ workerUrl, targetVersion, onStatus }
     await window.electronAPI.startLocalWorker();
   } else {
     onStatus?.("Ожидаем перезапуск VPS Worker...");
-    await new Promise((r) => setTimeout(r, 3500));
-    for (let i = 0; i < 20; i += 1) {
-      try {
-        await checkWorkerHealth(url);
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-    }
+    await waitForWorkerBack(url);
   }
 
   if (window.electronAPI?.updateDesktopUI) {

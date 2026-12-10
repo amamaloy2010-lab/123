@@ -15,13 +15,34 @@ export default function UpdatesTab() {
 
   const APP_VERSION = appPkg.version || "1.0.0";
   const [curUiVersion, setCurUiVersion] = useState(APP_VERSION);
+  const [workerOutdated, setWorkerOutdated] = useState(false);
+  const [workerVerLabel, setWorkerVerLabel] = useState("");
   const isLocal = workerUrl.includes("127.0.0.1") || workerUrl.includes("localhost");
 
   useEffect(() => {
     window.electronAPI?.getUiVersion?.().then((v) => {
       if (v) setCurUiVersion(v);
     });
-  }, []);
+    (async () => {
+      try {
+        const { createClient } = await import("../../api/workerApi");
+        const hRes = await createClient().get("/health");
+        const wVer = hRes?.data?.version || "";
+        setWorkerVerLabel(wVer);
+        const ghRes = await fetch(
+          `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`
+        );
+        if (ghRes.ok) {
+          const pkg = await ghRes.json();
+          if (pkg?.version && (!wVer || isNewerVersion(pkg.version, wVer))) {
+            setWorkerOutdated(true);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    })();
+  }, [workerUrl]);
 
   const checkUpdatesNow = async () => {
     setChecking(true);
@@ -105,8 +126,18 @@ export default function UpdatesTab() {
           <div className="text-[11px] text-zinc-400">{workerUrl}</div>
         </div>
         <div className="flex items-center gap-2">
-          <span className="px-2.5 py-1 rounded-lg bg-[#13251B] border border-[#1F3D2B] text-[11px] text-[#22C55E]">
-            {updateInfo ? `Доступна v${updateInfo.version}` : "Актуален"}
+          <span
+            className={`px-2.5 py-1 rounded-lg border text-[11px] ${
+              updateInfo || workerOutdated
+                ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                : "bg-[#13251B] border-[#1F3D2B] text-[#22C55E]"
+            }`}
+          >
+            {updateInfo
+              ? `Доступна v${updateInfo.version}`
+              : workerOutdated
+              ? `Требуется обновление${workerVerLabel ? ` (v${workerVerLabel})` : ""}`
+              : `Актуален${workerVerLabel ? ` v${workerVerLabel}` : ""}`}
           </span>
           <button
             type="button"

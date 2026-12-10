@@ -95,8 +95,8 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
     try {
       const data = await fetchAutoRobuxState(!silent);
       setState(data);
-      setCfgDraft(data.config);
-      setTplDraft(data.config?.templates || {});
+      setCfgDraft((prev) => (silent && prev ? prev : data.config));
+      setTplDraft((prev) => (silent && Object.keys(prev || {}).length ? prev : data.config?.templates || {}));
       if (!selectedOid && data.orders?.length) {
         setSelectedOid(data.orders[0].order_id);
       }

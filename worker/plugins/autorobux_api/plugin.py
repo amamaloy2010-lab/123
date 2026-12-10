@@ -63,7 +63,9 @@ DEFAULT_TEMPLATES = {
         "Напишите + для запуска выдачи или - чтобы заполнить заново."
     ),
     "continue_await_fix": "⚠️ Нужно поправить данные заказа. Отправьте - чтобы ввести ник заново или + чтобы повторить отправку.",
-    "continue_in_progress": "⏳ Заказ уже передан поставщику ({roblox_username}, {provider_robux} R$) и выполняется автоматически.",
+    "continue_in_progress": (
+        "⏳ Заказ #{order_id} в работе, ожидайте! Напишем вам, как только будут переданы робуксы."
+    ),
     "continue_completed": "✅ Заказ #{order_id} уже выполнен. Если нужен новый заказ — просто оформите его на FunPay.",
     "no_active_order": (
         "ℹ️ У вас нет активного заказа в работе.\n\n"
@@ -94,11 +96,11 @@ DEFAULT_TEMPLATES = {
         "ℹ️ Для запуска выдачи по заказу #{order_id} отправьте +."
     ),
     "order_accepted": (
-        "⏳ Данные подтверждены. Заказ #{order_id} передан поставщику RBXCRATE на автовыдачу "
-        "(если сейчас идёт очередь/ожидание курса — выдача сработает автоматически, просто ожидайте)."
+        "⏳ Данные подтверждены. Заказ #{order_id} в работе, ожидайте! "
+        "Напишем вам, как только будут переданы робуксы."
     ),
     "order_in_progress": (
-        "⏳ Заказ #{order_id} уже в работе у поставщика ({roblox_username}, {provider_robux} R$). Ожидайте завершения."
+        "⏳ Заказ #{order_id} уже в очереди на выдачу ({roblox_username}, {provider_robux} R$). Ожидайте завершения."
     ),
     "order_completed": (
         "✅ Заказ #{order_id} выполнен! Пожалуйста, подтвердите выполнение заказа на FunPay."
@@ -108,17 +110,17 @@ DEFAULT_TEMPLATES = {
         "Создайте пасс за эту цену, отключите Regional Pricing и отправьте + (или - для сброса)."
     ),
     "regional_pricing": (
-        "⚠️ RBXCRATE не смог обработать Game Pass из-за региональных цен. "
+        "⚠️ Не удалось обработать Game Pass из-за региональных цен (Regional Pricing). "
         "Отключите Regional Pricing, подождите 1–2 минуты и отправьте +."
     ),
     "user_not_found": (
         "⚠️ Игрок {roblox_username} не найден или владелец Game Pass не совпадает. Отправьте - чтобы ввести ник заново."
     ),
     "owner_called": (
-        "⏳ По заказу #{order_id} сейчас недостаточно средств у поставщика. Мы уже позвали владельца в этот чат!"
+        "⏳ Заказ #{order_id} поставлен в ручную обработку — мы уже позвали продавца в этот чат!"
     ),
     "rate_too_high": (
-        "⏳ Заказ #{order_id} поставлен на проверку администратору (высокий курс поставщика). Скоро всё проверим!"
+        "⏳ Заказ #{order_id} встал в очередь на проверку. Скоро запустим выдачу!"
     ),
     "cmd_guide": (
         "📘 Как создать игру и GamePass в Roblox:\n\n"
@@ -332,7 +334,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
         if not key:
             return {"ok": False, "err": "API-ключ не задан", "balance": None, "tiers": [], "stock": {}}
         now = time.time()
-        if not force and (now - float(self._market_cache.get("ts") or 0)) < 60 and self._market_cache.get("ok"):
+        if not force and (now - float(self._market_cache.get("ts") or 0)) < 15 and self._market_cache.get("ok"):
             return self._market_cache
         ok_b, bal = await self._rbx_request("GET", "/api/shared/balance")
         ok_d, dstk = await self._rbx_request("GET", "/api/orders/detailed-stock")
@@ -454,7 +456,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
                 self._save_json(ORDERS_PATH, self.orders)
                 if not was_done:
-                    self._add_log(f"Заказ #{oid} выполнен RBXCRATE ({rec['provider_robux']} R$)")
+                    self._add_log(f"Заказ #{oid} выполнен ({rec['provider_robux']} R$)")
+                    if not rec.get("buyer_chat_id") and rec.get("buyer_username"):
+                        cid = await self._resolve_chat_id(str(rec["buyer_username"]))
+                        if cid:
+                            rec["buyer_chat_id"] = cid
+                            self._save_json(ORDERS_PATH, self.orders)
                     if rec.get("buyer_chat_id"):
                         await self._send_fp_chat(rec["buyer_chat_id"], self._render_tpl("order_completed", rec))
             elif st in ("cancelled", "failed", "error"):
@@ -621,6 +628,10 @@ class AutoRobuxAPIPlugin(BasePlugin):
     def _render_tpl(self, key: str, rec: dict[str, Any] | None = None) -> str:
         tpls = self.config.get("templates") or DEFAULT_TEMPLATES
         raw = str(tpls.get(key) or DEFAULT_TEMPLATES.get(key) or "")
+        # Заменяем устаревшие дефолтные тексты с упоминанием поставщика на нейтральные
+        low_raw = raw.lower()
+        if any(w in low_raw for w in ("rbxcrate", "у поставщика", "курс поставщика", "передан поставщику")):
+            raw = str(DEFAULT_TEMPLATES.get(key) or raw)
         rec = rec or {}
         vals = {
             "order_id": rec.get("order_id", ""),
@@ -1149,11 +1160,15 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     target_rec["updated_at"] = int(time.time())
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
-                elif target_rec or last_rec:
-                    rec = target_rec or last_rec
-                    rec["buyer_chat_id"] = cid
+                elif target_rec:
+                    target_rec["buyer_chat_id"] = cid
                     self._save_json(ORDERS_PATH, self.orders)
-                    await self._send_fp_chat(cid, self._render_continue(rec), acc)
+                    msg_txt = (
+                        self._render_tpl("continue_in_progress", target_rec)
+                        if target_rec.get("state") == "processing"
+                        else self._render_continue(target_rec)
+                    )
+                    await self._send_fp_chat(cid, msg_txt, acc)
                 elif low in ("!старт", "!start"):
                     await self._send_no_active_order(cid, acc)
                 return
@@ -1264,9 +1279,10 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 await _send_hint_once("confirm_hint")
                 return
 
-            # Заказ уже в работе — не спамим, подсказываем максимум 1 раз
+            # Заказ уже в работе — не спамим, отвечаем максимум 1 раз
             if target_rec.get("hint_sent_for_state") != st:
                 target_rec["hint_sent_for_state"] = st
                 self._save_json(ORDERS_PATH, self.orders)
-                await self._send_fp_chat(cid, self._render_continue(target_rec), acc)
+                tpl_done = "continue_in_progress" if st == "processing" else "continue_default_hint"
+                await self._send_fp_chat(cid, self._render_tpl(tpl_done, target_rec), acc)
 
