@@ -10,7 +10,7 @@ function getClient() {
 
   return axios.create({
     baseURL,
-    timeout: 10000,
+    timeout: 45000,
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
 }

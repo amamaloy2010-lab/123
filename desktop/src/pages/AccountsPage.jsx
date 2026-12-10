@@ -20,11 +20,15 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
     chats,
     orders,
     logs,
+    clearLogs,
     autoBump,
     setAutoBump,
     syncAll,
     syncing,
   } = usePulse();
+
+  const [logCategory, setLogCategory] = useState("all"); // all | plugins | services | errors
+  const [logQuery, setLogQuery] = useState("");
 
   const [subTab, setSubTab] = useState("overview"); // overview | lots | chats | orders | logs | settings
   const [rebindMode, setRebindMode] = useState(false);
@@ -710,17 +714,92 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
       )}
 
       {subTab === "logs" && (
-        <div className="bg-[#0B0B0D] border border-[#1F1F24] rounded-xl p-4 font-mono text-xs space-y-1 max-h-96 overflow-y-auto">
-          {logs.length === 0 ? (
-            <div className="text-zinc-500">Логов пока нет.</div>
-          ) : (
-            logs.map((l) => (
-              <div key={l.id} className="text-zinc-300">
-                <span className="text-zinc-500">[{l.timestamp}]</span>{" "}
-                <span className="text-[#22C55E]">[{l.plugin}]</span> {l.message}
-              </div>
-            ))
-          )}
+        <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {[
+                { id: "all", label: `Все (${logs.length})` },
+                { id: "plugins", label: "🔌 Плагины" },
+                { id: "services", label: "⚙️ Сервисы" },
+                { id: "errors", label: "⚠️ Ошибки" },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setLogCategory(t.id)}
+                  className={`px-3 py-1.5 rounded-lg border font-medium transition ${
+                    logCategory === t.id
+                      ? "bg-[#13251B] border-[#22C55E] text-white"
+                      : "bg-[#0C0C0E] border-[#1F1F24] text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={logQuery}
+                onChange={(e) => setLogQuery(e.target.value)}
+                placeholder="🔍 Поиск по логам..."
+                className="w-48 bg-[#0C0C0E] border border-[#1F1F24] rounded-lg px-3 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]"
+              />
+              <button
+                type="button"
+                onClick={clearLogs}
+                className="px-3 py-1.5 rounded-lg bg-[#0C0C0E] border border-[#1F1F24] text-xs text-zinc-400 hover:text-white"
+              >
+                🗑 Очистить
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-[#0B0B0D] border border-[#1F1F24] rounded-xl p-3 font-mono text-xs space-y-1.5 max-h-[28rem] overflow-y-auto">
+            {(() => {
+              const q = logQuery.trim().toLowerCase();
+              const isPluginEntry = (l) => {
+                if (l.category === "plugins") return true;
+                const p = String(l.plugin || "").toLowerCase();
+                return ["autorobux", "cardinal", "autoraise", "autodelivery", "autoreply"].some((k) => p.includes(k));
+              };
+              const list = [...logs].reverse().filter((l) => {
+                const lvl = String(l.level || "info").toLowerCase();
+                if (logCategory === "errors" && lvl !== "error" && lvl !== "warn") return false;
+                if (logCategory === "plugins" && !isPluginEntry(l)) return false;
+                if (logCategory === "services" && isPluginEntry(l)) return false;
+                if (q) {
+                  const hay = `${l.message || ""} ${l.plugin || ""} ${l.account || ""}`.toLowerCase();
+                  if (!hay.includes(q)) return false;
+                }
+                return true;
+              });
+              if (list.length === 0) {
+                return <div className="py-6 text-center text-zinc-500">Логов по выбранному фильтру пока нет.</div>;
+              }
+              return list.map((l) => {
+                const lvl = String(l.level || "info").toLowerCase();
+                const badgeCls =
+                  lvl === "error"
+                    ? "bg-red-500/15 text-red-400 border-red-500/30"
+                    : lvl === "warn"
+                    ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                    : "bg-[#22C55E]/15 text-[#22C55E] border-[#22C55E]/30";
+                return (
+                  <div key={l.id} className="flex flex-wrap items-start gap-2 py-1 border-b border-[#141418] last:border-0 text-zinc-300">
+                    <span className="text-zinc-500 shrink-0">[{l.timestamp}]</span>
+                    <span className={`px-1.5 py-0.2 rounded border text-[10px] shrink-0 ${badgeCls}`}>
+                      {lvl.toUpperCase()}
+                    </span>
+                    <span className="px-1.5 py-0.2 rounded bg-[#18181B] border border-[#27272A] text-zinc-300 text-[10px] shrink-0">
+                      {l.plugin || "Worker"}
+                    </span>
+                    <span className="break-words text-zinc-200">{l.message}</span>
+                  </div>
+                );
+              });
+            })()}
+          </div>
         </div>
       )}
 

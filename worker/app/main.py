@@ -138,16 +138,28 @@ async def funpay_sync_loop() -> None:
                             await db.commit()
                             await emit_log(
                                 "error",
-                                "Требуется переавторизация",
+                                "Требуется переавторизация (Golden Key)",
                                 plugin="FunPay",
+                                category="services",
+                                account=acc.funpay_username,
+                                dedupe_sec=300.0,
                             )
                             await send_tg_event("key_error", "🔑 Ошибка Golden Key: FunPay требует переавторизацию.")
                         else:
                             logger.warning("Transient FunPay sync error (%s): %s", err_name, exc)
+                            await emit_log(
+                                "warn",
+                                f"Сбой синхронизации FunPay ({err_name}): {exc}",
+                                plugin="FunPay",
+                                category="services",
+                                account=acc.funpay_username,
+                                dedupe_sec=120.0,
+                            )
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.error("FunPay sync loop error: %s", exc)
+            await emit_log("error", f"Ошибка цикла синхронизации FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
         await asyncio.sleep(FUNPAY_SYNC_INTERVAL_SECONDS)
 
 
@@ -468,6 +480,14 @@ async def chats_sync_loop() -> None:
                                     )
                                 except Exception as c_exc:
                                     logger.debug("Cardinal feature error: %s", c_exc)
+                                    await emit_log(
+                                        "error",
+                                        f"Cardinal: ошибка обработки ({c_exc})",
+                                        plugin="Cardinal",
+                                        category="plugins",
+                                        account=acc.funpay_username,
+                                        dedupe_sec=60.0,
+                                    )
 
                                 if is_sys_msg:
                                     continue
@@ -555,6 +575,7 @@ async def chats_sync_loop() -> None:
             break
         except Exception as exc:
             logger.debug("Chats sync skipped: %s", exc)
+            await emit_log("error", f"Ошибка синхронизации чатов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
         await asyncio.sleep(4)
 
 
@@ -619,10 +640,14 @@ async def lots_sync_loop() -> None:
                                 f"👤 Аккаунт: {acc.funpay_username}\n"
                                 f"✅ Подняты: {names_str}",
                             )
+                        if raise_res.get("errors"):
+                            err_str = "; ".join(f"{x.get('name', '?')}: {x.get('error', '')}" for x in raise_res["errors"][:3])
+                            await emit_log("error", f"AutoRaise: ошибки поднятия — {err_str}", plugin="AutoRaise", category="plugins", dedupe_sec=120.0)
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.debug("Lots sync skipped: %s", exc)
+            await emit_log("error", f"Ошибка синхронизации лотов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
         await asyncio.sleep(60)
 
 
@@ -692,6 +717,14 @@ async def orders_sync_loop() -> None:
                                     f"💰 Сумма: {o.get('price', 0)}",
                                     reply_markup=order_kb,
                                 )
+                                await emit_log(
+                                    "info",
+                                    f"Новый заказ #{oid}: {o.get('description', '')} ({o.get('price', 0)} ₽)",
+                                    plugin="FunPay",
+                                    category="services",
+                                    account=acc.funpay_username,
+                                    dedupe_sec=0.0,
+                                )
                                 await plugin_manager.dispatch_event({
                                     "type": "new_order",
                                     "order": o,
@@ -707,21 +740,33 @@ async def orders_sync_loop() -> None:
                             desc_lower = o["description"].lower()
                             for rule in rules:
                                 if rule.lot_keyword.lower() in desc_lower:
-                                    await asyncio.to_thread(
-                                        _deliver_order_sync,
-                                        acc.golden_key,
-                                        acc.user_agent,
-                                        oid,
-                                        rule.delivery_text,
-                                    )
-                                    rec.delivered = True
-                                    rec.updated_at = datetime.now(timezone.utc)
-                                    await db.commit()
-                                    await emit_log(
-                                        "info",
-                                        f"Автовыдача заказа #{oid} ({rule.lot_keyword})",
-                                        plugin="AutoDelivery",
-                                    )
+                                    try:
+                                        await asyncio.to_thread(
+                                            _deliver_order_sync,
+                                            acc.golden_key,
+                                            acc.user_agent,
+                                            oid,
+                                            rule.delivery_text,
+                                        )
+                                        rec.delivered = True
+                                        rec.updated_at = datetime.now(timezone.utc)
+                                        await db.commit()
+                                        await emit_log(
+                                            "info",
+                                            f"Автовыдача заказа #{oid} ({rule.lot_keyword})",
+                                            plugin="AutoDelivery",
+                                            category="plugins",
+                                            account=acc.funpay_username,
+                                        )
+                                    except Exception as d_exc:
+                                        await emit_log(
+                                            "error",
+                                            f"AutoDelivery: ошибка выдачи #{oid} ({d_exc})",
+                                            plugin="AutoDelivery",
+                                            category="plugins",
+                                            account=acc.funpay_username,
+                                            dedupe_sec=60.0,
+                                        )
                                     break
                     if orders:
                         await plugin_manager.dispatch_event({
@@ -739,6 +784,7 @@ async def orders_sync_loop() -> None:
             break
         except Exception as exc:
             logger.debug("Orders sync skipped: %s", exc)
+            await emit_log("error", f"Ошибка синхронизации заказов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
         await asyncio.sleep(5)
 
 
@@ -747,6 +793,13 @@ async def lifespan(fastapi_app: FastAPI):
     await init_db()
     await plugin_manager.load_plugins()
     await plugin_manager.start_all()
+    await emit_log(
+        "info",
+        f"Worker v1.0.21 запущен (плагинов активно: {len(plugin_manager.running_plugins)})",
+        plugin="Worker",
+        category="services",
+        dedupe_sec=0.0,
+    )
     fastapi_app.state.is_licensed = True
     license_task = asyncio.create_task(license_check_loop(fastapi_app))
     funpay_task = asyncio.create_task(funpay_sync_loop())
@@ -795,7 +848,7 @@ app.include_router(autorobux_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.0.20"}
+    return {"status": "ok", "version": "1.0.22"}
 
 
 @app.post("/api/system/update")

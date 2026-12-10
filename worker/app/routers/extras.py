@@ -394,6 +394,25 @@ async def test_tg_notify(db: AsyncSession = Depends(get_db)) -> dict:
     return {"status": "sent"}
 
 
+@router.get("/logs")
+async def fetch_system_logs(
+    category: str | None = None,
+    level: str | None = None,
+    limit: int = 300,
+) -> list[dict]:
+    from app.sockets import get_logs  # noqa: PLC0415
+
+    return get_logs(category=category, level=level, limit=limit)
+
+
+@router.delete("/logs")
+async def clear_system_logs() -> dict:
+    from app.sockets import clear_logs  # noqa: PLC0415
+
+    clear_logs()
+    return {"ok": True}
+
+
 async def send_tg_event(event_type: str, text: str, reply_markup: dict | None = None) -> None:
     """Отправляет уведомление в Telegram-бота из настроек, учитывая фильтры и тихие часы."""
     try:
@@ -433,5 +452,10 @@ async def send_tg_event(event_type: str, text: str, reply_markup: dict | None = 
                 f"https://api.telegram.org/bot{tok}/sendMessage",
                 json=payload,
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            from app.sockets import emit_log  # noqa: PLC0415
+
+            await emit_log("warn", f"Telegram: сбой отправки уведомления ({exc})", plugin="Telegram", category="services", dedupe_sec=120)
+        except Exception:
+            pass

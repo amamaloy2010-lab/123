@@ -253,10 +253,31 @@ class AutoRobuxAPIPlugin(BasePlugin):
             self._add_log(f"Восстановлено заказов из бандла: {len(self.orders)}")
 
     def _add_log(self, message: str, level: str = "INFO") -> None:
+        lvl_up = level.upper()
         ts = datetime.now().strftime("%d.%m. %H:%M")
-        self.logs.insert(0, {"ts": ts, "level": level.upper(), "message": message})
+        self.logs.insert(0, {"ts": ts, "level": lvl_up, "message": message})
         self.logs = self.logs[:150]
         self._save_json(LOGS_PATH, self.logs)
+        if message in ("Плагин запущен", "Плагин остановлен"):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            from app.sockets import emit_log  # noqa: PLC0415
+
+            acc_name = str(self._account_auth.get("username") or "")
+            emit_lvl = "error" if lvl_up == "ERROR" else ("warn" if lvl_up == "WARN" else "info")
+            loop.create_task(
+                emit_log(
+                    emit_lvl,
+                    message,
+                    plugin="AutoRobux API",
+                    category="plugins",
+                    account=acc_name,
+                    dedupe_sec=30.0 if emit_lvl in ("warn", "error") else 3.0,
+                )
+            )
+        except Exception:
+            pass
 
     def _calc_provider_robux(self, ordered: int, mode: str, pct: float) -> int:
         if mode == "add_percent":
@@ -1457,10 +1478,23 @@ class AutoRobuxAPIPlugin(BasePlugin):
     async def _resolve_chat_id(self, buyer_username: str, account: dict[str, Any] | None = None) -> int:
         if not buyer_username:
             return 0
+        target = buyer_username.strip().lower()
+        # 1. Мгновенный поиск по уже известным заказам и локальному кэшу чатов
+        for rec in self.orders.values():
+            if str(rec.get("buyer_username") or "").strip().lower() == target and rec.get("buyer_chat_id"):
+                return int(rec["buyer_chat_id"])
+        try:
+            from app.cache import get_cache  # noqa: PLC0415
+
+            for ch in get_cache("chats") or []:
+                if str(ch.get("name") or "").strip().lower() == target and ch.get("chat_id"):
+                    return int(ch["chat_id"])
+        except Exception:
+            pass
+
         gk, ua = await self._get_fp_auth(account)
         if not gk:
             return 0
-        target = buyer_username.strip().lower()
         try:
             from app.routers.chats import _sync_chats_from_funpay  # noqa: PLC0415
 
@@ -1468,6 +1502,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
             for ch in chats or []:
                 if str(ch.get("name") or "").strip().lower() == target and ch.get("chat_id"):
                     return int(ch["chat_id"])
+            return 0
         except Exception:
             pass
         try:
@@ -1965,6 +2000,67 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     sent += 1
             except Exception as exc:
                 self._add_log(f"Заказ #{oid}: ошибка автовосстановления ({exc})", "WARN")
+
+        # Часть 2: дочитываем хвост чата активных заказов, если сообщение покупателя (!выдать / ник / +) пропустилось при рестарте или прочтении на сайте
+        if selected_set is None and self.config.get("enabled"):
+            tail_ts = getattr(self, "_tail_checked_ts", None)
+            if tail_ts is None:
+                tail_ts = {}
+                self._tail_checked_ts = tail_ts
+            now_ts = time.time()
+            for oid, rec in list(self.orders.items()):
+                try:
+                    if rec.get("paused") or rec.get("state") not in active_states:
+                        continue
+                    if now_ts - float(tail_ts.get(oid, 0.0)) < 25.0:
+                        continue
+                    tail_ts[oid] = now_ts
+                    cid = int(rec.get("buyer_chat_id") or 0)
+                    if not cid and rec.get("buyer_username"):
+                        cid = await self._resolve_chat_id(str(rec["buyer_username"]), acc)
+                        if cid:
+                            rec["buyer_chat_id"] = cid
+                            self._save_json(ORDERS_PATH, self.orders)
+                    if not cid:
+                        continue
+                    msgs = await self._recent_messages(cid, acc, limit=8)
+                    if not msgs:
+                        continue
+                    tail: list[dict[str, Any]] = []
+                    for m in reversed(msgs):
+                        if m.get("by_bot"):
+                            break
+                        tail.append(m)
+                    if not tail:
+                        continue
+                    try:
+                        last_handled_i = int(str(rec.get("last_handled_msg_id") or "0"))
+                    except Exception:
+                        last_handled_i = 0
+                    seen_ids = getattr(self, "_seen_msg_ids", set())
+                    for m in reversed(tail):
+                        m_txt = str(m.get("text") or "").strip()
+                        mid_str = str(m.get("id") or "").strip()
+                        if not m_txt or self._is_noise_message(m_txt, bot_name):
+                            continue
+                        if mid_str:
+                            if f"{cid}:{mid_str}" in seen_ids:
+                                continue
+                            if mid_str.isdigit() and last_handled_i > 0 and int(mid_str) <= last_handled_i:
+                                continue
+                        await self.on_event({
+                            "type": "new_message",
+                            "chat": {
+                                "chat_id": cid,
+                                "name": str(rec.get("buyer_username") or ""),
+                                "last_message": m_txt,
+                                "msg_id": mid_str,
+                            },
+                            "account": acc,
+                        })
+                except Exception as exc:
+                    self._add_log(f"Заказ #{oid}: ошибка проверки хвоста чата ({exc})", "WARN")
+
         if sent:
             self._add_log(f"Автовосстановление: отправлено стартовых сообщений — {sent}")
         return sent
@@ -2050,6 +2146,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
             if target_rec and target_rec.get("paused"):
                 return
+
+            if target_rec and msg_id:
+                target_rec["last_handled_msg_id"] = msg_id
 
             if "reset" in cmds and target_rec and target_rec.get("state") in ("await_place_id", "await_confirm", "await_fix"):
                 if self._can_handle_cmd(cid, "reset", cooldown=5.0):

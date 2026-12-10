@@ -16,7 +16,7 @@ export function createClient(customBaseUrl, customToken) {
   const token = customToken ?? getWorkerToken();
   const client = axios.create({
     baseURL,
-    timeout: 20000,
+    timeout: 45000,
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
 
@@ -312,5 +312,15 @@ export async function saveTgNotifyConfig(cfg) {
 
 export async function testTgNotify() {
   const { data } = await createClient().post("/api/telegram-notify/test");
+  return data;
+}
+
+export async function getSystemLogs(params = {}) {
+  const { data } = await createClient().get("/api/logs", { params });
+  return data;
+}
+
+export async function clearSystemLogs() {
+  const { data } = await createClient().delete("/api/logs");
   return data;
 }

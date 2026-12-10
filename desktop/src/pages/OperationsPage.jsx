@@ -8,12 +8,18 @@ export default function OperationsPage() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const isPluginEntry = (l) => {
+      if (l.category === "plugins") return true;
+      const p = String(l.plugin || "").toLowerCase();
+      return ["autorobux", "cardinal", "autoraise", "autodelivery", "autoreply"].some((k) => p.includes(k));
+    };
     return [...logs].reverse().filter((l) => {
       const lvl = String(l.level || "info").toLowerCase();
-      if (filter === "error" && lvl !== "error") return false;
-      if (filter === "info" && lvl === "error") return false;
+      if (filter === "error" && lvl !== "error" && lvl !== "warn") return false;
+      if (filter === "plugins" && !isPluginEntry(l)) return false;
+      if (filter === "services" && isPluginEntry(l)) return false;
       if (q) {
-        const hay = `${l.message || ""} ${l.plugin || ""}`.toLowerCase();
+        const hay = `${l.message || ""} ${l.plugin || ""} ${l.account || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -37,11 +43,12 @@ export default function OperationsPage() {
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {[
             ["all", "Все действия"],
-            ["info", "Успешные"],
-            ["error", "Ошибки"],
+            ["plugins", "🔌 Плагины"],
+            ["services", "⚙️ Сервисы"],
+            ["error", "⚠️ Ошибки"],
           ].map(([id, label]) => (
             <button
               key={id}
@@ -76,15 +83,19 @@ export default function OperationsPage() {
                 <div className="flex items-center gap-2.5 min-w-0">
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
-                      String(l.level).toLowerCase() === "error" ? "bg-rose-400" : "bg-[#22C55E]"
+                      String(l.level).toLowerCase() === "error"
+                        ? "bg-rose-400"
+                        : String(l.level).toLowerCase() === "warn"
+                        ? "bg-amber-400"
+                        : "bg-[#22C55E]"
                     }`}
                   />
                   <span className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300 shrink-0">
-                    {l.plugin || "System"}
+                    {l.plugin || "Worker"}
                   </span>
                   <span className="text-zinc-200 truncate">{l.message}</span>
                 </div>
-                <span className="text-[11px] text-zinc-500 shrink-0 font-mono">{l.ts || ""}</span>
+                <span className="text-[11px] text-zinc-500 shrink-0 font-mono">{l.timestamp || l.ts || ""}</span>
               </div>
             ))}
           </div>

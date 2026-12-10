@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import {
+  clearSystemLogs,
   connectFunPay,
   getAutoDeliveryRules,
   getAutoReplyRules,
@@ -12,6 +13,7 @@ import {
   getPlugins,
   getSetting,
   getStatsSummary,
+  getSystemLogs,
   getWorkerBaseUrl,
   getWorkerToken,
 } from "../api/workerApi";
@@ -210,6 +212,11 @@ export function PulseProvider({ children }) {
             writeJson("cache_autoreply", d);
           }
         }),
+        getSystemLogs({ limit: 300 }).then((d) => {
+          if (Array.isArray(d)) {
+            setLogs(d);
+          }
+        }),
       ];
 
       await Promise.allSettled(tasks);
@@ -374,16 +381,20 @@ export function PulseProvider({ children }) {
 
       const onLog = (entry) => {
         const normalized = typeof entry === "string" ? { level: "info", message: entry } : entry || {};
-        setLogs((prev) => [
-          ...prev.slice(-299),
-          {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            timestamp: new Date().toLocaleTimeString(),
-            level: normalized.level || "info",
-            plugin: normalized.plugin || "Worker",
-            message: normalized.message || JSON.stringify(normalized),
-          },
-        ]);
+        const item = {
+          id: normalized.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: normalized.timestamp || new Date().toLocaleTimeString(),
+          ts: normalized.ts || Date.now() / 1000,
+          level: String(normalized.level || "info").toLowerCase(),
+          plugin: normalized.plugin || "Worker",
+          category: normalized.category || "services",
+          account: normalized.account || "",
+          message: normalized.message || JSON.stringify(normalized),
+        };
+        setLogs((prev) => {
+          if (prev.some((x) => x.id === item.id)) return prev;
+          return [...prev.slice(-399), item];
+        });
       };
 
       socket.on("log", onLog);
@@ -451,7 +462,14 @@ export function PulseProvider({ children }) {
         updateAppPrefs,
         canSendDesktopNotify,
         logs,
-        clearLogs: () => setLogs([]),
+        clearLogs: async () => {
+          setLogs([]);
+          try {
+            await clearSystemLogs();
+          } catch {
+            // ignore
+          }
+        },
         chatMsgsCacheRef,
         updateAuth,
         syncAll,
