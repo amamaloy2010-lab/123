@@ -3,6 +3,7 @@ import { io } from "socket.io-client";
 import {
   clearSystemLogs,
   connectFunPay,
+  formatWorkerError,
   getAutoDeliveryRules,
   getAutoReplyRules,
   getChats,
@@ -70,6 +71,8 @@ export function PulseProvider({ children }) {
   );
   const [logs, setLogs] = useState([]);
   const [syncing, setSyncing] = useState(false);
+  const [workerOnline, setWorkerOnline] = useState(true);
+  const [workerError, setWorkerError] = useState("");
 
   const socketRef = useRef(null);
   const rebindingRef = useRef(false);
@@ -126,10 +129,19 @@ export function PulseProvider({ children }) {
     if (forceRefresh) setSyncing(true);
     try {
       const tasks = [
-        getLicenseStatus().then((d) => {
-          setLicenseInfo(d);
-          writeJson("cache_license", d);
-        }),
+        getLicenseStatus()
+          .then((d) => {
+            setLicenseInfo(d);
+            writeJson("cache_license", d);
+            setWorkerOnline(true);
+            setWorkerError("");
+          })
+          .catch((err) => {
+            if (!err?.response) {
+              setWorkerOnline(false);
+              setWorkerError(formatWorkerError(err));
+            }
+          }),
         getSetting("auto_bump").then((d) => {
           const val = d?.value === "true";
           setAutoBump(val);
@@ -271,7 +283,11 @@ export function PulseProvider({ children }) {
       });
       socketRef.current = socket;
 
-      socket.on("connect", () => setSocketConnected(true));
+      socket.on("connect", () => {
+        setSocketConnected(true);
+        setWorkerOnline(true);
+        setWorkerError("");
+      });
       socket.on("disconnect", () => setSocketConnected(false));
 
       const mergeProfile = (prev, data) => {
@@ -439,6 +455,8 @@ export function PulseProvider({ children }) {
         workerUrl,
         token,
         socketConnected,
+        workerOnline,
+        workerError,
         syncing,
         profile,
         setProfile,

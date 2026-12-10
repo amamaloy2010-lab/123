@@ -100,15 +100,75 @@ function buildStoreZip(entries) {
   return new Blob([...parts, ...centrals, new Uint8Array(eocd)], { type: "application/zip" });
 }
 
-async function waitForWorkerBack(url) {
-  await new Promise((r) => setTimeout(r, 3500));
-  for (let i = 0; i < 20; i += 1) {
-    try {
-      await checkWorkerHealth(url);
-      return true;
-    } catch {
-      await new Promise((r) => setTimeout(r, 1500));
+export async function fetchRemotePackageJson() {
+  try {
+    const apiRes = await fetch(
+      `https://api.github.com/repos/amamaloy2010-lab/123/contents/desktop/package.json?ref=main&_=${Date.now()}`,
+      {
+        headers: { Accept: "application/vnd.github.raw+json" },
+        cache: "no-store",
+      }
+    );
+    if (apiRes.ok) {
+      return await apiRes.json();
     }
+  } catch {
+    // fallback below
+  }
+  const res = await fetch(
+    `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) {
+    throw new Error("Не удалось проверить версию на GitHub");
+  }
+  return await res.json();
+}
+
+async function waitForWorkerBack(url, targetVersion, client, onStatus) {
+  let sawRestarting = false;
+  await new Promise((r) => setTimeout(r, 1500));
+  for (let i = 0; i < 45; i += 1) {
+    try {
+      const stRes = await client.get("/api/system/update-status", { timeout: 5000 }).catch(() => null);
+      const st = stRes?.data;
+      if (st?.state === "error") {
+        throw new Error(st.error || "Ошибка скачивания обновления на Worker");
+      }
+      if (st?.state === "downloading") {
+        onStatus?.("VPS скачивает архив с GitHub...");
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (st?.state === "applying") {
+        onStatus?.("VPS применяет файлы обновления...");
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (st?.state === "restarting") {
+        sawRestarting = true;
+        onStatus?.("VPS Worker перезапускается...");
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+      if (st?.state === "updated") {
+        return true;
+      }
+
+      const hRes = await client.get("/health", { timeout: 5000 });
+      const wVer = hRes?.data?.version || "";
+      if (targetVersion && wVer && !isNewerVersion(targetVersion, wVer)) {
+        return true;
+      }
+      if (sawRestarting || !st) {
+        return true;
+      }
+    } catch (e) {
+      if (e?.message?.includes("Ошибка")) throw e;
+      sawRestarting = true;
+      onStatus?.("Ожидаем перезапуск VPS Worker...");
+    }
+    await new Promise((r) => setTimeout(r, 1500));
   }
   return false;
 }
@@ -138,17 +198,9 @@ export async function checkAllVersions(workerUrl, fallbackUiVer = "1.0.0") {
     }
   }
 
-  let remoteVer = "";
-  let changelog = [];
-  const res = await fetch(
-    `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`
-  );
-  if (!res.ok) {
-    throw new Error("Не удалось проверить версию на GitHub");
-  }
-  const pkg = await res.json();
-  remoteVer = pkg?.version || "";
-  changelog = Array.isArray(pkg?.changelog) ? pkg.changelog : [];
+  const pkg = await fetchRemotePackageJson();
+  const remoteVer = pkg?.version || "";
+  const changelog = Array.isArray(pkg?.changelog) ? pkg.changelog : [];
 
   return {
     uiVer,
@@ -170,10 +222,10 @@ export async function runFullSystemUpdate({
 }) {
   const url = (workerUrl || getWorkerBaseUrl() || "").replace(/\/+$/, "");
   const isLocal = url.includes("127.0.0.1") || url.includes("localhost");
-  const client = createClient();
+  const client = createClient(url);
 
   if (updateWorker && url) {
-    onStatus?.("Скачиваем обновление на Worker...");
+    onStatus?.("Запускаем обновление на Worker...");
     let legacyDetected = !isLocal && (await isLegacyUpdaterOnVps(client));
 
     if (legacyDetected) {
@@ -206,8 +258,8 @@ export async function runFullSystemUpdate({
       await window.electronAPI.stopLocalWorker();
       await window.electronAPI.startLocalWorker();
     } else {
-      onStatus?.("Ожидаем перезапуск VPS Worker...");
-      await waitForWorkerBack(url);
+      onStatus?.("Ожидаем обновление и перезапуск VPS Worker...");
+      await waitForWorkerBack(url, targetVersion, client, onStatus);
     }
   }
 

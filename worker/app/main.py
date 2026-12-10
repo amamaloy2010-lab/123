@@ -46,6 +46,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
+WORKER_VERSION = "1.0.25"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -79,10 +80,30 @@ async def license_check_loop(fastapi_app: FastAPI) -> None:
 
 
 async def funpay_sync_loop() -> None:
+    from app.funpay_session import invalidate_fp_account  # noqa: PLC0415
+
+    unauth_strikes: dict[int, int] = {}
     await asyncio.sleep(2)
     while True:
         try:
             async with async_session_factory() as db:
+                # Автовосстановление аккаунтов с сохранённым golden_key, если старый воркер отключил их при разовом сбое
+                disabled_res = await db.execute(
+                    select(FunPayAccount).where(FunPayAccount.is_active.is_(False))
+                )
+                for stale_acc in disabled_res.scalars().all():
+                    if stale_acc.golden_key:
+                        stale_acc.is_active = True
+                        await db.commit()
+                        await emit_log(
+                            "info",
+                            "Автовосстановление активной сессии FunPay после сбоя",
+                            plugin="FunPay",
+                            category="services",
+                            account=stale_acc.funpay_username,
+                            dedupe_sec=300.0,
+                        )
+
                 result = await db.execute(
                     select(FunPayAccount).where(FunPayAccount.is_active.is_(True))
                 )
@@ -90,9 +111,19 @@ async def funpay_sync_loop() -> None:
 
                 for acc in accounts:
                     try:
-                        profile = await asyncio.to_thread(
-                            fetch_funpay_profile_sync, acc.golden_key, acc.user_agent, False, False
-                        )
+                        try:
+                            profile = await asyncio.to_thread(
+                                fetch_funpay_profile_sync, acc.golden_key, acc.user_agent, False, False
+                            )
+                        except Exception as first_exc:
+                            if "Unauthorized" in type(first_exc).__name__:
+                                await asyncio.to_thread(invalidate_fp_account, acc.golden_key, acc.user_agent)
+                                profile = await asyncio.to_thread(
+                                    fetch_funpay_profile_sync, acc.golden_key, acc.user_agent, False, False
+                                )
+                            else:
+                                raise
+                        unauth_strikes[acc.id] = 0
                         prev_prof = get_cache("profile") or {}
                         acc.funpay_username = profile["username"] or acc.funpay_username
                         acc.funpay_id = profile["id"] or acc.funpay_id
@@ -134,17 +165,28 @@ async def funpay_sync_loop() -> None:
                     except Exception as exc:
                         err_name = type(exc).__name__
                         if "Unauthorized" in err_name:
-                            acc.is_active = False
-                            await db.commit()
-                            await emit_log(
-                                "error",
-                                "Требуется переавторизация (Golden Key)",
-                                plugin="FunPay",
-                                category="services",
-                                account=acc.funpay_username,
-                                dedupe_sec=300.0,
-                            )
-                            await send_tg_event("key_error", "🔑 Ошибка Golden Key: FunPay требует переавторизацию.")
+                            strikes = unauth_strikes.get(acc.id, 0) + 1
+                            unauth_strikes[acc.id] = strikes
+                            # Не отключаем аккаунт навсегда при временном 403/прокси-сбое: пробуем дальше
+                            if strikes >= 3:
+                                await emit_log(
+                                    "error",
+                                    "Ошибка авторизации FunPay (проверьте Golden Key / прокси)",
+                                    plugin="FunPay",
+                                    category="services",
+                                    account=acc.funpay_username,
+                                    dedupe_sec=300.0,
+                                )
+                                await send_tg_event("key_error", "🔑 Ошибка Golden Key: FunPay не принимает куки или сбой прокси.")
+                            else:
+                                await emit_log(
+                                    "warn",
+                                    f"Временная ошибка сессии FunPay ({strikes}/3), повторяем...",
+                                    plugin="FunPay",
+                                    category="services",
+                                    account=acc.funpay_username,
+                                    dedupe_sec=60.0,
+                                )
                         else:
                             logger.warning("Transient FunPay sync error (%s): %s", err_name, exc)
                             await emit_log(
@@ -795,7 +837,7 @@ async def lifespan(fastapi_app: FastAPI):
     await plugin_manager.start_all()
     await emit_log(
         "info",
-        f"Worker v1.0.21 запущен (плагинов активно: {len(plugin_manager.running_plugins)})",
+        f"Worker v{WORKER_VERSION} запущен (плагинов активно: {len(plugin_manager.running_plugins)})",
         plugin="Worker",
         category="services",
         dedupe_sec=0.0,
@@ -810,12 +852,16 @@ async def lifespan(fastapi_app: FastAPI):
     try:
         yield
     finally:
-        for task in (license_task, funpay_task, chats_task, lots_task, orders_task, tg_notify_task):
+        bg_tasks = (license_task, funpay_task, chats_task, lots_task, orders_task, tg_notify_task)
+        for task in bg_tasks:
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*bg_tasks, return_exceptions=True),
+                timeout=3.0,
+            )
+        except Exception:
+            pass
         await plugin_manager.stop_all()
         await engine.dispose()
 
@@ -846,9 +892,17 @@ app.include_router(extras_router)
 app.include_router(autorobux_router)
 
 
+_UPDATE_JOB: dict[str, str] = {"state": "idle", "error": "", "target": ""}
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.0.23"}
+    return {"status": "ok", "version": WORKER_VERSION}
+
+
+@app.get("/api/system/update-status")
+async def system_update_status() -> dict[str, str]:
+    return dict(_UPDATE_JOB)
 
 
 @app.post("/api/system/update")
@@ -858,51 +912,106 @@ async def system_update() -> dict[str, str]:
     import sys
     import tempfile
 
+    if _UPDATE_JOB.get("state") in ("downloading", "applying", "restarting"):
+        return {"status": "updating", "message": "Обновление уже выполняется..."}
+
     worker_root = Path(__file__).resolve().parent.parent
     url = "https://github.com/amamaloy2010-lab/123/archive/refs/heads/main.tar.gz"
+    _UPDATE_JOB.update({"state": "downloading", "error": ""})
 
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=90.0) as client:
-            r = await client.get(url)
-            r.raise_for_status()
-            archive_bytes = r.content
-    except Exception as exc:
-        return {"status": "error", "message": f"Не удалось скачать обновление с GitHub: {exc}"}
+    async def _run_job() -> None:
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tgz_path = Path(tmpdir) / "main.tar.gz"
+                curl_bin = shutil.which("curl")
+                downloaded = False
+                if curl_bin:
+                    proc = await asyncio.create_subprocess_exec(
+                        curl_bin, "-fsSL4", "--connect-timeout", "15", "--max-time", "90", "-o", str(tgz_path), url,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    _, stderr_b = await proc.communicate()
+                    downloaded = proc.returncode == 0 and tgz_path.is_file() and tgz_path.stat().st_size > 1000
+                if not downloaded:
+                    async with httpx.AsyncClient(follow_redirects=True, timeout=90.0) as client:
+                        r = await client.get(url)
+                        r.raise_for_status()
+                        tgz_path.write_bytes(r.content)
 
-    def _apply_archive() -> str | None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tgz_path = Path(tmpdir) / "main.tar.gz"
-            tgz_path.write_bytes(archive_bytes)
-            with tarfile.open(tgz_path, "r:gz") as tar:
-                tar.extractall(tmpdir)
-            src_worker = Path(tmpdir) / "123-main" / "worker"
-            if not src_worker.is_dir():
-                return "В архиве GitHub не найдена папка worker/"
-            plugins_dst = worker_root / "plugins"
-            plugins_src = src_worker / "plugins"
-            if plugins_dst.is_dir() and plugins_src.is_dir():
-                for d in plugins_dst.iterdir():
-                    if d.is_dir() and not (plugins_src / d.name).is_dir():
-                        shutil.rmtree(d, ignore_errors=True)
-            for item in src_worker.iterdir():
-                dst = worker_root / item.name
-                if item.is_dir():
-                    shutil.copytree(item, dst, dirs_exist_ok=True)
+                _UPDATE_JOB["state"] = "applying"
+
+                def _apply_tar() -> str | None:
+                    with tarfile.open(tgz_path, "r:gz") as tar:
+                        tar.extractall(tmpdir)
+                    src_worker = Path(tmpdir) / "123-main" / "worker"
+                    if not src_worker.is_dir():
+                        return "В архиве GitHub не найдена папка worker/ (проверьте, что на GitHub залито содержимое github_ready, а не сама папка)"
+                    plugins_dst = worker_root / "plugins"
+                    plugins_src = src_worker / "plugins"
+                    if plugins_dst.is_dir() and plugins_src.is_dir():
+                        for d in plugins_dst.iterdir():
+                            if d.is_dir() and not (plugins_src / d.name).is_dir():
+                                shutil.rmtree(d, ignore_errors=True)
+                    for item in src_worker.iterdir():
+                        dst = worker_root / item.name
+                        if item.is_dir():
+                            shutil.copytree(item, dst, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(item, dst)
+                    return None
+
+                err = await asyncio.to_thread(_apply_tar)
+                if err:
+                    _UPDATE_JOB.update({"state": "error", "error": err})
+                    await emit_log("error", err, plugin="Worker", category="services")
+                    return
+
+            if sys.platform.startswith("linux"):
+                import os  # noqa: PLC0415
+                import signal  # noqa: PLC0415
+                import time  # noqa: PLC0415
+
+                _UPDATE_JOB.update({"state": "restarting", "error": ""})
+                systemd_run = shutil.which("systemd-run")
+                if systemd_run:
+                    # Отдельный transient unit не попадает в cgroup funpay-worker и не обрывается при stop
+                    subprocess.Popen(
+                        [
+                            systemd_run,
+                            "--no-block",
+                            "--collect",
+                            f"--unit=funpay-worker-upd-{int(time.time())}",
+                            "/bin/bash",
+                            "-c",
+                            "sleep 1 && systemctl restart --no-block funpay-worker",
+                        ],
+                        start_new_session=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                elif shutil.which("systemctl"):
+                    subprocess.Popen(
+                        ["bash", "-c", "sleep 1 && systemctl restart --no-block funpay-worker"],
+                        start_new_session=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                 else:
-                    shutil.copy2(item, dst)
-        return None
+                    async def _delayed_sigterm() -> None:
+                        await asyncio.sleep(1.0)
+                        os.kill(os.getpid(), signal.SIGTERM)
 
-    err = await asyncio.to_thread(_apply_archive)
-    if err:
-        return {"status": "error", "message": err}
+                    asyncio.create_task(_delayed_sigterm())
+            else:
+                _UPDATE_JOB.update({"state": "updated", "error": ""})
+        except Exception as exc:
+            msg = f"Ошибка обновления с GitHub: {exc}"
+            _UPDATE_JOB.update({"state": "error", "error": msg})
+            await emit_log("error", msg, plugin="Worker", category="services")
 
-    if sys.platform.startswith("linux"):
-        subprocess.Popen(
-            ["bash", "-c", "sleep 1 && systemctl restart funpay-worker"],
-            start_new_session=True,
-        )
-        return {"status": "updating", "message": "Обновление скачано, воркер перезапускается..."}
-    return {"status": "updated", "message": "Обновление скачано с GitHub!"}
+    asyncio.create_task(_run_job())
+    return {"status": "updating", "message": "Скачивание обновления запущено..."}
 
 
 @app.get("/install.sh", response_class=PlainTextResponse)

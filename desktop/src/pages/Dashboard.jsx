@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import appPkg from "../../package.json";
+import { formatWorkerError } from "../api/workerApi";
 import ProxiesTab from "../components/settings/ProxiesTab";
 import { usePulse } from "../context/PulseContext";
-import { isNewerVersion, runFullSystemUpdate } from "../utils/updater";
+import { fetchRemotePackageJson, isNewerVersion, runFullSystemUpdate } from "../utils/updater";
 import DashboardLayout from "../layouts/DashboardLayout";
 import AccountsPage from "./AccountsPage";
 import AutoDeliveryPage from "./AutoDeliveryPage";
@@ -23,7 +24,7 @@ const APP_VERSION = appPkg.version || "1.0.0";
 
 export default function Dashboard() {
   const navigate = useNavigate();
-  const { token, workerUrl, logout, appPrefs } = usePulse();
+  const { token, workerUrl, logout, appPrefs, workerOnline, workerError, syncAll } = usePulse();
   const [activeTab, setActiveTab] = useState(() => appPrefs?.startPage || "home");
   const [workspaceMode, setWorkspaceMode] = useState("target");
   const [activeChatId, setActiveChatId] = useState(null);
@@ -38,11 +39,7 @@ export default function Dashboard() {
     const checkVersion = async () => {
       try {
         const curVer = (await window.electronAPI?.getUiVersion?.()) || APP_VERSION;
-        const res = await fetch(
-          `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`
-        );
-        if (!res.ok) return;
-        const pkg = await res.json();
+        const pkg = await fetchRemotePackageJson();
         if (!cancelled && pkg?.version && isNewerVersion(pkg.version, curVer)) {
           if (localStorage.getItem("updated_to_version") !== pkg.version) {
             setUpdateVersion(pkg.version);
@@ -144,6 +141,21 @@ export default function Dashboard() {
       onWorkspaceModeChange={setWorkspaceMode}
       onLogout={handleLogout}
     >
+      {!workerOnline && (
+        <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs text-rose-200">
+            <span className="font-semibold">Нет связи с Worker ({workerUrl}):</span>{" "}
+            {workerError || "Сервер перезапускается или остановлен. При запуске бота убедитесь, что служба funpay-worker работает на VPS."}
+          </div>
+          <button
+            type="button"
+            onClick={() => syncAll(true)}
+            className="px-3 py-1 rounded-lg bg-rose-500/20 border border-rose-400/40 text-[11px] font-medium text-white hover:bg-rose-500/30"
+          >
+            Проверить связь
+          </button>
+        </div>
+      )}
       {updateVersion && !updateDismissed && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-6 space-y-4 shadow-2xl">
@@ -201,7 +213,7 @@ export default function Dashboard() {
                       onStatus: setUpdateMsg,
                     });
                   } catch (e) {
-                    setUpdateMsg(e?.response?.data?.detail || e?.message || "Не удалось запустить обновление");
+                    setUpdateMsg(formatWorkerError(e, "Не удалось запустить обновление"));
                     setUpdating(false);
                   }
                 }}

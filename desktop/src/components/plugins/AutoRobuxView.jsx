@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { formatWorkerError } from "../../api/workerApi";
 import ManualRobuxDeliverForm from "../ManualRobuxDeliverForm";
 import NumberInput from "../NumberInput";
 import {
@@ -119,8 +120,11 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
         if (prev && (data.orders || []).some((o) => o.order_id === prev)) return prev;
         return data.orders?.[0]?.order_id || "";
       });
+      setNotice((prev) =>
+        prev && (prev === "Network Error" || prev.includes("связи с VPS") || prev.includes("ожидания")) ? "" : prev
+      );
     } catch (e) {
-      setNotice(e?.response?.data?.detail || e.message || "Ошибка загрузки");
+      setNotice(formatWorkerError(e, "Ошибка загрузки"));
     } finally {
       if (!silent) setLoading(false);
     }

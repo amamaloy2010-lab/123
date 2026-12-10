@@ -103,8 +103,10 @@ After=network.target
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
 ExecStart=${INSTALL_DIR}/.venv/bin/uvicorn app.main:socket_app --host 0.0.0.0 --port 8000
+KillMode=process
+TimeoutStopSec=15
 Restart=always
-RestartSec=5
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

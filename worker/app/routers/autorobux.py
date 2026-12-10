@@ -75,6 +75,12 @@ async def autorobux_state(request: Request, refresh: bool = False) -> dict[str, 
 @router.post("/config")
 async def autorobux_update_config(req: ConfigPatchReq, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
+    if "enabled" in req.patch:
+        mgr = request.app.state.plugin_manager
+        if req.patch["enabled"]:
+            await mgr.start_plugin("AutoRobux API")
+        else:
+            await mgr.stop_plugin("AutoRobux API")
     return p.update_config(req.patch)
 
 

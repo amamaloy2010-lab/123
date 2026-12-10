@@ -11,6 +11,23 @@ export function getWorkerToken() {
   return localStorage.getItem("worker_token") || "";
 }
 
+export function formatWorkerError(err, fallback = "Ошибка запроса к Worker") {
+  const detail = err?.response?.data?.detail || err?.response?.data?.error;
+  if (detail) return String(detail);
+  const msg = String(err?.message || "");
+  if (
+    msg === "Network Error" ||
+    err?.code === "ERR_NETWORK" ||
+    err?.code === "ECONNREFUSED"
+  ) {
+    return "Нет связи с VPS Worker (сервер перезапускается или остановлен)";
+  }
+  if (err?.code === "ECONNABORTED" || msg.toLowerCase().includes("timeout")) {
+    return "Превышено время ожидания ответа от Worker";
+  }
+  return msg || fallback;
+}
+
 export function createClient(customBaseUrl, customToken) {
   const baseURL = (customBaseUrl || getWorkerBaseUrl()).replace(/\/+$/, "");
   const token = customToken ?? getWorkerToken();

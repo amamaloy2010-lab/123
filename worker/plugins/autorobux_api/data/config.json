@@ -1,6 +1,10 @@
 {
-    "enabled":  true,
+    "enabled":  false,
+    "require_start_command":  true,
     "api_key":  "",
+    "merchants":  [
+
+                  ],
     "delivery_method":  "gamepass",
     "is_pre_order":  true,
     "check_ownership":  true,
@@ -27,7 +31,11 @@
     "chat_scan_limit":  5,
     "resume_cooldown":  90,
     "opener_repeat_limit":  1,
+    "cleared_order_ids":  [
+
+                          ],
     "templates":  {
+                      "ask_start_cmd":  "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\nℹ️ Режим выдачи: {calc_mode_label}\n\n📋 Что нужно сделать для успешной выдачи:\n1️⃣ Создайте GamePass ровно на {provider_robux} R$ (вам придёт {ordered_robux} R$) и отключите Regional Pricing.\n2️⃣ Сделайте ваш плейс (игру) публичным (Public).\n3️⃣ Подготовьте ссылку именно на страницу игры (плейс) вида https://www.roblox.com/games/1234567890/ (НЕ ссылку на сам GamePass!).\n\n▶️ Когда будете готовы, напишите команду: !выдать\n\n📌 Команды: !выдать — начать выдачу | !гайд — подробная инструкция | !режим — как считается комиссия",
                       "ask_username":  "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\nℹ️ Режим выдачи: {calc_mode_label}\n\n1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).\n\n📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия",
                       "continue_order":  "💎 Заказ #{order_id} на {ordered_robux} Robux в работе.\n{next_step_hint}\n\n📌 Команды: !гайд | !режим | !старт — показать это сообщение заново",
                       "continue_default_hint":  "ℹ️ Продолжаем оформление — просто ответьте на сообщение выше, или отправьте !старт, чтобы получить инструкцию заново.",
@@ -52,6 +60,8 @@
                       "owner_called":  "⏳ По заказу #{order_id} сейчас недостаточно средств у поставщика. Мы уже позвали владельца в этот чат!",
                       "rate_too_high":  "⏳ Заказ #{order_id} поставлен на проверку администратору (высокий курс поставщика). Скоро всё проверим!",
                       "cmd_guide":  "📘 Как создать игру и GamePass в Roblox:\n\n1️⃣ Откройте create.roblox.com и выберите публичную игру (Public).\n2️⃣ Перейдите в Monetization → Passes → Create a Pass.\n3️⃣ Откройте созданный пасс → Sales → включите «Item for Sale».\n4️⃣ Укажите точную цену в Robux, отключите Regional Pricing и нажмите Save Changes.\n5️⃣ Откройте страницу игры на roblox.com и отправьте ссылку вида https://www.roblox.com/games/1234567890/",
-                      "cmd_mode":  "ℹ️ Режим выдачи Robux: {calc_mode_label}\n\nЕсли хотите уточнить расчёт по конкретному лоту — скиньте ссылку на лот!"
+                      "cmd_mode":  "ℹ️ Режим выдачи Robux: {calc_mode_label}\n\nЕсли хотите уточнить расчёт по конкретному лоту — скиньте ссылку на лот!",
+                      "paused_to_cmd":  "⏸ Похоже, вы сейчас общаетесь в чате. Автовыдача по заказу #{order_id} приостановлена, чтобы не мешать.\nКогда будете готовы продолжить — напишите команду: !выдать",
+                      "robux_changed":  "✏️ Продавец изменил количество выдачи по заказу #{order_id}:\n🎫 Создайте GamePass ровно на: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n🌍 Убедитесь, что плейс публичный (Public), и подготовьте ссылку именно на игру.\n\n▶️ Напишите команду !выдать, чтобы встать на выдачу товара!"
                   }
 }

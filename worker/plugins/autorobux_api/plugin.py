@@ -1885,6 +1885,32 @@ class AutoRobuxAPIPlugin(BasePlugin):
         m = re.search(r"game-pass(?:es)?(?:/|%2f)(\d{4,20})", s, re.IGNORECASE)
         return int(m.group(1)) if m else 0
 
+    async def _resolve_place_from_message(self, msg: str, rec: dict[str, Any]) -> tuple[int, str]:
+        """Распознаёт Place ID из ссылки на плейс/числа или вычисляет его по ссылке на GamePass."""
+        pid = self._extract_place_id_input(msg)
+        if pid > 0:
+            return pid, ""
+        gp_id = self._extract_gamepass_id_input(msg)
+        if gp_id <= 0:
+            return 0, ""
+        info = await self.inspect_roblox_target(msg)
+        if info.get("ok") and info.get("place_id"):
+            tp = info.get("target_pass_price")
+            req_p = int(rec.get("provider_robux") or 0)
+            if tp is not None and req_p > 0 and int(tp) != req_p:
+                return 0, (
+                    f"⚠️ По этой ссылке GamePass стоит {tp} R$, а для заказа #{rec['order_id']} "
+                    f"нужен GamePass ровно на {req_p} R$. Измените цену и отправьте ссылку снова (или - для сброса)."
+                )
+            self._add_log(
+                f"Заказ #{rec['order_id']}: по ссылке GamePass #{gp_id} определён Place ID {info['place_id']}"
+            )
+            return int(info["place_id"]), ""
+        return 0, str(
+            info.get("error")
+            or "⚠️ Не удалось определить игру по ссылке на GamePass. Отправьте ссылку именно на плейс https://www.roblox.com/games/1234567890/ (или - для сброса)."
+        )
+
     @staticmethod
     def _parse_confirm_signal(msg: str) -> str:
         """Распознаёт '+' (с пробелами/повтором/готово) и '-' (сброс)."""
@@ -2201,7 +2227,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
             if msg == "[Изображение]":
                 return
 
-            async def _send_hint_once(tpl_k: str) -> None:
+            async def _send_hint_once(tpl_k: str, custom_text: str = "") -> None:
                 if target_rec.get("hint_sent_for_state") == st:
                     target_rec["state"] = "await_start_cmd"
                     target_rec["rbx_status"] = "Ждёт !выдать"
@@ -2212,7 +2238,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     return
                 target_rec["hint_sent_for_state"] = st
                 self._save_json(ORDERS_PATH, self.orders)
-                await self._send_fp_chat(cid, self._render_tpl(tpl_k, target_rec), acc)
+                msg_out = custom_text or self._render_tpl(tpl_k, target_rec)
+                await self._send_fp_chat(cid, msg_out, acc)
 
             sig = self._parse_confirm_signal(msg)
 
@@ -2227,7 +2254,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                         return
                     await _send_hint_once("invalid_username")
                     return
-                pid = self._extract_place_id_input(msg)
+                pid, gp_err = await self._resolve_place_from_message(msg, target_rec)
                 target_rec["roblox_username"] = uname
                 target_rec["buyer_chat_id"] = cid
                 target_rec["hint_sent_for_state"] = ""
@@ -2242,7 +2269,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 target_rec["state"] = "await_place_id"
                 target_rec["rbx_status"] = "Ждёт Place ID"
                 self._save_json(ORDERS_PATH, self.orders)
-                await self._send_fp_chat(cid, self._render_tpl("ask_place_id", target_rec), acc)
+                await self._send_fp_chat(cid, gp_err or self._render_tpl("ask_place_id", target_rec), acc)
                 return
 
             if st == "await_place_id":
@@ -2253,9 +2280,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
                     return
-                pid = self._extract_place_id_input(msg)
+                pid, gp_err = await self._resolve_place_from_message(msg, target_rec)
                 if not pid:
-                    await _send_hint_once("invalid_place_id")
+                    await _send_hint_once("invalid_place_id", gp_err)
                     return
                 target_rec["place_id"] = pid
                 target_rec["state"] = "await_confirm"

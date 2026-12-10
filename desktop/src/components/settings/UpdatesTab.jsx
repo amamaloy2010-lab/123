@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import appPkg from "../../../package.json";
+import { formatWorkerError } from "../../api/workerApi";
 import { usePulse } from "../../context/PulseContext";
 import { checkAllVersions, runFullSystemUpdate } from "../../utils/updater";
 
@@ -47,7 +48,7 @@ export default function UpdatesTab() {
         );
       }
     } catch (e) {
-      setStatusText(e?.message || "Не удалось проверить обновления");
+      setStatusText(formatWorkerError(e, "Не удалось проверить обновления"));
     } finally {
       setBusy(false);
     }
@@ -68,7 +69,7 @@ export default function UpdatesTab() {
       });
       await refreshVersions().catch(() => {});
     } catch (e) {
-      setStatusText(e?.response?.data?.detail || e?.message || "Не удалось установить обновление");
+      setStatusText(formatWorkerError(e, "Не удалось установить обновление"));
     } finally {
       setBusy(false);
     }
@@ -179,13 +180,19 @@ export default function UpdatesTab() {
             </div>
             <span
               className={`px-2 py-0.5 rounded-lg border text-[11px] shrink-0 ${
-                verInfo.workerNeedsUpdate
+                !verInfo.workerReachable
+                  ? "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                  : verInfo.workerNeedsUpdate
                   ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
                   : "bg-[#13251B] border-[#1F3D2B] text-[#22C55E]"
               }`}
             >
-              {verInfo.workerVer ? `v${verInfo.workerVer}` : "неизвестно"}
-              {verInfo.workerNeedsUpdate && verInfo.remoteVer ? ` → v${verInfo.remoteVer}` : ""}
+              {!verInfo.workerReachable
+                ? "нет связи"
+                : verInfo.workerVer
+                ? `v${verInfo.workerVer}`
+                : "неизвестно"}
+              {verInfo.workerReachable && verInfo.workerNeedsUpdate && verInfo.remoteVer ? ` → v${verInfo.remoteVer}` : ""}
             </span>
           </div>
         </div>
