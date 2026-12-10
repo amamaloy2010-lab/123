@@ -102,6 +102,7 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
   const [mRate, setMRate] = useState("");
   const [mName, setMName] = useState("");
   const [mKey, setMKey] = useState("");
+  const [merchantsExpanded, setMerchantsExpanded] = useState(false);
 
   // Orders & logs filters
   const [ordersSearch, setOrdersSearch] = useState("");
@@ -835,6 +836,33 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
               </button>
             </div>
 
+            {/* Максимальный курс (защита от минуса) — всегда на виду сверху */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#0C0C0E] border border-[#22C55E]/30 px-4 py-3">
+              <div>
+                <div className="text-xs font-semibold text-white">
+                  🛡️ Максимальный курс покупки ($/1k) — защита от минуса
+                </div>
+                <div className="text-[11px] text-zinc-400 mt-0.5">
+                  Бот не будет покупать через мерчантов дороже этой цены (0 = без ограничений).
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <NumberInput
+                  step="0.1"
+                  value={cfgDraft.max_rate_usd ?? 0}
+                  onChange={(val) => setCfgDraft({ ...cfgDraft, max_rate_usd: val })}
+                  className="w-24 bg-[#111114] border border-[#27272A] rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]"
+                />
+                <button
+                  type="button"
+                  onClick={() => saveCfg({ max_rate_usd: Number(cfgDraft.max_rate_usd || 0) }, "Макс. курс сохранён")}
+                  className="px-3 py-1.5 rounded-xl bg-[#22C55E] text-black text-xs font-semibold hover:brightness-110"
+                >
+                  💾 Сохранить
+                </button>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
               <input
                 type="text"
@@ -912,136 +940,135 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
             </div>
 
             {(cfgDraft.merchants || []).length > 0 ? (
-              <div className="space-y-2">
-                {(cfgDraft.merchants || []).map((m, idx) => {
-                  const st = rbxMarket.merchants_status?.[m.id];
-                  const cap = Number(cfgDraft.max_rate_usd || 0);
-                  const aboveCap = cap > 0 && Number(m.rate || 0) > cap + 1e-6;
-                  return (
-                    <div
-                      key={m.id}
-                      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
-                        aboveCap
-                          ? "bg-[#11100C] border-amber-500/30 opacity-70"
-                          : m.enabled
-                          ? "bg-[#0C0C0E] border-[#1F1F24]"
-                          : "bg-[#09090B] border-[#18181B] opacity-60"
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                        <span className="px-1.5 py-0.5 rounded bg-[#18181B] text-[10px] font-mono text-zinc-400">
-                          #{idx + 1}
-                        </span>
-                        <span
-                          className={`px-2 py-0.5 rounded-lg font-semibold ${
-                            aboveCap ? "bg-amber-500/15 text-amber-300" : "bg-[#22C55E]/15 text-[#22C55E]"
+              (() => {
+                const allMerchants = cfgDraft.merchants || [];
+                const cap = Number(cfgDraft.max_rate_usd || 0);
+                const visibleMerchants = merchantsExpanded ? allMerchants : allMerchants.slice(0, 2);
+                const hiddenCount = Math.max(0, allMerchants.length - 2);
+                const aboveCapCount = cap > 0 ? allMerchants.filter((x) => Number(x.rate || 0) > cap + 1e-6).length : 0;
+                return (
+                  <div className="space-y-2">
+                    {visibleMerchants.map((m, idx) => {
+                      const st = rbxMarket.merchants_status?.[m.id];
+                      const aboveCap = cap > 0 && Number(m.rate || 0) > cap + 1e-6;
+                      return (
+                        <div
+                          key={m.id}
+                          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
+                            aboveCap
+                              ? "bg-[#11100C] border-amber-500/30 opacity-70"
+                              : m.enabled
+                              ? "bg-[#0C0C0E] border-[#1F1F24]"
+                              : "bg-[#09090B] border-[#18181B] opacity-60"
                           }`}
                         >
-                          ${Number(m.rate || 0).toFixed(2)}/1k
-                        </span>
-                        <span className="font-medium text-white">{m.name}</span>
-                        <span className="text-[11px] font-mono text-zinc-500">{m.api_key_masked}</span>
-                        {aboveCap && (
-                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-[10px] text-amber-300">
-                            ⛔ Выше потолка (${cap.toFixed(2)})
-                          </span>
-                        )}
-                        {st && (
-                          <span
-                            className={`text-[11px] ${st.ok ? "text-[#22C55E]" : "text-red-400"}`}
-                            title={st.err || ""}
-                          >
-                            {st.ok ? `· $${Number(st.balance || 0).toFixed(2)}` : `· Ошибка: ${st.err}`}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          title="Проверить ключ мерчанта"
-                          onClick={async () => {
-                            setBusy(true);
-                            try {
-                              const res = await checkAutoRobuxMerchant(m.id);
-                              setState(res.state);
-                              setCfgDraft(res.state.config);
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                          className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:border-[#22C55E]/50"
-                        >
-                          🔄
-                        </button>
-                        <button
-                          type="button"
-                          title="Редактировать курс / ключ"
-                          onClick={() => {
-                            setMEditId(m.id);
-                            setMRate(String(m.rate));
-                            setMName(m.name || "");
-                            setMKey("");
-                          }}
-                          className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:border-[#22C55E]/50"
-                        >
-                          ✏️
-                        </button>
-                        <ToggleSwitch
-                          checked={Boolean(m.enabled)}
-                          onChange={async (v) => {
-                            const res = await upsertAutoRobuxMerchant({
-                              id: m.id,
-                              name: m.name,
-                              rate: m.rate,
-                              enabled: v,
-                            });
-                            setState(res.state);
-                            setCfgDraft(res.state.config);
-                          }}
-                        />
-                        <button
-                          type="button"
-                          title="Удалить мерчанта"
-                          onClick={async () => {
-                            const next = await deleteAutoRobuxMerchant(m.id);
-                            setState(next);
-                            setCfgDraft(next.config);
-                          }}
-                          className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-400 hover:text-red-400"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                            <span className="px-1.5 py-0.5 rounded bg-[#18181B] text-[10px] font-mono text-zinc-400">
+                              #{idx + 1}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-lg font-semibold ${
+                                aboveCap ? "bg-amber-500/15 text-amber-300" : "bg-[#22C55E]/15 text-[#22C55E]"
+                              }`}
+                            >
+                              ${Number(m.rate || 0).toFixed(2)}/1k
+                            </span>
+                            <span className="font-medium text-white">{m.name}</span>
+                            <span className="text-[11px] font-mono text-zinc-500">{m.api_key_masked}</span>
+                            {aboveCap && (
+                              <span className="px-2 py-0.5 rounded bg-amber-500/15 text-[10px] text-amber-300">
+                                ⛔ Выше потолка (${cap.toFixed(2)})
+                              </span>
+                            )}
+                            {st && (
+                              <span
+                                className={`text-[11px] ${st.ok ? "text-[#22C55E]" : "text-red-400"}`}
+                                title={st.err || ""}
+                              >
+                                {st.ok ? `· $${Number(st.balance || 0).toFixed(2)}` : `· Ошибка: ${st.err}`}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              title="Проверить ключ мерчанта"
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await checkAutoRobuxMerchant(m.id);
+                                  setState(res.state);
+                                  setCfgDraft(res.state.config);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:border-[#22C55E]/50"
+                            >
+                              🔄
+                            </button>
+                            <button
+                              type="button"
+                              title="Редактировать курс / ключ"
+                              onClick={() => {
+                                setMEditId(m.id);
+                                setMRate(String(m.rate));
+                                setMName(m.name || "");
+                                setMKey("");
+                              }}
+                              className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:border-[#22C55E]/50"
+                            >
+                              ✏️
+                            </button>
+                            <ToggleSwitch
+                              checked={Boolean(m.enabled)}
+                              onChange={async (v) => {
+                                const res = await upsertAutoRobuxMerchant({
+                                  id: m.id,
+                                  name: m.name,
+                                  rate: m.rate,
+                                  enabled: v,
+                                });
+                                setState(res.state);
+                                setCfgDraft(res.state.config);
+                              }}
+                            />
+                            <button
+                              type="button"
+                              title="Удалить мерчанта"
+                              onClick={async () => {
+                                const next = await deleteAutoRobuxMerchant(m.id);
+                                setState(next);
+                                setCfgDraft(next.config);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-400 hover:text-red-400"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setMerchantsExpanded((v) => !v)}
+                        className="w-full py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white hover:border-[#22C55E]/40 transition"
+                      >
+                        {merchantsExpanded
+                          ? "▲ Свернуть список (оставить 2)"
+                          : `▼ Развернуть остальных мерчантов (+${hiddenCount}, всего ${allMerchants.length}${aboveCapCount > 0 ? ` · выше макс. курса: ${aboveCapCount}` : ""})`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()
             ) : (
               <div className="text-[11px] text-zinc-500 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
                 Мерчанты ещё не добавлены — пока используется один основной ключ ниже. Добавьте 2–9 ключей (напр. 2.8, 3.0, 3.2 ...), чтобы автоматически выкупать с самого выгодного курса.
               </div>
             )}
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1F1F24]">
-              <div className="text-[11px] text-zinc-400">
-                Глобальный потолок курса ($/1k, 0 = пробовать всех включённых мерчантов):
-              </div>
-              <div className="flex items-center gap-2">
-                <NumberInput
-                  step="0.1"
-                  value={cfgDraft.max_rate_usd ?? 0}
-                  onChange={(val) => setCfgDraft({ ...cfgDraft, max_rate_usd: val })}
-                  className="w-24 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-1.5 text-xs text-white outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => saveCfg({ max_rate_usd: Number(cfgDraft.max_rate_usd || 0) })}
-                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white"
-                >
-                  Сохранить потолок
-                </button>
-              </div>
-            </div>
 
             {rbxMarket.ok && rbxMarket.tiers?.length > 0 && (
               <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 text-xs space-y-1">

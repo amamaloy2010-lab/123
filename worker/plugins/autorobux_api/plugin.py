@@ -577,7 +577,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 "rate": mrate,
                 "enabled": bool(m.get("enabled", True)),
                 "has_api_key": bool(mk),
-                "api_key_masked": f"***{mk[-4:]}" if len(mk) >= 4 else ("***" if mk else ""),
+                "api_key_masked": f"{mk[:6]}***" if len(mk) >= 6 else (f"{mk[:3]}***" if mk else ""),
             })
         safe_merchants.sort(key=lambda x: float(x.get("rate") or 0.0))
         safe_cfg["merchants"] = safe_merchants
