@@ -36,6 +36,11 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
   const [helpModal, setHelpModal] = useState(null);
   const [newCmdTrigger, setNewCmdTrigger] = useState("");
   const [newCmdReply, setNewCmdReply] = useState("");
+  const [unrepliedReviews, setUnrepliedReviews] = useState([]);
+  const [selectedReviews, setSelectedReviews] = useState({});
+  const [loadingReviews, setLoadingReviews] = useState(false);
+  const [replyingReviews, setReplyingReviews] = useState(false);
+  const [reviewsBatchMsg, setReviewsBatchMsg] = useState("");
   const [cardinalCfg, setCardinalCfg] = useState({
     always_online: true,
     greeting_enabled: false,
@@ -1024,13 +1029,131 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 </div>
               );
             })}
-            <button
-              type="button"
-              onClick={() => saveCardinalCfg(cardinalCfg)}
-              className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
-            >
-              Сохранить ответы на отзывы
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => saveCardinalCfg(cardinalCfg)}
+                className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
+              >
+                Сохранить ответы на отзывы
+              </button>
+              <button
+                type="button"
+                disabled={loadingReviews}
+                onClick={async () => {
+                  setLoadingReviews(true);
+                  setReviewsBatchMsg("");
+                  try {
+                    const { data } = await createClient().get("/api/funpay/reviews/unreplied");
+                    const list = Array.isArray(data) ? data : [];
+                    setUnrepliedReviews(list);
+                    const sel = {};
+                    list.forEach((rv) => {
+                      sel[rv.order_id] = true;
+                    });
+                    setSelectedReviews(sel);
+                    if (list.length === 0) {
+                      setReviewsBatchMsg("Все отзывы уже с ответами.");
+                    }
+                  } catch (e) {
+                    setReviewsBatchMsg(e?.response?.data?.detail || "Не удалось загрузить отзывы");
+                  } finally {
+                    setLoadingReviews(false);
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-sky-400 hover:border-sky-400 disabled:opacity-50"
+              >
+                {loadingReviews ? "Поиск..." : "🔍 Найти отзывы без ответа"}
+              </button>
+            </div>
+            {reviewsBatchMsg && <div className="text-[11px] text-zinc-300">{reviewsBatchMsg}</div>}
+            {unrepliedReviews.length > 0 && (
+              <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-zinc-300 font-medium">
+                    Найдено отзывов без ответа: {unrepliedReviews.length}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const all = {};
+                        unrepliedReviews.forEach((rv) => {
+                          all[rv.order_id] = true;
+                        });
+                        setSelectedReviews(all);
+                      }}
+                      className="text-sky-400 hover:underline"
+                    >
+                      Выбрать все
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedReviews({})}
+                      className="text-zinc-400 hover:underline"
+                    >
+                      Снять все
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                  {unrepliedReviews.map((rv) => (
+                    <label
+                      key={rv.order_id}
+                      className="flex items-start gap-2.5 bg-[#111114] border border-[#1F1F24] rounded-lg p-2 cursor-pointer text-[11px]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedReviews[rv.order_id])}
+                        onChange={(e) =>
+                          setSelectedReviews((prev) => ({ ...prev, [rv.order_id]: e.target.checked }))
+                        }
+                        className="mt-0.5"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-white">
+                            {"★".repeat(rv.stars || 5)} · {rv.author}
+                          </span>
+                          <span className="font-mono text-zinc-500">#{rv.order_id}</span>
+                        </div>
+                        {rv.text && <div className="text-zinc-300 truncate">{rv.text}</div>}
+                        {rv.order_title && <div className="text-[10px] text-zinc-500 truncate">{rv.order_title}</div>}
+                      </div>
+                    </label>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    replyingReviews || unrepliedReviews.filter((rv) => selectedReviews[rv.order_id]).length === 0
+                  }
+                  onClick={async () => {
+                    const chosen = unrepliedReviews.filter((rv) => selectedReviews[rv.order_id]);
+                    if (!chosen.length) return;
+                    setReplyingReviews(true);
+                    setReviewsBatchMsg("Отправляем ответы по шаблонам...");
+                    try {
+                      await saveCardinalCfg(cardinalCfg);
+                      const { data } = await createClient().post("/api/funpay/reviews/reply", { items: chosen });
+                      const sentSet = new Set(data?.sent_ids || []);
+                      setUnrepliedReviews((prev) => prev.filter((rv) => !sentSet.has(rv.order_id)));
+                      const errPart = data?.errors?.length ? ` (ошибок: ${data.errors.length})` : "";
+                      setReviewsBatchMsg(`✓ Отвечено: ${data?.sent || 0}${errPart}`);
+                    } catch (e) {
+                      setReviewsBatchMsg(e?.response?.data?.detail || "Ошибка массового ответа");
+                    } finally {
+                      setReplyingReviews(false);
+                    }
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl bg-[#22C55E] text-[#09090B] text-xs font-semibold hover:bg-[#16A34A] disabled:opacity-50"
+                >
+                  {replyingReviews
+                    ? "Отправка..."
+                    : `📨 Ответить по шаблонам (${unrepliedReviews.filter((rv) => selectedReviews[rv.order_id]).length})`}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* 4. Команды и триггеры в чате (!робуксы, тут? и др.) */}

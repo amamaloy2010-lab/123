@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import io
 import logging
 from pathlib import Path
+import re
 import tarfile
 
 import httpx
@@ -31,7 +32,7 @@ from app.routers.extras import router as extras_router, send_tg_event
 from app.routers.autorobux import router as autorobux_router
 from app.routers.funpay import fetch_funpay_profile_sync, router as funpay_router
 from app.routers.license import router as license_router
-from app.routers.lots import _raise_lots_sync, router as lots_router
+from app.routers.lots import _raise_lots_detailed_sync, _raise_lots_sync, router as lots_router
 from app.routers.orders import (
     _deliver_order_sync,
     _fetch_orders_sync,
@@ -183,6 +184,11 @@ def _fetch_order_review_info_sync(golden_key: str, user_agent: str, order_id: st
     return stars, order_title, game
 
 
+def _normalize_bang_commands(text: str) -> str:
+    """Убирает пробелы после '!' и '/' (например, '! выдать' -> '!выдать', '! робуксы' -> '!робуксы')."""
+    return re.sub(r"(^|[\s,.;:(\[])([!/]+)\s+", r"\1\2", (text or "").lower()).strip()
+
+
 async def _process_cardinal_features(
     cfg: dict,
     acc: FunPayAccount,
@@ -264,7 +270,14 @@ async def _process_cardinal_features(
                 .replace("$order_title", order_title)
                 .replace("$game", game)
             )
-            await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            try:
+                from app.routers.funpay import _send_review_reply_sync  # noqa: PLC0415
+
+                await asyncio.to_thread(
+                    _send_review_reply_sync, acc.golden_key, acc.user_agent, oid, reply, stars
+                )
+            except Exception:
+                await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
             if oid:
                 state_map["reviewed_orders"] = list(reviewed_set | {oid})[-500:]
                 _save_state()
@@ -272,9 +285,9 @@ async def _process_cardinal_features(
         return
 
     # 3. Пользовательские команды и триггеры (!робуксы и др.)
+    low_norm = _normalize_bang_commands(msg_text)
     custom_cmds = cfg.get("custom_commands") or []
     if isinstance(custom_cmds, list) and not is_sys:
-        low_stripped = low.strip()
         for item in custom_cmds:
             if not isinstance(item, dict) or item.get("enabled") is False:
                 continue
@@ -285,11 +298,13 @@ async def _process_cardinal_features(
             aliases = [t.strip() for t in _re.split(r"[,|]", trig_raw) if t.strip()]
             matched = False
             for t in aliases:
-                if t.startswith("!"):
-                    if low_stripped == t or low_stripped.startswith(t + " "):
+                t_norm = re.sub(r"^([!/]+)\s+", r"\1", t)
+                if t_norm.startswith("!") or t_norm.startswith("/"):
+                    cmd_pat = r"(?:^|\s)" + _re.escape(t_norm) + r"(?:$|[\s,.!?])"
+                    if _re.search(cmd_pat, low_norm):
                         matched = True
                         break
-                elif t in low:
+                elif t in low or t in low_norm:
                     matched = True
                     break
             if matched:
@@ -306,8 +321,8 @@ async def _process_cardinal_features(
             return
         triggers_raw = str(cfg.get("greeting_triggers") or "").strip().lower()
         if triggers_raw:
-            trigs = [t.strip() for t in triggers_raw.split(",") if t.strip()]
-            if trigs and not any(t in low for t in trigs):
+            trigs = [_normalize_bang_commands(t) for t in triggers_raw.split(",") if t.strip()]
+            if trigs and not any((t in low or t in low_norm) for t in trigs):
                 return
         now = _time.time()
         key = str(cid)
@@ -476,7 +491,8 @@ async def chats_sync_loop() -> None:
                                     ]
                                 }
                                 lower_msg = m_text.lower()
-                                if "!позвать" in lower_msg or "!зов" in lower_msg:
+                                norm_msg = _normalize_bang_commands(m_text)
+                                if "!позвать" in norm_msg or "!зов" in norm_msg:
                                     await send_tg_event(
                                         "call_seller",
                                         f"📣 Вызов продавца\n"
@@ -509,7 +525,8 @@ async def chats_sync_loop() -> None:
                                     },
                                 })
                                 for rule in rules:
-                                    if rule.keyword.lower() in lower_msg:
+                                    kw = rule.keyword.lower()
+                                    if kw in lower_msg or kw in norm_msg:
                                         await asyncio.to_thread(
                                             _send_chat_message_sync,
                                             acc.golden_key,
@@ -553,6 +570,15 @@ async def lots_sync_loop() -> None:
                 ).scalars().all()
                 auto_bump_row = await db.get(Setting, "auto_bump")
                 auto_bump_on = auto_bump_row is not None and auto_bump_row.value == "true"
+                bump_cats_row = await db.get(Setting, "auto_bump_categories")
+                try:
+                    import json as _json  # noqa: PLC0415
+
+                    bump_cats = _json.loads(bump_cats_row.value) if bump_cats_row and bump_cats_row.value else []
+                    if not isinstance(bump_cats, list):
+                        bump_cats = []
+                except Exception:
+                    bump_cats = []
 
                 for acc in accounts:
                     profile = await asyncio.to_thread(
@@ -572,14 +598,26 @@ async def lots_sync_loop() -> None:
                     await sio.emit("lots_update", lots_payload)
 
                     if auto_bump_on:
-                        raised = await asyncio.to_thread(
-                            _raise_lots_sync, acc.golden_key, acc.user_agent, None
+                        raise_res = await asyncio.to_thread(
+                            _raise_lots_detailed_sync,
+                            acc.golden_key,
+                            acc.user_agent,
+                            None,
+                            bump_cats or None,
                         )
-                        if raised:
+                        if raise_res.get("raised"):
+                            names_str = ", ".join(x["name"] for x in raise_res["raised"])
                             await emit_log(
                                 "info",
-                                f"Автоподнятие лотов: категории {raised}",
+                                f"Автоподнятие лотов: {names_str}",
                                 plugin="AutoRaise",
+                            )
+                            await send_tg_event(
+                                "raise",
+                                f"📈 Автоподнятие лотов\n"
+                                f"────────────────────\n"
+                                f"👤 Аккаунт: {acc.funpay_username}\n"
+                                f"✅ Подняты: {names_str}",
                             )
         except asyncio.CancelledError:
             break
@@ -757,7 +795,7 @@ app.include_router(autorobux_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.0.11"}
+    return {"status": "ok", "version": "1.0.17"}
 
 
 @app.post("/api/system/update")

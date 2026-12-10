@@ -683,3 +683,134 @@ async def disconnect_funpay_account(
     set_cache("profile", None)
     set_cache("funpay_profile", None)
     return {"status": "disconnected"}
+
+
+def _fetch_unreplied_reviews_sync(golden_key: str, user_agent: str, funpay_id: int) -> list[dict]:
+    from bs4 import BeautifulSoup  # noqa: PLC0415
+
+    sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent)
+    target_uid = funpay_id or uid
+    if not target_uid:
+        return []
+    resp = sess.get(f"https://funpay.com/users/{target_uid}/", timeout=15)
+    if resp.status_code in (401, 403):
+        sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+        resp = sess.get(f"https://funpay.com/users/{target_uid}/", timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    items: list[dict] = []
+    for box in soup.find_all("div", class_="review-item"):
+        ans_el = box.find(class_="review-item-answer")
+        if ans_el and ans_el.get_text(strip=True):
+            continue
+        order_link = box.find("a", href=re.compile(r"/orders/([A-Z0-9]+)/", re.I))
+        order_el = box.find(class_="review-item-order")
+        order_raw = order_el.get_text(" ", strip=True) if order_el else ""
+        oid = ""
+        if order_link:
+            m_id = re.search(r"/orders/([A-Z0-9]+)/", str(order_link.get("href") or ""), re.I)
+            if m_id:
+                oid = m_id.group(1)
+        if not oid:
+            m_hash = re.search(r"#([A-Z0-9]{5,12})", order_raw)
+            if m_hash:
+                oid = m_hash.group(1)
+        if not oid:
+            continue
+        stars = 5
+        rating_el = box.find(class_=re.compile(r"\brating-?[1-5]\b"))
+        if rating_el:
+            for cls in rating_el.get("class") or []:
+                m_s = re.fullmatch(r"rating-?([1-5])", str(cls))
+                if m_s:
+                    stars = int(m_s.group(1))
+                    break
+        user_el = box.find(class_="review-item-user") or box.find(class_="media-user-name")
+        author = user_el.get_text(" ", strip=True) if user_el else "Покупатель"
+        txt_el = box.find(class_="review-item-text") or box.find(class_="review-item-detail")
+        review_text = txt_el.get_text(" ", strip=True) if txt_el else ""
+        date_el = box.find(class_="review-item-date")
+        date_label = date_el.get_text(" ", strip=True) if date_el else ""
+        order_title = re.sub(r"#?" + re.escape(oid), "", order_raw).strip(" ,.-")
+        items.append(
+            {
+                "order_id": oid,
+                "author": author,
+                "stars": stars,
+                "text": review_text,
+                "order_title": order_title,
+                "date": date_label,
+            }
+        )
+    return items
+
+
+def _send_review_reply_sync(
+    golden_key: str, user_agent: str, order_id: str, text: str, rating: int = 5
+) -> None:
+    from FunPayAPI import Account  # noqa: PLC0415
+
+    account = Account(golden_key, user_agent=user_agent).get()
+    account.send_review(order_id=order_id, text=text, rating=int(rating or 5))
+
+
+class BatchReviewItem(BaseModel):
+    order_id: str
+    stars: int = 5
+    author: str = "Покупатель"
+    order_title: str = ""
+    game: str = ""
+
+
+class BatchReviewReplyRequest(BaseModel):
+    items: list[BatchReviewItem]
+
+
+@router.get("/reviews/unreplied")
+async def get_unreplied_reviews(db: AsyncSession = Depends(get_db)) -> list[dict]:
+    acc = await _get_active_account(db)
+    return await asyncio.to_thread(
+        _fetch_unreplied_reviews_sync, acc.golden_key, acc.user_agent, acc.funpay_id
+    )
+
+
+@router.post("/reviews/reply")
+async def reply_to_reviews_batch(
+    body: BatchReviewReplyRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    import json as _json  # noqa: PLC0415
+    from app.models import Setting  # noqa: PLC0415
+
+    acc = await _get_active_account(db)
+    row = await db.get(Setting, "cardinal_features")
+    try:
+        cfg = _json.loads(row.value) if row and row.value else {}
+    except Exception:
+        cfg = {}
+    reviews_cfg = cfg.get("reviews") or {}
+
+    sent_ids: list[str] = []
+    errors: list[str] = []
+    for idx, item in enumerate(body.items):
+        rcfg = reviews_cfg.get(str(item.stars)) or reviews_cfg.get(item.stars) or {}
+        tpl = str(rcfg.get("text") or "").strip()
+        if not tpl:
+            errors.append(f"#{item.order_id}: нет текста шаблона для {item.stars}★")
+            continue
+        reply = (
+            tpl.replace("$username", item.author or "Покупатель")
+            .replace("$order_id", item.order_id)
+            .replace("$order_title", item.order_title or "")
+            .replace("$game", item.game or "")
+        )
+        try:
+            await asyncio.to_thread(
+                _send_review_reply_sync, acc.golden_key, acc.user_agent, item.order_id, reply, item.stars
+            )
+            sent_ids.append(item.order_id)
+        except Exception as exc:
+            errors.append(f"#{item.order_id}: {exc}")
+        if idx < len(body.items) - 1:
+            await asyncio.sleep(1.2)
+    return {"ok": True, "sent": len(sent_ids), "sent_ids": sent_ids, "errors": errors}

@@ -86,3 +86,27 @@ export async function createAutoRobuxTestSale(robux = 30) {
   const { data } = await getClient().post("/api/autorobux/test-sale", { robux });
   return data;
 }
+
+export async function upsertAutoRobuxMerchant(payload) {
+  const { data } = await getClient().post("/api/autorobux/merchants", payload);
+  return data;
+}
+
+export async function deleteAutoRobuxMerchant(merchantId) {
+  const { data } = await getClient().delete(`/api/autorobux/merchants/${encodeURIComponent(merchantId)}`);
+  return data;
+}
+
+export async function checkAutoRobuxMerchant(merchantId) {
+  const { data } = await getClient().post(`/api/autorobux/merchants/${encodeURIComponent(merchantId)}/check`);
+  return data;
+}
+
+export async function manualDeliverAutoRobuxOrder(orderId, payload) {
+  const { data } = await getClient().post(
+    `/api/autorobux/orders/${encodeURIComponent(orderId)}/manual-deliver`,
+    payload,
+    { timeout: 30000 }
+  );
+  return data;
+}

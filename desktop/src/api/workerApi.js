@@ -139,8 +139,11 @@ export async function bulkUpdateLots(lotIds, active) {
   return data;
 }
 
-export async function raiseLots(categoryIds = null) {
-  const { data } = await createClient().post("/api/lots/raise", { category_ids: categoryIds });
+export async function raiseLots(categoryIds = null, categoryNames = null) {
+  const { data } = await createClient().post("/api/lots/raise", {
+    category_ids: categoryIds,
+    category_names: categoryNames,
+  });
   return data;
 }
 

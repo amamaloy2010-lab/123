@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
+import ManualRobuxDeliverForm from "../ManualRobuxDeliverForm";
 import NumberInput from "../NumberInput";
 import {
   cancelAutoRobuxOrder,
   checkAutoRobuxConnection,
+  checkAutoRobuxMerchant,
   createAutoRobuxTestSale,
   deleteAutoRobuxKey,
+  deleteAutoRobuxMerchant,
   fetchAutoRobuxState,
   forceAutoRobuxOrder,
   greetAutoRobuxOrder,
@@ -13,6 +16,7 @@ import {
   stopPlugin,
   syncAutoRobuxOrder,
   updateAutoRobuxConfig,
+  upsertAutoRobuxMerchant,
 } from "../../api/pluginsApi";
 
 const TABS = [
@@ -77,6 +81,7 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
   const [editRobuxOpen, setEditRobuxOpen] = useState(false);
   const [editOrdRobux, setEditOrdRobux] = useState("");
   const [editProvRobux, setEditProvRobux] = useState("");
+  const [manualOpen, setManualOpen] = useState(false);
 
   // Settings local draft
   const [newKey, setNewKey] = useState("");
@@ -85,6 +90,11 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
   const [ruleKw, setRuleKw] = useState("");
   const [ruleMode, setRuleMode] = useState("after_fee");
   const [ruleOvr, setRuleOvr] = useState("");
+  const [ruleMaxRate, setRuleMaxRate] = useState("");
+  const [mEditId, setMEditId] = useState("");
+  const [mRate, setMRate] = useState("");
+  const [mName, setMName] = useState("");
+  const [mKey, setMKey] = useState("");
 
   // Orders & logs filters
   const [ordersSearch, setOrdersSearch] = useState("");
@@ -323,10 +333,19 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                 <div className="text-xs font-semibold text-white mt-0.5">Поставщик Robux</div>
               </div>
               <div className="border-l border-[#1F1F24] pl-5">
-                <div className="text-[11px] text-zinc-400">API-ключ</div>
-                <div className={`text-xs font-medium mt-0.5 ${state?.config?.has_api_key ? "text-[#22C55E]" : "text-amber-400"}`}>
-                  • {state?.config?.has_api_key ? `Ключ сохранён (${state.config.api_key_masked})` : "Не задан"}
-                </div>
+                <div className="text-[11px] text-zinc-400">API-ключи / Мерчанты</div>
+                {(state?.config?.merchants || []).length > 0 ? (
+                  <div className="text-xs font-medium mt-0.5 text-[#22C55E]">
+                    • Мерчантов: {(state.config.merchants || []).filter((m) => m.enabled).length}/{state.config.merchants.length}
+                    {" "}
+                    (${Number(state.config.merchants[0].rate || 0).toFixed(2)} → $
+                    {Number(state.config.merchants[state.config.merchants.length - 1].rate || 0).toFixed(2)}/1k)
+                  </div>
+                ) : (
+                  <div className={`text-xs font-medium mt-0.5 ${state?.config?.has_api_key ? "text-[#22C55E]" : "text-amber-400"}`}>
+                    • {state?.config?.has_api_key ? `Ключ сохранён (${state.config.api_key_masked})` : "Не задан"}
+                  </div>
+                )}
               </div>
               {rbxMarket.ok && (
                 <div className="border-l border-[#1F1F24] pl-5">
@@ -493,7 +512,13 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                     <div className="grid grid-cols-3 gap-2 pt-3 border-t border-[#1F1F24] text-[11px]">
                       <div>
                         <div className="text-zinc-500">Поставщик</div>
-                        <div className="text-white font-medium">RBXCRATE</div>
+                        <div className="text-white font-medium">
+                          RBXCRATE
+                          {selectedOrder.merchant_rate ? ` · $${Number(selectedOrder.merchant_rate).toFixed(2)}/1k` : ""}
+                        </div>
+                        {selectedOrder.merchant_name && (
+                          <div className="text-[10px] text-zinc-400 truncate">{selectedOrder.merchant_name}</div>
+                        )}
                       </div>
                       <div>
                         <div className="text-zinc-500">Robux</div>
@@ -556,8 +581,15 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                         <button
                           type="button"
                           onClick={async () => {
-                            await forceAutoRobuxOrder(selectedOrder.order_id);
-                            await load(true);
+                            try {
+                              const r = await forceAutoRobuxOrder(selectedOrder.order_id);
+                              await load(true);
+                              if (r?.ok === false) {
+                                window.alert(r?.res || r?.detail || "Не удалось отправить заказ в RBXCRATE");
+                              }
+                            } catch (e) {
+                              window.alert(e?.response?.data?.detail || e?.message || "Ошибка отправки заказа");
+                            }
                           }}
                           className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-[#22C55E] hover:border-[#22C55E]"
                         >
@@ -611,13 +643,50 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                         onClick={() => {
                           setEditOrdRobux(String(selectedOrder.ordered_robux || ""));
                           setEditProvRobux("");
+                          setManualOpen(false);
                           setEditRobuxOpen((v) => !v);
                         }}
                         className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-purple-300 hover:border-purple-400"
                       >
                         ✏️ Изменить R$
                       </button>
+                      {selectedOrder.state !== "completed" && selectedOrder.state !== "cancelled" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditRobuxOpen(false);
+                            setManualOpen((v) => !v);
+                          }}
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition ${
+                            manualOpen
+                              ? "bg-[#22C55E] border-[#22C55E] text-black"
+                              : "bg-[#121C15] border-[#22C55E]/40 text-[#22C55E] hover:border-[#22C55E]"
+                          }`}
+                        >
+                          📝 Ввести данные и выдать
+                        </button>
+                      )}
                     </div>
+                    {manualOpen && (
+                      <ManualRobuxDeliverForm
+                        order={selectedOrder}
+                        autoOrder={selectedOrder}
+                        autoCfg={state?.config}
+                        onCancel={() => setManualOpen(false)}
+                        onSuccess={async (res) => {
+                          if (res?.state) setState(res.state);
+                          else await load(true);
+                          setManualOpen(false);
+                          const rateTxt = res?.merchant_rate ? ` ($${Number(res.merchant_rate).toFixed(2)}/1k)` : "";
+                          setNotice(
+                            res?.notified
+                              ? `Заказ #${selectedOrder.order_id} в очереди RBXCRATE${rateTxt}. Покупатель оповещён в чате.`
+                              : `Заказ #${selectedOrder.order_id} в очереди RBXCRATE${rateTxt}.`
+                          );
+                          setTimeout(() => setNotice(""), 4000);
+                        }}
+                      />
+                    )}
                     {editRobuxOpen && (
                       <div className="bg-[#0B0B0D] border border-[#27272A] rounded-xl p-3 space-y-2.5">
                         <div className="text-[11px] font-medium text-zinc-300">
@@ -720,58 +789,218 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
       {/* TAB 2: SETTINGS */}
       {tab === "settings" && cfgDraft && (
         <div className="space-y-4">
-          {/* RBXCRATE Key Card */}
-          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
-            <div>
-              <h3 className="text-sm font-semibold text-white">🔑 RBXCRATE</h3>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Один Merchant API-ключ для всех аккаунтов FunPay. Проверка покажет баланс, доступные курсы и сток.
-              </p>
-            </div>
-            <div className="text-xs text-[#22C55E]">
-              {cfgDraft.has_api_key ? `Ключ сохранён (${cfgDraft.api_key_masked})` : "Ключ не задан"}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <input
-                type="password"
-                value={newKey}
-                onChange={(e) => setNewKey(e.target.value)}
-                placeholder="Введите новый API-ключ RBXCRATE для замены"
-                className="flex-1 min-w-[240px] bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2 text-xs text-white outline-none"
-              />
-              <button
-                type="button"
-                disabled={busy || !newKey.trim()}
-                onClick={async () => {
-                  await saveCfg({ api_key: newKey.trim() }, "API-ключ сохранён");
-                  setNewKey("");
-                }}
-                className="px-3.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs font-medium text-white hover:border-[#22C55E]/50"
-              >
-                🔑 Сохранить ключ
-              </button>
+          {/* RBXCRATE Multi-Merchant Ladder */}
+          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white">📊 Мерчанты RBXCRATE (лесенка курсов)</h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Привяжите ключи мерчантов и укажите их курс ($/1k). При выдаче бот начнёт с самого дешёвого и пойдёт вверх, пока не выкупит заказ.
+                </p>
+              </div>
               <button
                 type="button"
                 disabled={busy}
                 onClick={checkRbx}
                 className="px-3.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs font-medium text-white hover:border-[#22C55E]/50"
               >
-                🔄 Проверить подключение
+                🔄 Проверить всё
               </button>
             </div>
-            {cfgDraft.has_api_key && (
-              <button
-                type="button"
-                onClick={async () => {
-                  const next = await deleteAutoRobuxKey();
-                  setState(next);
-                  setCfgDraft(next.config);
-                }}
-                className="text-xs text-zinc-400 hover:text-red-400"
-              >
-                🗑 Удалить сохранённый ключ
-              </button>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+              <input
+                type="text"
+                inputMode="decimal"
+                value={mRate}
+                onChange={(e) => setMRate(e.target.value)}
+                placeholder="Курс $ (напр. 2.8)"
+                className="md:col-span-2 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 text-xs text-white outline-none"
+              />
+              <input
+                type="text"
+                value={mName}
+                onChange={(e) => setMName(e.target.value)}
+                placeholder="Название (необяз.)"
+                className="md:col-span-3 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 text-xs text-white outline-none"
+              />
+              <input
+                type="password"
+                value={mKey}
+                onChange={(e) => setMKey(e.target.value)}
+                placeholder={mEditId ? "Новый API-ключ (пусто = оставить текущий)" : "API-ключ мерчанта RBXCRATE"}
+                className="md:col-span-5 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 text-xs text-white outline-none"
+              />
+              <div className="md:col-span-2 flex gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy || !mRate.trim() || (!mEditId && !mKey.trim())}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await upsertAutoRobuxMerchant({
+                        id: mEditId || undefined,
+                        name: mName.trim(),
+                        rate: mRate.replace(",", ".").trim(),
+                        api_key: mKey.trim() || undefined,
+                        enabled: true,
+                      });
+                      setState(res.state);
+                      setCfgDraft(res.state.config);
+                      setMEditId("");
+                      setMRate("");
+                      setMName("");
+                      setMKey("");
+                      setNotice(
+                        res.check?.ok
+                          ? `Мерчант сохранён (баланс $${Number(res.check.balance || 0).toFixed(2)})`
+                          : "Мерчант сохранён"
+                      );
+                      setTimeout(() => setNotice(""), 2500);
+                    } catch (e) {
+                      setNotice(e?.response?.data?.detail || e.message || "Ошибка сохранения мерчанта");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="flex-1 px-3 py-2 rounded-xl bg-[#22C55E] text-black text-xs font-semibold hover:brightness-110 disabled:opacity-40"
+                >
+                  {mEditId ? "💾 Сохранить" : "+ Добавить"}
+                </button>
+                {mEditId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMEditId("");
+                      setMRate("");
+                      setMName("");
+                      setMKey("");
+                    }}
+                    className="px-2.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {(cfgDraft.merchants || []).length > 0 ? (
+              <div className="space-y-2">
+                {(cfgDraft.merchants || []).map((m, idx) => {
+                  const st = rbxMarket.merchants_status?.[m.id];
+                  return (
+                    <div
+                      key={m.id}
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
+                        m.enabled ? "bg-[#0C0C0E] border-[#1F1F24]" : "bg-[#09090B] border-[#18181B] opacity-60"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                        <span className="px-1.5 py-0.5 rounded bg-[#18181B] text-[10px] font-mono text-zinc-400">
+                          #{idx + 1}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-lg bg-[#22C55E]/15 text-[#22C55E] font-semibold">
+                          ${Number(m.rate || 0).toFixed(2)}/1k
+                        </span>
+                        <span className="font-medium text-white">{m.name}</span>
+                        <span className="text-[11px] font-mono text-zinc-500">{m.api_key_masked}</span>
+                        {st && (
+                          <span
+                            className={`text-[11px] ${st.ok ? "text-[#22C55E]" : "text-red-400"}`}
+                            title={st.err || ""}
+                          >
+                            {st.ok ? `· $${Number(st.balance || 0).toFixed(2)}` : `· Ошибка: ${st.err}`}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          title="Проверить ключ мерчанта"
+                          onClick={async () => {
+                            setBusy(true);
+                            try {
+                              const res = await checkAutoRobuxMerchant(m.id);
+                              setState(res.state);
+                              setCfgDraft(res.state.config);
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:border-[#22C55E]/50"
+                        >
+                          🔄
+                        </button>
+                        <button
+                          type="button"
+                          title="Редактировать курс / ключ"
+                          onClick={() => {
+                            setMEditId(m.id);
+                            setMRate(String(m.rate));
+                            setMName(m.name || "");
+                            setMKey("");
+                          }}
+                          className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:border-[#22C55E]/50"
+                        >
+                          ✏️
+                        </button>
+                        <ToggleSwitch
+                          checked={Boolean(m.enabled)}
+                          onChange={async (v) => {
+                            const res = await upsertAutoRobuxMerchant({
+                              id: m.id,
+                              name: m.name,
+                              rate: m.rate,
+                              enabled: v,
+                            });
+                            setState(res.state);
+                            setCfgDraft(res.state.config);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          title="Удалить мерчанта"
+                          onClick={async () => {
+                            const next = await deleteAutoRobuxMerchant(m.id);
+                            setState(next);
+                            setCfgDraft(next.config);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-400 hover:text-red-400"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-[11px] text-zinc-500 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
+                Мерчанты ещё не добавлены — пока используется один основной ключ ниже. Добавьте 2–9 ключей (напр. 2.8, 3.0, 3.2 ...), чтобы автоматически выкупать с самого выгодного курса.
+              </div>
             )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1F1F24]">
+              <div className="text-[11px] text-zinc-400">
+                Глобальный потолок курса ($/1k, 0 = пробовать всех включённых мерчантов):
+              </div>
+              <div className="flex items-center gap-2">
+                <NumberInput
+                  step="0.1"
+                  value={cfgDraft.max_rate_usd ?? 0}
+                  onChange={(val) => setCfgDraft({ ...cfgDraft, max_rate_usd: val })}
+                  className="w-24 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-1.5 text-xs text-white outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => saveCfg({ max_rate_usd: Number(cfgDraft.max_rate_usd || 0) })}
+                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white"
+                >
+                  Сохранить потолок
+                </button>
+              </div>
+            </div>
+
             {rbxMarket.ok && rbxMarket.tiers?.length > 0 && (
               <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 text-xs space-y-1">
                 <div className="text-zinc-300 font-medium">
@@ -779,7 +1008,7 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                   Общий сток: {Number(rbxMarket.stock?.robuxAvailable || 0).toLocaleString()} R$
                 </div>
                 <div className="flex flex-wrap gap-2 pt-1">
-                  {rbxMarket.tiers.slice(0, 6).map((t, i) => (
+                  {rbxMarket.tiers.slice(0, 8).map((t, i) => (
                     <span key={i} className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300">
                       ${Number(t.rate).toFixed(2)}/1k · {Number(t.totalRobuxAmount).toLocaleString()} R$
                     </span>
@@ -787,6 +1016,48 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                 </div>
               </div>
             )}
+
+            {/* Legacy / fallback single API key */}
+            <details className="pt-1 border-t border-[#1F1F24]" open={(cfgDraft.merchants || []).length === 0}>
+              <summary className="text-xs text-zinc-400 cursor-pointer hover:text-zinc-200 py-1">
+                🔑 Резервный одиночный ключ RBXCRATE ({cfgDraft.has_api_key ? `сохранён ${cfgDraft.api_key_masked}` : "не задан"})
+              </summary>
+              <div className="pt-2 space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="password"
+                    value={newKey}
+                    onChange={(e) => setNewKey(e.target.value)}
+                    placeholder="Введите API-ключ RBXCRATE (если не используете список мерчантов)"
+                    className="flex-1 min-w-[240px] bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2 text-xs text-white outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !newKey.trim()}
+                    onClick={async () => {
+                      await saveCfg({ api_key: newKey.trim() }, "API-ключ сохранён");
+                      setNewKey("");
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs font-medium text-white hover:border-[#22C55E]/50"
+                  >
+                    🔑 Сохранить ключ
+                  </button>
+                </div>
+                {cfgDraft.has_api_key && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = await deleteAutoRobuxKey();
+                      setState(next);
+                      setCfgDraft(next.config);
+                    }}
+                    className="text-xs text-zinc-400 hover:text-red-400"
+                  >
+                    🗑 Удалить резервный ключ
+                  </button>
+                )}
+              </div>
+            </details>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -940,16 +1211,32 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                   placeholder="Фикс R$"
                   className="w-24 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-2.5 py-1.5 text-xs text-white outline-none"
                 />
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={ruleMaxRate}
+                  onChange={(e) => setRuleMaxRate(e.target.value)}
+                  placeholder="Макс. $"
+                  className="w-20 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-2.5 py-1.5 text-xs text-white outline-none"
+                />
                 <button
                   type="button"
                   onClick={() => {
                     if (!ruleKw.trim()) return;
+                    const maxR = Number(String(ruleMaxRate || "0").replace(",", ".")) || 0;
                     const nextRules = [
                       ...(cfgDraft.lot_rules || []),
-                      { keyword: ruleKw.trim(), mode: ruleMode, percent: Number(cfgDraft.calc_percent || 0), robux_override: Number(ruleOvr || 0) },
+                      {
+                        keyword: ruleKw.trim(),
+                        mode: ruleMode,
+                        percent: Number(cfgDraft.calc_percent || 0),
+                        robux_override: Number(ruleOvr || 0),
+                        max_rate: maxR,
+                      },
                     ];
                     setRuleKw("");
                     setRuleOvr("");
+                    setRuleMaxRate("");
                     saveCfg({ lot_rules: nextRules });
                   }}
                   className="px-3 py-1.5 rounded-xl bg-white text-black text-xs font-semibold"
@@ -962,6 +1249,7 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                   <div key={i} className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 text-xs">
                     <span className="text-zinc-200">
                       <code>{r.keyword}</code> → <b>{r.mode}</b> {r.robux_override ? `(${r.robux_override} R$)` : ""}
+                      {r.max_rate ? ` · до $${Number(r.max_rate).toFixed(2)}/1k` : ""}
                     </span>
                     <button
                       type="button"
@@ -1128,6 +1416,21 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                     </td>
                     <td className="py-3 pr-3 text-zinc-400">{o.updated_label || "—"}</td>
                     <td className="py-3 text-right space-x-1.5">
+                      {o.state !== "completed" && o.state !== "cancelled" && (
+                        <button
+                          type="button"
+                          title="Ввести данные вручную и выдать"
+                          onClick={() => {
+                            setSelectedOid(o.order_id);
+                            setEditRobuxOpen(false);
+                            setManualOpen(true);
+                            setTab("overview");
+                          }}
+                          className="px-2 py-1 rounded-lg bg-[#121C15] border border-[#22C55E]/40 text-[#22C55E] hover:border-[#22C55E]"
+                        >
+                          📝
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={async () => {
@@ -1219,15 +1522,15 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
             <h3 className="text-sm font-bold text-white">🚀 Быстрый старт (4 шага)</h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
               <div className="bg-[#18181B] border border-[#27272A] rounded-xl p-3.5 space-y-1">
-                <div className="font-semibold text-[#22C55E]">1. Подключите RBXCRATE API</div>
+                <div className="font-semibold text-[#22C55E]">1. Подключите мерчантов RBXCRATE</div>
                 <p className="text-zinc-400">
-                  Перейдите во вкладку <b className="text-zinc-200">Настройки</b>, вставьте ваш API-ключ от RBXCRATE и нажмите <b className="text-zinc-200">Проверить и сохранить</b>. Убедитесь, что отображается баланс и курс.
+                  Перейдите во вкладку <b className="text-zinc-200">Настройки → 📊 Мерчанты RBXCRATE</b>, добавьте один основной ключ или несколько мерчантов с разными курсами (<code className="text-zinc-300">2.8, 3.0, 3.2 ...</code>) и нажмите <b className="text-zinc-200">🔄 Проверить всё</b>.
                 </p>
               </div>
               <div className="bg-[#18181B] border border-[#27272A] rounded-xl p-3.5 space-y-1">
-                <div className="font-semibold text-[#22C55E]">2. Настройте курс и комиссию</div>
+                <div className="font-semibold text-[#22C55E]">2. Настройте расчёт и потолок курса</div>
                 <p className="text-zinc-400">
-                  Задайте максимальный курс ($ за 1000 Robux), режим выдачи (Быстрая / Предзаказ) и укажите, кто покрывает комиссию Roblox 30% (вы или покупатель).
+                  Укажите, кто покрывает комиссию Roblox 30% (вы или покупатель), включите при необходимости <b className="text-zinc-200">Предзаказ</b> и задайте общий или по-лотовый потолок курса ($/1k).
                 </p>
               </div>
               <div className="bg-[#18181B] border border-[#27272A] rounded-xl p-3.5 space-y-1">
@@ -1241,6 +1544,33 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                 <p className="text-zinc-400">
                   Нажмите <b className="text-zinc-200">✏️ Пробная продажа</b>, чтобы протестировать весь сценарий диалога, поиск Game Pass и расчёт суммы без реальной оплаты.
                 </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Multi-merchant Guide Card */}
+          <div className="bg-[#111114] border border-[#22C55E]/30 rounded-2xl p-5 space-y-3 text-xs">
+            <h3 className="text-sm font-bold text-white">📊 Мульти-мерчант RBXCRATE (лесенка курсов): для чего и как</h3>
+            <div className="space-y-2 text-zinc-300 leading-relaxed">
+              <p className="text-zinc-400">
+                <b className="text-white">Зачем это нужно:</b> по самым низким курсам на RBXCRATE (например, <code className="text-[#22C55E]">$2.80</code> или <code className="text-[#22C55E]">$3.00</code> за 1k) часто лежит мало робуксов — крупный заказ не сможет там выкупиться. А если держать один ключ сразу на <code className="text-zinc-200">$3.60</code>, вы теряете прибыль, когда в моменте есть более дешёвый сток. Лесенка мерчантов автоматически выкупает каждый заказ <b className="text-white">по минимальному доступному курсу</b>.
+              </p>
+              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
+                <div className="font-semibold text-[#22C55E]">Как настроить за 3 шага:</div>
+                <ol className="list-decimal list-inside space-y-1 text-zinc-300">
+                  <li>В личном кабинете <b>RBXCRATE</b> создайте несколько мерчантов под разные максимальные курсы — например: <code className="text-zinc-200">2.8, 3.0, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8</code>.</li>
+                  <li>В приложении во вкладке <b className="text-white">Настройки → 📊 Мерчанты RBXCRATE</b> добавьте каждый API-ключ и укажите его курс (<code className="text-zinc-200">$/1k</code>). Бот сам отсортирует их от дешёвого к дорогому (<code className="text-zinc-200">#1, #2, #3...</code>).</li>
+                  <li>При необходимости ограничьте верхнюю границу: глобально в поле <b className="text-white">Глобальный потолок курса</b> или точечно для отдельных лотов в блоке <b className="text-white">📌 Правила для разных лотов</b> (поле <code className="text-zinc-200">Макс. $</code>).</li>
+                </ol>
+              </div>
+              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
+                <div className="font-semibold text-white">Как бот выкупает заказ (пример с курсами 2.8 → 3.0 → 3.2):</div>
+                <ul className="list-disc list-inside space-y-1 text-zinc-400">
+                  <li>Бот пробует мгновенный выкуп через самого дешёвого мерчанта <code className="text-zinc-200">$2.80</code>. Если робуксов по 2.8 мало или курс не подходит — не зависает в очереди, а сразу переходит к <code className="text-zinc-200">$3.00</code>, затем к <code className="text-zinc-200">$3.20</code>.</li>
+                  <li>Как только один из мерчантов выкупает заказ — лесенка останавливается, а в заказе сохраняется курс и ключ именно этого мерчанта (для дальнейшей сверки статуса и отмены).</li>
+                  <li>Если проблема на стороне покупателя (не найден GamePass, включён Regional Pricing, неверный ник) — перебор останавливается на первом шаге и покупателю сразу уходит подсказка.</li>
+                  <li>Если мгновенного стока нет ни у одного из мерчантов, при включённой опции <b className="text-zinc-200">Предзаказ (isPreOrder)</b> заказ ставится в очередь через старшего разрешённого мерчанта.</li>
+                </ul>
               </div>
             </div>
           </div>
@@ -1260,8 +1590,9 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
 
             <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-2.5 text-xs">
               <h3 className="text-sm font-bold text-white">💬 Команды и переменные</h3>
-              <p className="text-zinc-400">Доступные команды в чате для покупателей:</p>
+              <p className="text-zinc-400">Доступные команды в чате для покупателей (распознаются даже с пробелами после <code className="text-zinc-300">!</code>):</p>
               <ul className="space-y-1 text-zinc-300">
+                <li><code className="text-[#22C55E]">!выдать</code> / <code className="text-[#22C55E]">!старт</code> — запускает выдачу или показывает текущий шаг</li>
                 <li><code className="text-[#22C55E]">!гайд</code> — отправляет пошаговую инструкцию, как создать Game Pass</li>
                 <li><code className="text-[#22C55E]">!режим</code> — показывает текущий режим выдачи и комиссию</li>
               </ul>

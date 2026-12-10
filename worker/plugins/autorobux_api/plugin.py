@@ -150,6 +150,7 @@ DEFAULT_CONFIG = {
     "enabled": False,
     "require_start_command": True,
     "api_key": "",
+    "merchants": [],  # [{"id": str, "name": str, "rate": float, "api_key": str, "enabled": bool}]
     "delivery_method": "gamepass",
     "is_pre_order": True,
     "check_ownership": False,
@@ -190,13 +191,21 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self.config: dict[str, Any] = {}
         self.orders: dict[str, dict[str, Any]] = {}
         self.logs: list[dict[str, Any]] = []
-        self._market_cache: dict[str, Any] = {"ts": 0.0, "ok": False, "balance": None, "tiers": [], "stock": {}}
+        self._market_cache: dict[str, Any] = {
+            "ts": 0.0,
+            "ok": False,
+            "balance": None,
+            "tiers": [],
+            "stock": {},
+            "merchants_status": {},
+        }
         self._poll_task: asyncio.Task[None] | None = None
         self._account_auth: dict[str, str] = {}
         self._greet_attempt: dict[str, float] = {}
         self._greet_count: dict[str, int] = {}
         self._resume_task: asyncio.Task[None] | None = None
         self._resume_checked: dict[str, float] = {}
+        self._recent_cmd_ts: dict[tuple[int, str], float] = {}
         self._load_all()
 
     def _load_json(self, path: Path, default: Any) -> Any:
@@ -267,6 +276,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self.config["enabled"] = True
         self._save_json(CONFIG_PATH, self.config)
         self._add_log("Плагин запущен")
+        wt = getattr(self, "_watch_task", None)
+        if wt and not wt.done():
+            wt.cancel()
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._poll_loop())
         if self._resume_task is None or self._resume_task.done():
@@ -283,11 +295,36 @@ class AutoRobuxAPIPlugin(BasePlugin):
             self._resume_task.cancel()
         await self.log("AutoRobux API остановлен")
 
+    def _ensure_processing_watcher(self) -> None:
+        """Запускает лёгкий фоновый поллер для ручных заказов, даже если автоответчик выключен."""
+        if self._poll_task and not self._poll_task.done():
+            return
+        wt = getattr(self, "_watch_task", None)
+        if wt and not wt.done():
+            return
+        self._watch_task = asyncio.create_task(self._watch_processing_loop())
+
+    async def _watch_processing_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(max(10, int(self.config.get("poll_interval") or 20)))
+                if self._poll_task and not self._poll_task.done():
+                    break
+                processing_ids = [oid for oid, r in list(self.orders.items()) if r.get("state") == "processing"]
+                if not processing_ids or not self._has_any_api_key():
+                    break
+                for oid in processing_ids:
+                    await self.sync_order(oid)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._add_log(f"Ошибка фоновой сверки ручного заказа: {exc}", "ERROR")
+
     async def _poll_loop(self) -> None:
         while self.config.get("enabled"):
             try:
                 await asyncio.sleep(max(10, int(self.config.get("poll_interval") or 20)))
-                if not self.config.get("api_key"):
+                if not self._has_any_api_key():
                     continue
                 for oid, rec in list(self.orders.items()):
                     if rec.get("state") == "processing":
@@ -310,8 +347,89 @@ class AutoRobuxAPIPlugin(BasePlugin):
             except Exception as exc:
                 self._add_log(f"Ошибка автовосстановления заказов: {exc}", "ERROR")
 
-    async def _rbx_request(self, method: str, path: str, payload: dict | None = None) -> tuple[bool, Any]:
-        key = str(self.config.get("api_key") or "").strip()
+    def _get_merchants_ladder(
+        self, max_rate: float | None = None, enabled_only: bool = True
+    ) -> list[dict[str, Any]]:
+        """Возвращает список мерчантов по возрастанию курса (или fallback на legacy api_key)."""
+        raw_list = self.config.get("merchants") or []
+        result: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("api_key") or "").strip()
+            if not key:
+                continue
+            en = bool(item.get("enabled", True))
+            if enabled_only and not en:
+                continue
+            try:
+                rate = float(str(item.get("rate") or 0).replace(",", "."))
+            except Exception:
+                rate = 0.0
+            if max_rate is not None and max_rate > 0 and rate > max_rate + 1e-6:
+                continue
+            mid = str(item.get("id") or f"m_{idx + 1}")
+            name = str(item.get("name") or f"Мерчант ${rate:.2f}").strip()
+            result.append({
+                "id": mid,
+                "name": name,
+                "rate": rate,
+                "api_key": key,
+                "enabled": en,
+            })
+        if result:
+            return sorted(result, key=lambda x: float(x.get("rate") or 0.0))
+        if raw_list:
+            # Список мерчантов задан, но ни один включённый не подошёл (например, из-за потолка max_rate)
+            return []
+        legacy_key = str(self.config.get("api_key") or "").strip()
+        if legacy_key:
+            return [{"id": "default", "name": "Основной ключ", "rate": 0.0, "api_key": legacy_key, "enabled": True}]
+        return []
+
+    def _has_any_api_key(self) -> bool:
+        if str(self.config.get("api_key") or "").strip():
+            return True
+        return any(
+            isinstance(m, dict) and str(m.get("api_key") or "").strip()
+            for m in (self.config.get("merchants") or [])
+        )
+
+    def _primary_api_key(self) -> str:
+        ladder = self._get_merchants_ladder(enabled_only=True)
+        if ladder:
+            return str(ladder[0]["api_key"])
+        all_m = self._get_merchants_ladder(enabled_only=False)
+        if all_m:
+            return str(all_m[0]["api_key"])
+        return str(self.config.get("api_key") or "").strip()
+
+    def _resolve_order_api_key(self, rec: dict[str, Any] | None) -> str:
+        if rec and rec.get("merchant_id"):
+            mid = str(rec["merchant_id"])
+            for m in self.config.get("merchants") or []:
+                if isinstance(m, dict) and str(m.get("id") or "") == mid:
+                    k = str(m.get("api_key") or "").strip()
+                    if k:
+                        return k
+        return self._primary_api_key()
+
+    @staticmethod
+    def _is_buyer_error(err_text: str) -> bool:
+        """Отличает ошибки покупателя (пасс/ник/регион) от нехватки стока/лимита курса мерчанта."""
+        low = (err_text or "").lower()
+        if any(w in low for w in ("stock", "offer", "preorder", "pre-order", "enough robux", "max rate", "maxrate")):
+            return False
+        if any(w in low for w in ("regional", "owner", "gamepass", "game pass", "place not found", "user not found")):
+            return True
+        if "rate" in low or "limit" in low or "balance" in low or "insufficient" in low:
+            return False
+        return "not found" in low
+
+    async def _rbx_request(
+        self, method: str, path: str, payload: dict | None = None, api_key: str | None = None
+    ) -> tuple[bool, Any]:
+        key = (api_key if api_key is not None else self._primary_api_key()).strip()
         if not key:
             return False, "API-ключ RBXCRATE не задан"
         headers = {"api-key": key, "Content-Type": "application/json"}
@@ -329,25 +447,69 @@ class AutoRobuxAPIPlugin(BasePlugin):
         except Exception as exc:
             return False, str(exc)
 
+    async def check_merchant_balance(self, merchant_id: str) -> dict[str, Any]:
+        """Проверяет баланс конкретного мерчанта и обновляет кэш статусов."""
+        target = None
+        for m in self.config.get("merchants") or []:
+            if isinstance(m, dict) and str(m.get("id") or "") == str(merchant_id):
+                target = m
+                break
+        if not target or not str(target.get("api_key") or "").strip():
+            return {"ok": False, "balance": None, "err": "Ключ мерчанта не найден"}
+        ok_b, bal = await self._rbx_request("GET", "/api/shared/balance", api_key=str(target["api_key"]))
+        bal_val = bal.get("balance") if ok_b and isinstance(bal, dict) else None
+        status = {
+            "ok": bool(ok_b),
+            "balance": bal_val,
+            "err": "" if ok_b else str(bal),
+        }
+        ms = dict(self._market_cache.get("merchants_status") or {})
+        ms[str(merchant_id)] = status
+        self._market_cache["merchants_status"] = ms
+        return status
+
     async def fetch_rbx_market(self, force: bool = False) -> dict[str, Any]:
-        key = str(self.config.get("api_key") or "").strip()
+        key = self._primary_api_key()
         if not key:
-            return {"ok": False, "err": "API-ключ не задан", "balance": None, "tiers": [], "stock": {}}
+            return {"ok": False, "err": "API-ключ не задан", "balance": None, "tiers": [], "stock": {}, "merchants_status": {}}
         now = time.time()
         if not force and (now - float(self._market_cache.get("ts") or 0)) < 15 and self._market_cache.get("ok"):
             return self._market_cache
-        ok_b, bal = await self._rbx_request("GET", "/api/shared/balance")
-        ok_d, dstk = await self._rbx_request("GET", "/api/orders/detailed-stock")
-        ok_s, stk = await self._rbx_request("GET", "/api/orders/stock")
+        ok_b, bal = await self._rbx_request("GET", "/api/shared/balance", api_key=key)
+        ok_d, dstk = await self._rbx_request("GET", "/api/orders/detailed-stock", api_key=key)
+        ok_s, stk = await self._rbx_request("GET", "/api/orders/stock", api_key=key)
         if not ok_b and not ok_d and not ok_s:
-            return {"ok": False, "err": str(bal or dstk or stk), "balance": None, "tiers": [], "stock": {}}
+            return {"ok": False, "err": str(bal or dstk or stk), "balance": None, "tiers": [], "stock": {}, "merchants_status": {}}
         bal_val = bal.get("balance") if ok_b and isinstance(bal, dict) else None
         tiers = sorted(
             [x for x in dstk if isinstance(x, dict) and x.get("rate") is not None],
             key=lambda x: float(x.get("rate") or 0),
         ) if ok_d and isinstance(dstk, list) else []
         stk_val = stk if ok_s and isinstance(stk, dict) else {}
-        self._market_cache = {"ts": now, "ok": True, "balance": bal_val, "tiers": tiers, "stock": stk_val, "err": ""}
+
+        ms = dict(self._market_cache.get("merchants_status") or {})
+        merchants_raw = [m for m in (self.config.get("merchants") or []) if isinstance(m, dict) and m.get("api_key")]
+        if force and merchants_raw:
+            async def _chk(m_item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                mid = str(m_item.get("id") or "")
+                ok_m, bal_m = await self._rbx_request("GET", "/api/shared/balance", api_key=str(m_item["api_key"]))
+                b_val = bal_m.get("balance") if ok_m and isinstance(bal_m, dict) else None
+                return mid, {"ok": bool(ok_m), "balance": b_val, "err": "" if ok_m else str(bal_m)}
+
+            checked = await asyncio.gather(*[_chk(m) for m in merchants_raw], return_exceptions=True)
+            for item in checked:
+                if isinstance(item, tuple):
+                    ms[item[0]] = item[1]
+
+        self._market_cache = {
+            "ts": now,
+            "ok": True,
+            "balance": bal_val,
+            "tiers": tiers,
+            "stock": stk_val,
+            "merchants_status": ms,
+            "err": "",
+        }
         min_bal = float(self.config.get("min_balance_usd") or 4.0)
         if (
             bal_val is not None
@@ -399,6 +561,26 @@ class AutoRobuxAPIPlugin(BasePlugin):
         safe_cfg["has_api_key"] = bool(raw_key)
         safe_cfg["api_key_masked"] = f"***{raw_key[-4:]}" if len(raw_key) >= 4 else ""
         safe_cfg["api_key"] = ""
+        safe_merchants = []
+        for idx, m in enumerate(self.config.get("merchants") or []):
+            if not isinstance(m, dict):
+                continue
+            mk = str(m.get("api_key") or "").strip()
+            try:
+                mrate = float(str(m.get("rate") or 0).replace(",", "."))
+            except Exception:
+                mrate = 0.0
+            safe_merchants.append({
+                "id": str(m.get("id") or f"m_{idx + 1}"),
+                "name": str(m.get("name") or f"Мерчант ${mrate:.2f}"),
+                "rate": mrate,
+                "enabled": bool(m.get("enabled", True)),
+                "has_api_key": bool(mk),
+                "api_key_masked": f"***{mk[-4:]}" if len(mk) >= 4 else ("***" if mk else ""),
+            })
+        safe_merchants.sort(key=lambda x: float(x.get("rate") or 0.0))
+        safe_cfg["merchants"] = safe_merchants
+        safe_cfg["has_any_key"] = self._has_any_api_key()
         return {
             "config": safe_cfg,
             "orders": orders_list,
@@ -425,6 +607,38 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 if isinstance(v, str) and v.strip():
                     self.config["api_key"] = v.strip()
                 continue
+            if k == "merchants":
+                # Обновление списка мерчантов через config сохраняет уже привязанные api_key по id
+                if isinstance(v, list):
+                    prev_by_id = {
+                        str(m.get("id") or ""): m
+                        for m in (self.config.get("merchants") or [])
+                        if isinstance(m, dict)
+                    }
+                    merged: list[dict[str, Any]] = []
+                    for idx, item in enumerate(v):
+                        if not isinstance(item, dict):
+                            continue
+                        mid = str(item.get("id") or f"m_{int(time.time() * 1000)}_{idx}")
+                        new_k = str(item.get("api_key") or "").strip()
+                        old_k = str((prev_by_id.get(mid) or {}).get("api_key") or "").strip()
+                        eff_k = new_k or old_k
+                        if not eff_k:
+                            continue
+                        try:
+                            mrate = round(float(str(item.get("rate") or 0).replace(",", ".")), 4)
+                        except Exception:
+                            mrate = 0.0
+                        merged.append({
+                            "id": mid,
+                            "name": str(item.get("name") or f"Мерчант ${mrate:.2f}").strip(),
+                            "rate": mrate,
+                            "api_key": eff_k,
+                            "enabled": bool(item.get("enabled", True)),
+                        })
+                    merged.sort(key=lambda x: float(x.get("rate") or 0.0))
+                    self.config["merchants"] = merged
+                continue
             if k == "templates" and isinstance(v, dict):
                 self.config["templates"].update(v)
                 continue
@@ -436,16 +650,88 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
     def delete_key(self) -> dict[str, Any]:
         self.config["api_key"] = ""
-        self._market_cache = {"ts": 0.0, "ok": False, "balance": None, "tiers": [], "stock": {}}
+        self._market_cache = {
+            "ts": 0.0,
+            "ok": False,
+            "balance": None,
+            "tiers": [],
+            "stock": {},
+            "merchants_status": {},
+        }
         self._save_json(CONFIG_PATH, self.config)
         self._add_log("API-ключ RBXCRATE удалён", "WARN")
+        return self.get_state()
+
+    def upsert_merchant(self, data: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Добавляет или обновляет мерчанта (курс $/1k + ключ + вкл/выкл)."""
+        merchants = [dict(m) for m in (self.config.get("merchants") or []) if isinstance(m, dict)]
+        mid = str(data.get("id") or "").strip()
+        try:
+            rate = round(float(str(data.get("rate") or 0).replace(",", ".")), 4)
+        except Exception:
+            rate = 0.0
+        if rate <= 0:
+            raise ValueError("Укажите корректный курс мерчанта (> 0)")
+        new_key = str(data.get("api_key") or "").strip()
+        enabled = bool(data.get("enabled", True))
+        name = str(data.get("name") or "").strip() or f"Мерчант ${rate:.2f}"
+
+        existing = next((m for m in merchants if str(m.get("id") or "") == mid), None) if mid else None
+        if existing:
+            existing["name"] = name
+            existing["rate"] = rate
+            existing["enabled"] = enabled
+            if new_key:
+                existing["api_key"] = new_key
+            target_id = str(existing["id"])
+        else:
+            if not new_key:
+                raise ValueError("Укажите API-ключ нового мерчанта")
+            target_id = mid or f"m_{int(time.time() * 1000)}_{len(merchants) + 1}"
+            merchants.append({
+                "id": target_id,
+                "name": name,
+                "rate": rate,
+                "api_key": new_key,
+                "enabled": enabled,
+            })
+        merchants.sort(key=lambda x: float(x.get("rate") or 0.0))
+        self.config["merchants"] = merchants
+        self._save_json(CONFIG_PATH, self.config)
+        self._add_log(f"Мерчант «{name}» (${rate:.2f}/1k) сохранён")
+        return self.get_state(), target_id
+
+    def delete_merchant(self, merchant_id: str) -> dict[str, Any]:
+        merchants = [
+            m for m in (self.config.get("merchants") or [])
+            if isinstance(m, dict) and str(m.get("id") or "") != str(merchant_id)
+        ]
+        self.config["merchants"] = merchants
+        ms = dict(self._market_cache.get("merchants_status") or {})
+        ms.pop(str(merchant_id), None)
+        self._market_cache["merchants_status"] = ms
+        self._save_json(CONFIG_PATH, self.config)
+        self._add_log("Мерчант удалён из списка", "WARN")
         return self.get_state()
 
     async def sync_order(self, oid: str) -> dict[str, Any]:
         rec = self.orders.get(oid)
         if not rec:
             return {"ok": False, "detail": "Заказ не найден"}
-        ok, info = await self._rbx_request("POST", "/api/orders/info", {"orderId": f"fp_{oid}"})
+        order_key = self._resolve_order_api_key(rec)
+        ok, info = await self._rbx_request("POST", "/api/orders/info", {"orderId": f"fp_{oid}"}, api_key=order_key)
+        if not ok and not rec.get("merchant_id"):
+            for m in self._get_merchants_ladder(enabled_only=False):
+                if m["api_key"] == order_key:
+                    continue
+                ok2, info2 = await self._rbx_request("POST", "/api/orders/info", {"orderId": f"fp_{oid}"}, api_key=m["api_key"])
+                if ok2:
+                    ok, info = ok2, info2
+                    rec["merchant_id"] = m["id"]
+                    rec["merchant_name"] = m["name"]
+                    rec["merchant_rate"] = m["rate"]
+                    self._save_json(ORDERS_PATH, self.orders)
+                    break
         if ok and isinstance(info, dict):
             st = str(info.get("status", "")).lower()
             if st in ("completed", "done", "success"):
@@ -462,7 +748,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                         if cid:
                             rec["buyer_chat_id"] = cid
                             self._save_json(ORDERS_PATH, self.orders)
-                    if rec.get("buyer_chat_id"):
+                    if rec.get("buyer_chat_id") and rec.get("notify_on_complete", True):
                         await self._send_fp_chat(rec["buyer_chat_id"], self._render_tpl("order_completed", rec))
             elif st in ("cancelled", "failed", "error"):
                 rec["state"] = "cancelled"
@@ -475,34 +761,107 @@ class AutoRobuxAPIPlugin(BasePlugin):
         rec = self.orders.get(oid)
         if not rec:
             return {"ok": False, "detail": "Заказ не найден"}
-        payload = {
+        cap = float(rec.get("max_rate_usd") or 0.0) or float(self.config.get("max_rate_usd") or 0.0)
+        ladder = self._get_merchants_ladder(max_rate=cap if cap > 0 else None, enabled_only=True)
+        if not ladder:
+            msg = (
+                f"Нет включённых мерчантов с курсом ≤ ${cap:.2f}/1k"
+                if (self._has_any_api_key() and cap > 0)
+                else "API-ключ RBXCRATE не задан"
+            )
+            rec["state"] = "await_fix"
+            rec["last_error"] = msg
+            rec["updated_at"] = int(time.time())
+            rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
+            self._save_json(ORDERS_PATH, self.orders)
+            self._add_log(f"Заказ #{oid}: {msg}", "WARN")
+            return {"ok": False, "res": msg, "order": rec}
+
+        base_payload = {
             "orderId": f"fp_{oid}",
             "robloxUsername": rec.get("roblox_username") or "Builderman",
             "robuxAmount": int(rec.get("provider_robux") or 1),
             "placeId": int(rec.get("place_id") or 0),
-            "isPreOrder": bool(self.config.get("is_pre_order", True)),
             "checkOwnership": bool(self.config.get("check_ownership", False)),
         }
-        ok, res = await self._rbx_request("POST", "/api/orders/gamepass", payload)
-        if ok:
+        allow_pre_order = bool(self.config.get("is_pre_order", True))
+        is_multi = len(ladder) > 1 or any(m.get("id") != "default" for m in ladder)
+
+        last_err: Any = "Не удалось оформить заказ"
+        bought_by: dict[str, Any] | None = None
+        buyer_blocked = False
+
+        # Проход 1: перебираем мерчантов от минимального курса вверх с мгновенным выкупом (без предзаказа при лесенке)
+        pass1_preorder = allow_pre_order if not is_multi else False
+        for m in ladder:
+            payload = {**base_payload, "isPreOrder": pass1_preorder}
+            ok, res = await self._rbx_request("POST", "/api/orders/gamepass", payload, api_key=m["api_key"])
+            if ok:
+                bought_by = m
+                break
+            last_err = res
+            err_str = str(res)
+            if self._is_buyer_error(err_str):
+                buyer_blocked = True
+                self._add_log(f"Заказ #{oid}: ошибка данных покупателя ({err_str})", "ERROR")
+                break
+            if is_multi:
+                self._add_log(
+                    f"Заказ #{oid}: мерчант «{m['name']}» (${m['rate']:.2f}/1k) не подошёл ({err_str}) — пробуем выше",
+                    "WARN",
+                )
+
+        # Проход 2: если лесенка не нашла мгновенного стока, при включённом предзаказе ставим очередь на старшего мерчанта
+        if not bought_by and not buyer_blocked and is_multi and allow_pre_order:
+            for m in reversed(ladder):
+                payload = {**base_payload, "isPreOrder": True}
+                ok, res = await self._rbx_request("POST", "/api/orders/gamepass", payload, api_key=m["api_key"])
+                if ok:
+                    bought_by = m
+                    self._add_log(
+                        f"Заказ #{oid}: мгновенного стока нет, поставлен в предзаказ через «{m['name']}» (${m['rate']:.2f}/1k)"
+                    )
+                    break
+                last_err = res
+                if self._is_buyer_error(str(res)):
+                    buyer_blocked = True
+                    break
+
+        if bought_by:
             rec["state"] = "processing"
-            rec["rbx_status"] = "Processing"
+            rec["merchant_id"] = bought_by["id"]
+            rec["merchant_name"] = bought_by["name"]
+            rec["merchant_rate"] = bought_by["rate"]
+            rec["rbx_status"] = (
+                f"Processing (${bought_by['rate']:.2f})" if bought_by.get("rate") else "Processing"
+            )
             rec["last_error"] = ""
-            self._add_log(f"Заказ #{oid} отправлен в RBXCRATE")
+            if not is_multi or bought_by.get("rate", 0) <= 0:
+                self._add_log(f"Заказ #{oid} отправлен в RBXCRATE")
+            else:
+                self._add_log(
+                    f"✅ Заказ #{oid} принят мерчантом «{bought_by['name']}» (курс ${bought_by['rate']:.2f}/1k)"
+                )
+            ok_final = True
+            res_final: Any = bought_by
         else:
             rec["state"] = "await_fix"
-            rec["last_error"] = str(res)
-            self._add_log(f"Заказ #{oid}: {res}", "ERROR")
+            rec["last_error"] = str(last_err)
+            self._add_log(f"Заказ #{oid}: {last_err}", "ERROR")
+            ok_final = False
+            res_final = last_err
+
         rec["updated_at"] = int(time.time())
         rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
         self._save_json(ORDERS_PATH, self.orders)
-        return {"ok": ok, "res": res, "order": rec}
+        return {"ok": ok_final, "res": res_final, "order": rec}
 
     async def cancel_order(self, oid: str) -> dict[str, Any]:
         rec = self.orders.get(oid)
         if not rec:
             return {"ok": False, "detail": "Заказ не найден"}
-        ok, res = await self._rbx_request("POST", "/api/orders/cancel", {"orderId": f"fp_{oid}"})
+        order_key = self._resolve_order_api_key(rec)
+        ok, res = await self._rbx_request("POST", "/api/orders/cancel", {"orderId": f"fp_{oid}"}, api_key=order_key)
         if ok:
             rec["state"] = "cancelled"
             rec["rbx_status"] = "Cancelled"
@@ -533,6 +892,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
         init_rbx = "Ждёт !выдать" if self.config.get("require_start_command", True) else "Ждёт имя Roblox"
         rec["roblox_username"] = ""
         rec["place_id"] = 0
+        rec["merchant_id"] = ""
+        rec["merchant_name"] = ""
+        rec["merchant_rate"] = 0.0
         rec["last_error"] = ""
         rec["paused"] = False
         rec["hint_sent_for_state"] = ""
@@ -567,6 +929,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
         rec["roblox_username"] = ""
         rec["place_id"] = 0
+        rec["merchant_id"] = ""
+        rec["merchant_name"] = ""
+        rec["merchant_rate"] = 0.0
         rec["last_error"] = ""
         rec["paused"] = False
         rec["hint_sent_for_state"] = ""
@@ -589,6 +954,135 @@ class AutoRobuxAPIPlugin(BasePlugin):
         if cid:
             await self._send_fp_chat(cid, self._render_tpl("robux_changed", rec), account)
         return {"ok": True, "notified": bool(cid), "order": rec}
+
+    async def manual_deliver(
+        self,
+        oid: str,
+        roblox_username: str,
+        place_input: str | int,
+        provider_robux: int | None = None,
+        ordered_robux: int | None = None,
+        buyer_username: str = "",
+        buyer_chat_id: int = 0,
+        description: str = "",
+        notify_buyer: bool = True,
+        account: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Ручной ввод ника и Place ID в приложении: запускает выдачу и уведомляет покупателя."""
+        clean_uname = self._extract_username_input(roblox_username) or str(roblox_username or "").strip().lstrip("@")
+        if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", clean_uname):
+            return {
+                "ok": False,
+                "error": "Укажите корректный Roblox username (3–20 латинских букв, цифр или _)",
+            }
+        pid = self._extract_place_id_input(str(place_input or ""))
+        if pid <= 0:
+            return {
+                "ok": False,
+                "error": "Укажите корректный Place ID или ссылку на игру Roblox (не ссылку на GamePass)",
+            }
+
+        if account and account.get("golden_key"):
+            self._account_auth = dict(account)
+
+        rec = self.orders.get(oid)
+        mode = str(self.config.get("calc_mode", "after_fee"))
+        pct = float(self.config.get("calc_percent") or 0.0)
+        max_rate_cap = 0.0
+        desc_low = str(description or "").lower()
+        for rule in self.config.get("lot_rules") or []:
+            kw = str(rule.get("keyword") or "").strip().lower()
+            if kw and kw in desc_low:
+                mode = str(rule.get("mode") or mode)
+                pct = float(rule.get("percent") or pct)
+                try:
+                    mr = float(str(rule.get("max_rate") or 0).replace(",", "."))
+                except Exception:
+                    mr = 0.0
+                if mr > 0:
+                    max_rate_cap = mr
+                break
+
+        if not rec:
+            ord_r = int(ordered_robux or 0) or (self._extract_robux(description) if description else 0)
+            if ord_r <= 0 and provider_robux and int(provider_robux) > 0:
+                ord_r = max(1, round(int(provider_robux) * 0.7)) if mode == "after_fee" else int(provider_robux)
+            ord_r = max(1, ord_r)
+            prov_r = (
+                int(provider_robux)
+                if provider_robux and int(provider_robux) > 0
+                else self._calc_provider_robux(ord_r, mode, pct)
+            )
+            rec = {
+                "order_id": oid,
+                "buyer_username": str(buyer_username or ""),
+                "buyer_chat_id": int(buyer_chat_id or 0),
+                "account_label": str((account or {}).get("username") or "FunPay"),
+                "ordered_robux": ord_r,
+                "provider_robux": prov_r,
+                "max_rate_usd": max_rate_cap,
+                "roblox_username": "",
+                "place_id": 0,
+                "state": "await_confirm",
+                "rbx_status": "Ожидает выдачи",
+                "last_error": "",
+                "greeted": True,
+                "fp_status": "PAID",
+                "created_at": int(time.time()),
+                "updated_at": int(time.time()),
+                "updated_label": datetime.now().strftime("%d.%m, %H:%M"),
+            }
+            self.orders[oid] = rec
+        else:
+            if ordered_robux and int(ordered_robux) > 0:
+                rec["ordered_robux"] = int(ordered_robux)
+            if provider_robux and int(provider_robux) > 0:
+                rec["provider_robux"] = int(provider_robux)
+            if buyer_username and not rec.get("buyer_username"):
+                rec["buyer_username"] = str(buyer_username)
+            if buyer_chat_id and not rec.get("buyer_chat_id"):
+                rec["buyer_chat_id"] = int(buyer_chat_id)
+
+        rec["roblox_username"] = clean_uname
+        rec["place_id"] = pid
+        rec["paused"] = False
+        rec["manual_entry"] = True
+        rec["notify_on_complete"] = bool(notify_buyer)
+        rec["hint_sent_for_state"] = ""
+        rec["updated_at"] = int(time.time())
+        rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
+        self._save_json(ORDERS_PATH, self.orders)
+        self._add_log(
+            f"Заказ #{oid}: ручной ввод данных ({clean_uname}, Place ID {pid}, {rec['provider_robux']} R$)"
+        )
+
+        res = await self.force_order(oid)
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "error": str(res.get("res") or res.get("detail") or "Не удалось отправить заказ в RBXCRATE"),
+                "order": rec,
+            }
+
+        notified = False
+        if notify_buyer:
+            cid = int(rec.get("buyer_chat_id") or 0)
+            if not cid and rec.get("buyer_username"):
+                cid = await self._resolve_chat_id(str(rec["buyer_username"]), account)
+                if cid:
+                    rec["buyer_chat_id"] = cid
+                    self._save_json(ORDERS_PATH, self.orders)
+            if cid:
+                notified = await self._send_fp_chat(cid, self._render_tpl("order_accepted", rec), account)
+
+        self._ensure_processing_watcher()
+        return {
+            "ok": True,
+            "notified": notified,
+            "merchant_rate": rec.get("merchant_rate"),
+            "merchant_name": rec.get("merchant_name"),
+            "order": rec,
+        }
 
     def create_test_sale(self, ordered_robux: int = 30) -> dict[str, Any]:
         oid = f"TEST{int(time.time()) % 10000}"
@@ -674,19 +1168,46 @@ class AutoRobuxAPIPlugin(BasePlugin):
             return 0
         return val
 
-    async def _send_fp_chat(self, chat_id: int | str, text: str, account: dict[str, Any] | None = None) -> None:
+    async def _get_fp_auth(self, account: dict[str, Any] | None = None) -> tuple[str, str]:
+        gk = str((account or {}).get("golden_key") or self._account_auth.get("golden_key") or "").strip()
+        ua = str((account or {}).get("user_agent") or self._account_auth.get("user_agent") or "")
+        if gk:
+            return gk, ua
+        try:
+            from sqlalchemy import select  # noqa: PLC0415
+            from app.database import async_session_factory  # noqa: PLC0415
+            from app.models import FunPayAccount  # noqa: PLC0415
+
+            async with async_session_factory() as db:
+                acc = (
+                    await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+                ).scalar_one_or_none()
+            if acc and acc.golden_key:
+                self._account_auth = {
+                    "id": acc.id,
+                    "username": acc.funpay_username,
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent or "",
+                }
+                return str(acc.golden_key), str(acc.user_agent or "")
+        except Exception:
+            pass
+        return "", ""
+
+    async def _send_fp_chat(self, chat_id: int | str, text: str, account: dict[str, Any] | None = None) -> bool:
         if not chat_id or not text:
-            return
-        gk = (account or {}).get("golden_key") or self._account_auth.get("golden_key")
-        ua = (account or {}).get("user_agent") or self._account_auth.get("user_agent")
+            return False
+        gk, ua = await self._get_fp_auth(account)
         if not gk:
-            return
+            return False
         try:
             from app.routers.chats import _send_chat_message_sync  # noqa: PLC0415
 
             await asyncio.to_thread(_send_chat_message_sync, gk, ua, int(chat_id), text)
+            return True
         except Exception as exc:
             self._add_log(f"Ошибка отправки в чат #{chat_id}: {exc}", "ERROR")
+            return False
 
     async def _send_no_active_order(self, cid: int, acc: dict[str, Any] | None = None) -> None:
         now = time.time()
@@ -702,8 +1223,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
     async def _resolve_chat_id(self, buyer_username: str, account: dict[str, Any] | None = None) -> int:
         if not buyer_username:
             return 0
-        gk = (account or {}).get("golden_key") or self._account_auth.get("golden_key")
-        ua = (account or {}).get("user_agent") or self._account_auth.get("user_agent")
+        gk, ua = await self._get_fp_auth(account)
         if not gk:
             return 0
         target = buyer_username.strip().lower()
@@ -904,6 +1424,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
             return None
         mode = str(self.config.get("calc_mode", "after_fee"))
         pct = float(self.config.get("calc_percent") or 0.0)
+        max_rate_cap = 0.0
         for rule in self.config.get("lot_rules") or []:
             kw = str(rule.get("keyword") or "").strip().lower()
             if kw and kw in desc.lower():
@@ -911,6 +1432,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 pct = float(rule.get("percent") or pct)
                 if int(rule.get("robux_override") or 0) > 0:
                     ordered = int(rule["robux_override"])
+                try:
+                    mr = float(str(rule.get("max_rate") or 0).replace(",", "."))
+                except Exception:
+                    mr = 0.0
+                if mr > 0:
+                    max_rate_cap = mr
                 break
         prov = self._calc_provider_robux(ordered, mode, pct)
         fp_status = str(o.get("status") or "").upper()
@@ -924,6 +1451,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
             "account_label": str(acc.get("username") or "FunPay"),
             "ordered_robux": ordered,
             "provider_robux": prov,
+            "max_rate_usd": max_rate_cap,
             "roblox_username": "",
             "place_id": 0,
             "state": "completed" if is_fp_closed else init_state,
@@ -936,7 +1464,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
             "updated_label": str(o.get("date") or datetime.now().strftime("%d.%m, %H:%M")),
         }
         # Check if already registered in RBXCRATE
-        if self.config.get("api_key") and not is_probe:
+        if self._has_any_api_key() and not is_probe:
             ok, info = await self._rbx_request("POST", "/api/orders/info", {"orderId": f"fp_{oid}"})
             if ok and isinstance(info, dict) and info.get("status"):
                 st = str(info.get("status", "")).lower()
@@ -984,6 +1512,118 @@ class AutoRobuxAPIPlugin(BasePlugin):
             hint = self._render_tpl("continue_default_hint", rec)
         return self._render_tpl("continue_order", rec).replace("{next_step_hint}", hint)
 
+    @staticmethod
+    def _extract_commands(msg: str) -> tuple[list[str], set[str]]:
+        """Извлекает команды (!выдать, ! гайд, /старт и т.п.), допуская пробелы после ! или /."""
+        low = (msg or "").lower()
+        matches = re.findall(r"(?:^|[\s,.;:(\[])[!/]+\s*([a-zа-яё0-9_-]{2,24})", low)
+        aliases: dict[str, str] = {
+            "гайд": "guide",
+            "гайды": "guide",
+            "инструкция": "guide",
+            "помощь": "guide",
+            "help": "guide",
+            "guide": "guide",
+            "режим": "mode",
+            "комиссия": "mode",
+            "комка": "mode",
+            "mode": "mode",
+            "выдать": "start",
+            "выдача": "start",
+            "выдай": "start",
+            "старт": "start",
+            "start": "start",
+            "начать": "start",
+            "сброс": "reset",
+            "заново": "reset",
+            "отмена": "reset",
+            "reset": "reset",
+        }
+        ordered: list[str] = []
+        raw_tokens: set[str] = set()
+        for raw in matches:
+            canon = aliases.get(raw)
+            if canon:
+                raw_tokens.add(raw)
+                if canon not in ordered:
+                    ordered.append(canon)
+        return ordered, raw_tokens
+
+    def _can_handle_cmd(self, cid: int, canon: str, cooldown: float = 8.0) -> bool:
+        """Защищает от спама при дублях одной команды подряд (например, '! выдать' дважды)."""
+        cache = getattr(self, "_recent_cmd_ts", None)
+        if cache is None:
+            cache = {}
+            self._recent_cmd_ts = cache
+        now = time.time()
+        key = (int(cid), canon)
+        prev = cache.get(key, 0.0)
+        if now - prev < cooldown:
+            return False
+        cache[key] = now
+        if len(cache) > 1000:
+            cutoff = now - 60.0
+            for k in [k for k, ts in cache.items() if ts < cutoff]:
+                cache.pop(k, None)
+        return True
+
+    @staticmethod
+    def _extract_username_input(msg: str) -> str:
+        """Достаёт Roblox username из 'ник', '@ник', 'ник: Builderman' или 'Builderman https://...'."""
+        s = (msg or "").strip()
+        if not s:
+            return ""
+        no_url = re.sub(r"https?://\S+", " ", s, flags=re.IGNORECASE).strip()
+        candidate = no_url if no_url != s else s
+        if not candidate or "/" in candidate or "roblox.com" in candidate.lower():
+            return ""
+        m_pref = re.fullmatch(
+            r"(?:мой\s+)?(?:ник(?:нейм)?|логин|юзер(?:нейм)?|username|nick)\s*[:=\-–—]?\s*@?([A-Za-z0-9_]{3,20})[!.,]*",
+            candidate,
+            re.IGNORECASE,
+        )
+        if m_pref:
+            return m_pref.group(1)
+        clean = candidate.lstrip("@").strip(" \t\r\n.,!?:;-")
+        if re.fullmatch(r"[A-Za-z0-9_]{3,20}", clean):
+            return clean
+        return ""
+
+    @staticmethod
+    def _extract_place_id_input(msg: str) -> int:
+        """Извлекает Place ID из ссылки на плейс, placeId=... или числа (исключая game-pass)."""
+        s = (msg or "").strip()
+        low_s = s.lower()
+        if not s or "game-pass" in low_s or "/pass" in low_s:
+            return 0
+        m = (
+            re.search(r"(?:games|places)(?:/|%2f)(\d{4,15})", s, re.IGNORECASE)
+            or re.search(r"[?&]placeId=(\d{4,15})", s, re.IGNORECASE)
+            or re.fullmatch(
+                r"(?:(?:place\s*)?id\s*[:=\-–—]?\s*|плейс\s*[:=\-–—]?\s*)?(\d{4,15})[!.,]*",
+                s,
+                re.IGNORECASE,
+            )
+        )
+        return int(m.group(1)) if m else 0
+
+    @staticmethod
+    def _parse_confirm_signal(msg: str) -> str:
+        """Распознаёт '+' (с пробелами/повтором/готово) и '-' (сброс)."""
+        s = (msg or "").strip()
+        low_s = s.lower()
+        if not s or "?" in s:
+            return ""
+        if s in ("-", "—", "–", "--") or low_s in ("сброс", "заново", "назад", "отмена"):
+            return "-"
+        if (
+            s in ("+", "++", "+++", "✅", "👍")
+            or bool(re.fullmatch(r"\++[\s,!.]*(?:готово|да|подтверждаю|верно|создал|ок|ok)?[!.]*", low_s))
+            or low_s in ("подтверждаю", "верно", "готово")
+        ):
+            return "+"
+        return ""
+
     async def _handle_resume_message(
         self,
         cid: int,
@@ -995,35 +1635,42 @@ class AutoRobuxAPIPlugin(BasePlugin):
         if rec is None or rec.get("paused") or rec.get("state") in ("completed", "cancelled", "await_start_cmd"):
             return
         st = str(rec.get("state") or "")
-        low = msg.strip().lower()
-        uname = msg.lstrip("@").strip()
+        sig = self._parse_confirm_signal(msg)
+        uname = self._extract_username_input(msg)
+        pid = self._extract_place_id_input(msg)
         rec["buyer_chat_id"] = cid
-        if st == "await_username" and re.fullmatch(r"[A-Za-z0-9_]{3,20}", uname):
+        if st == "await_username" and uname:
             rec["roblox_username"] = uname
-            rec["state"] = "await_place_id"
-            rec["rbx_status"] = "Ждёт Place ID"
-            rec["updated_at"] = int(time.time())
-            self._save_json(ORDERS_PATH, self.orders)
-            await self._send_fp_chat(cid, self._render_tpl("ask_place_id", rec), account)
-            return
-        if st == "await_place_id":
-            m_pid = re.search(r"games/(\d+)", msg) or re.fullmatch(r"(\d{4,15})", msg)
-            if m_pid:
-                rec["place_id"] = int(m_pid.group(1))
+            if pid:
+                rec["place_id"] = pid
                 rec["state"] = "await_confirm"
                 rec["rbx_status"] = "Ждёт подтверждения"
                 rec["updated_at"] = int(time.time())
                 self._save_json(ORDERS_PATH, self.orders)
                 await self._send_fp_chat(cid, self._render_tpl("confirm_data", rec), account)
                 return
-        if st in ("await_confirm", "await_fix") and low == "+":
+            rec["state"] = "await_place_id"
+            rec["rbx_status"] = "Ждёт Place ID"
+            rec["updated_at"] = int(time.time())
+            self._save_json(ORDERS_PATH, self.orders)
+            await self._send_fp_chat(cid, self._render_tpl("ask_place_id", rec), account)
+            return
+        if st == "await_place_id" and pid:
+            rec["place_id"] = pid
+            rec["state"] = "await_confirm"
+            rec["rbx_status"] = "Ждёт подтверждения"
+            rec["updated_at"] = int(time.time())
+            self._save_json(ORDERS_PATH, self.orders)
+            await self._send_fp_chat(cid, self._render_tpl("confirm_data", rec), account)
+            return
+        if st in ("await_confirm", "await_fix") and sig == "+":
             res = await self.force_order(str(rec.get("order_id")))
             if res.get("ok"):
                 await self._send_fp_chat(cid, self._render_tpl("order_accepted", rec), account)
             else:
                 await self._send_fp_chat(cid, self._render_tpl("gamepass_not_found", rec), account)
             return
-        if st in ("await_confirm", "await_fix") and low == "-":
+        if st in ("await_confirm", "await_fix") and sig == "-":
             rec["state"] = "await_username"
             rec["roblox_username"] = ""
             rec["place_id"] = 0
@@ -1115,15 +1762,16 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 seen_ids.add(dedup_key)
                 if len(seen_ids) > 2000:
                     seen_ids.clear()
-            low = msg.lower().strip()
             bot_name = str(acc.get("username") or "")
             if self._is_noise_message(msg, bot_name):
                 return
-            if low == "!гайд":
+
+            cmds, raw_cmds = self._extract_commands(msg)
+            if "guide" in cmds and self._can_handle_cmd(cid, "guide"):
                 await self._send_fp_chat(cid, self._render_tpl("cmd_guide"), acc)
-                return
-            if low == "!режим":
+            if "mode" in cmds and self._can_handle_cmd(cid, "mode"):
                 await self._send_fp_chat(cid, self._render_tpl("cmd_mode"), acc)
+            if cmds and "start" not in cmds and "reset" not in cmds:
                 return
 
             # Ищем заказ этого покупателя: сначала активный, потом любой последний
@@ -1152,7 +1800,19 @@ class AutoRobuxAPIPlugin(BasePlugin):
             if target_rec and target_rec.get("paused"):
                 return
 
-            if low in ("!выдать", "!выдача", "!старт", "!start"):
+            if "reset" in cmds and target_rec and target_rec.get("state") in ("await_place_id", "await_confirm", "await_fix"):
+                if self._can_handle_cmd(cid, "reset", cooldown=5.0):
+                    target_rec["state"] = "await_username"
+                    target_rec["hint_sent_for_state"] = ""
+                    target_rec["roblox_username"] = ""
+                    target_rec["place_id"] = 0
+                    self._save_json(ORDERS_PATH, self.orders)
+                    await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
+                return
+
+            if "start" in cmds:
+                if not self._can_handle_cmd(cid, "start"):
+                    return
                 if target_rec and target_rec.get("state") == "await_start_cmd":
                     target_rec["state"] = "await_username"
                     target_rec["rbx_status"] = "Ждёт имя Roblox"
@@ -1169,7 +1829,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                         else self._render_continue(target_rec)
                     )
                     await self._send_fp_chat(cid, msg_txt, acc)
-                elif low in ("!старт", "!start"):
+                elif "старт" in raw_cmds or "start" in raw_cmds:
                     await self._send_no_active_order(cid, acc)
                 return
 
@@ -1204,9 +1864,11 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 self._save_json(ORDERS_PATH, self.orders)
                 await self._send_fp_chat(cid, self._render_tpl(tpl_k, target_rec), acc)
 
+            sig = self._parse_confirm_signal(msg)
+
             if st == "await_username":
-                uname = msg.lstrip("@").strip()
-                if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", uname):
+                uname = self._extract_username_input(msg)
+                if not uname:
                     if not target_rec.get("greeted"):
                         target_rec["greeted"] = True
                         target_rec["buyer_chat_id"] = cid
@@ -1215,29 +1877,37 @@ class AutoRobuxAPIPlugin(BasePlugin):
                         return
                     await _send_hint_once("invalid_username")
                     return
+                pid = self._extract_place_id_input(msg)
                 target_rec["roblox_username"] = uname
                 target_rec["buyer_chat_id"] = cid
-                target_rec["state"] = "await_place_id"
                 target_rec["hint_sent_for_state"] = ""
-                target_rec["rbx_status"] = "Ждёт Place ID"
                 target_rec["updated_at"] = int(time.time())
+                if pid:
+                    target_rec["place_id"] = pid
+                    target_rec["state"] = "await_confirm"
+                    target_rec["rbx_status"] = "Ждёт подтверждения"
+                    self._save_json(ORDERS_PATH, self.orders)
+                    await self._send_fp_chat(cid, self._render_tpl("confirm_data", target_rec), acc)
+                    return
+                target_rec["state"] = "await_place_id"
+                target_rec["rbx_status"] = "Ждёт Place ID"
                 self._save_json(ORDERS_PATH, self.orders)
                 await self._send_fp_chat(cid, self._render_tpl("ask_place_id", target_rec), acc)
                 return
 
             if st == "await_place_id":
-                if msg == "-":
+                if sig == "-":
                     target_rec["state"] = "await_username"
                     target_rec["hint_sent_for_state"] = ""
                     target_rec["roblox_username"] = ""
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
                     return
-                m_pid = re.search(r"games/(\d+)", msg) or re.fullmatch(r"(\d{4,15})", msg)
-                if not m_pid:
+                pid = self._extract_place_id_input(msg)
+                if not pid:
                     await _send_hint_once("invalid_place_id")
                     return
-                target_rec["place_id"] = int(m_pid.group(1))
+                target_rec["place_id"] = pid
                 target_rec["state"] = "await_confirm"
                 target_rec["hint_sent_for_state"] = ""
                 target_rec["rbx_status"] = "Ждёт подтверждения"
@@ -1247,7 +1917,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 return
 
             if st in ("await_confirm", "await_fix"):
-                if msg == "-":
+                if sig == "-":
                     target_rec["state"] = "await_username"
                     target_rec["hint_sent_for_state"] = ""
                     target_rec["roblox_username"] = ""
@@ -1255,7 +1925,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     self._save_json(ORDERS_PATH, self.orders)
                     await self._send_fp_chat(cid, self._render_tpl("ask_username", target_rec), acc)
                     return
-                if msg == "+":
+                if sig == "+":
                     target_rec["hint_sent_for_state"] = ""
                     res = await self.force_order(oid)
                     if res.get("ok"):

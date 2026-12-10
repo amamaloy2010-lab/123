@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { fetchAutoRobuxState } from "../api/pluginsApi";
 import { changeOrderStatus, deliverOrder, getChatByUsername } from "../api/workerApi";
+import ManualRobuxDeliverForm from "../components/ManualRobuxDeliverForm";
 import { usePulse } from "../context/PulseContext";
 
 export default function OrdersPage({ onOpenChat }) {
@@ -7,6 +9,27 @@ export default function OrdersPage({ onOpenChat }) {
   const [filter, setFilter] = useState("active"); // active | closed | all
   const [search, setSearch] = useState("");
   const [busyId, setBusyId] = useState("");
+  const [manualOrderId, setManualOrderId] = useState("");
+  const [manualNoticeById, setManualNoticeById] = useState({});
+  const [autoState, setAutoState] = useState(null);
+
+  const loadAutoState = async () => {
+    try {
+      const st = await fetchAutoRobuxState(false);
+      setAutoState(st);
+    } catch {
+      // AutoRobux может быть не настроен — не блокируем список заказов
+    }
+  };
+
+  useEffect(() => {
+    loadAutoState();
+  }, []);
+
+  const autoById = {};
+  for (const ao of autoState?.orders || []) {
+    if (ao?.order_id) autoById[ao.order_id] = ao;
+  }
 
   const activeCount = orders.filter((o) => {
     const st = String(o.status || "").toUpperCase();
@@ -115,56 +138,122 @@ export default function OrdersPage({ onOpenChat }) {
         </div>
       ) : (
         <div className="space-y-2.5">
-          {filtered.map((o) => (
-            <div
-              key={o.order_id}
-              className="bg-[#111114] border border-[#1F1F24] rounded-xl p-4 flex flex-wrap items-center justify-between gap-4"
-            >
-              <div className="space-y-1 min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-mono text-zinc-400">#{o.order_id}</span>
-                  <span className="px-2 py-0.5 rounded bg-[#18181D] text-[10px] font-semibold text-zinc-300">
-                    {o.status}
-                  </span>
-                  {o.subcategory && <span className="text-[11px] text-zinc-500">{o.subcategory}</span>}
-                </div>
-                <div className="text-sm font-medium text-white truncate">{o.description || "Заказ"}</div>
-                <div className="text-xs text-zinc-400">
-                  Покупатель: {o.buyer || "—"} {o.date ? `• ${o.date}` : ""}
-                </div>
-              </div>
+          {filtered.map((o) => {
+            const st = String(o.status || "").toUpperCase();
+            const isPaid = st === "PAID" || st === "OPEN" || st === "PENDING";
+            const ao = autoById[o.order_id] || null;
+            const isManualOpen = isPaid && manualOrderId === o.order_id;
+            const okBanner = manualNoticeById[o.order_id];
+            return (
+              <div
+                key={o.order_id}
+                className="bg-[#111114] border border-[#1F1F24] rounded-xl p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-mono text-zinc-400">#{o.order_id}</span>
+                      <span className="px-2 py-0.5 rounded bg-[#18181D] text-[10px] font-semibold text-zinc-300">
+                        {o.status}
+                      </span>
+                      {ao && (
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                            ao.state === "completed"
+                              ? "bg-[#22C55E]/15 text-[#22C55E]"
+                              : ao.state === "processing"
+                              ? "bg-sky-500/15 text-sky-300"
+                              : "bg-zinc-800 text-zinc-300"
+                          }`}
+                        >
+                          {ao.rbx_status || ao.state}
+                          {ao.roblox_username ? ` · ${ao.roblox_username}` : ""}
+                        </span>
+                      )}
+                      {o.subcategory && <span className="text-[11px] text-zinc-500">{o.subcategory}</span>}
+                    </div>
+                    <div className="text-sm font-medium text-white truncate">{o.description || "Заказ"}</div>
+                    <div className="text-xs text-zinc-400">
+                      Покупатель: {o.buyer || "—"} {o.date ? `• ${o.date}` : ""}
+                    </div>
+                  </div>
 
-              <div className="flex items-center gap-2.5">
-                <div className="text-sm font-bold text-[#22C55E] mr-1">{Number(o.price || 0).toFixed(2)} ₽</div>
-                {o.buyer && (
-                  <button
-                    type="button"
-                    disabled={busyId === o.order_id}
-                    onClick={() => handleOpenBuyerChat(o)}
-                    className="px-3 py-1.5 rounded-lg bg-[#13251B] border border-[#1F3D2B] text-xs text-[#22C55E] hover:bg-[#193325]"
-                  >
-                    Чат
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="text-sm font-bold text-[#22C55E] mr-1">{Number(o.price || 0).toFixed(2)} ₽</div>
+                    {isPaid && ao?.state !== "completed" && (
+                      <button
+                        type="button"
+                        disabled={busyId === o.order_id}
+                        onClick={() => setManualOrderId(isManualOpen ? "" : o.order_id)}
+                        className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition ${
+                          isManualOpen
+                            ? "bg-[#22C55E] border-[#22C55E] text-black"
+                            : "bg-[#121C15] border-[#22C55E]/40 text-[#22C55E] hover:border-[#22C55E]"
+                        }`}
+                      >
+                        💎 Выдать R$
+                      </button>
+                    )}
+                    {o.buyer && (
+                      <button
+                        type="button"
+                        disabled={busyId === o.order_id}
+                        onClick={() => handleOpenBuyerChat(o)}
+                        className="px-3 py-1.5 rounded-lg bg-[#13251B] border border-[#1F3D2B] text-xs text-[#22C55E] hover:bg-[#193325]"
+                      >
+                        Чат
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyId === o.order_id}
+                      onClick={() => handleDeliver(o.order_id)}
+                      className="px-3 py-1.5 rounded-lg bg-[#18181D] border border-[#27272E] text-xs text-white hover:bg-[#23232B]"
+                    >
+                      Выдать
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === o.order_id}
+                      onClick={() => handleRefund(o.order_id)}
+                      className="px-3 py-1.5 rounded-lg bg-[#18181D] border border-rose-900/50 text-xs text-rose-300 hover:bg-rose-950/40"
+                    >
+                      Возврат
+                    </button>
+                  </div>
+                </div>
+
+                {okBanner && (
+                  <div className="rounded-lg bg-[#121C15] border border-[#22C55E]/40 px-3 py-2 text-xs text-[#22C55E]">
+                    {okBanner}
+                  </div>
                 )}
-                <button
-                  type="button"
-                  disabled={busyId === o.order_id}
-                  onClick={() => handleDeliver(o.order_id)}
-                  className="px-3 py-1.5 rounded-lg bg-[#18181D] border border-[#27272E] text-xs text-white hover:bg-[#23232B]"
-                >
-                  Выдать
-                </button>
-                <button
-                  type="button"
-                  disabled={busyId === o.order_id}
-                  onClick={() => handleRefund(o.order_id)}
-                  className="px-3 py-1.5 rounded-lg bg-[#18181D] border border-rose-900/50 text-xs text-rose-300 hover:bg-rose-950/40"
-                >
-                  Возврат
-                </button>
+
+                {isManualOpen && (
+                  <ManualRobuxDeliverForm
+                    order={o}
+                    autoOrder={ao}
+                    autoCfg={autoState?.config}
+                    onCancel={() => setManualOrderId("")}
+                    onSuccess={async (res) => {
+                      if (res?.state) setAutoState(res.state);
+                      else await loadAutoState();
+                      setManualOrderId("");
+                      const rateTxt = res?.merchant_rate ? ` ($${Number(res.merchant_rate).toFixed(2)}/1k)` : "";
+                      const chatTxt = res?.notified
+                        ? "Покупатель оповещён в чате (и получит сообщение, когда робуксы придут)."
+                        : "Заказ поставлен в очередь; сообщение при поступлении робуксов уйдёт автоматически (если найден чат).";
+                      setManualNoticeById((prev) => ({
+                        ...prev,
+                        [o.order_id]: `✓ Заказ #${o.order_id} встал в очередь RBXCRATE${rateTxt}. ${chatTxt}`,
+                      }));
+                      await syncAll(true);
+                    }}
+                  />
+                )}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

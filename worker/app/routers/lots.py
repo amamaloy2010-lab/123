@@ -38,6 +38,7 @@ class BulkLotsRequest(BaseModel):
 
 class RaiseLotsRequest(BaseModel):
     category_ids: list[int] | None = None
+    category_names: list[str] | None = None
 
 
 class GlobalHideRequest(BaseModel):
@@ -162,12 +163,18 @@ def _update_lot_sync(
     }
 
 
-def _raise_lots_sync(
-    golden_key: str, user_agent: str, category_ids: list[int] | None
-) -> list[int]:
+def _raise_lots_detailed_sync(
+    golden_key: str,
+    user_agent: str,
+    category_ids: list[int] | None = None,
+    category_names: list[str] | None = None,
+) -> dict:
     account = get_fp_account(golden_key, user_agent)
     sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent)
+    wanted_names = {str(n).strip().lower() for n in (category_names or []) if str(n).strip()}
+
     subcats_by_cat: dict[int, list[int]] = {}
+    cat_labels: dict[int, list[str]] = {}
     if getattr(account, "id", None) or uid:
         user_profile = account.get_user(getattr(account, "id", None) or uid)
         for lot in user_profile.get_lots() or []:
@@ -175,12 +182,35 @@ def _raise_lots_sync(
             cat = getattr(sub, "category", None)
             cid = getattr(cat, "id", None)
             sid = getattr(sub, "id", None)
-            if cid and sid and (not category_ids or cid in category_ids):
-                subcats_by_cat.setdefault(cid, [])
-                if sid not in subcats_by_cat[cid]:
-                    subcats_by_cat[cid].append(sid)
+            sub_full = str(getattr(sub, "fullname", "") or getattr(sub, "name", "") or "")
+            sub_name = str(getattr(sub, "name", "") or "")
+            cat_name = str(getattr(cat, "name", "") or "")
+            if not (cid and sid):
+                continue
+            if category_ids and cid not in category_ids:
+                continue
+            if wanted_names:
+                candidates = {
+                    sub_full.strip().lower(),
+                    sub_name.strip().lower(),
+                    cat_name.strip().lower(),
+                    f"{cat_name} — {sub_name}".strip().lower(),
+                }
+                if not (candidates & wanted_names):
+                    continue
+            subcats_by_cat.setdefault(cid, [])
+            if sid not in subcats_by_cat[cid]:
+                subcats_by_cat[cid].append(sid)
+            label = sub_full or (f"{cat_name} — {sub_name}" if cat_name and sub_name else sub_name or f"Категория #{cid}")
+            cat_labels.setdefault(cid, [])
+            if label and label not in cat_labels[cid]:
+                cat_labels[cid].append(label)
 
-    raised: list[int] = []
+    raised: list[dict] = []
+    cooldown: list[dict] = []
+    errors: list[dict] = []
+    raised_categories: list[int] = []
+
     headers = {
         "accept": "*/*",
         "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -191,18 +221,46 @@ def _raise_lots_sync(
     for cid, sids in subcats_by_cat.items():
         if not sids:
             continue
+        cname = ", ".join(cat_labels.get(cid) or [f"Категория #{cid}"])
         try:
-            r = sess.post(
+            r = _post_with_retry(
+                sess,
                 "https://funpay.com/lots/raise",
                 headers=headers,
                 data={"game_id": cid, "node_id": sids[0], "node_ids[]": sids},
                 timeout=15,
             )
-            if r.status_code == 200 and not r.json().get("error"):
-                raised.append(cid)
-        except Exception:
-            pass
-    return raised
+            payload_j = {}
+            try:
+                payload_j = r.json()
+            except Exception:
+                payload_j = {}
+            msg_txt = str(payload_j.get("msg") or "").strip()
+            has_err = bool(payload_j.get("error")) or r.status_code >= 400
+            if not has_err:
+                raised_categories.append(cid)
+                raised.append({"category_id": cid, "name": cname, "message": msg_txt or "Предложения подняты"})
+            else:
+                low_m = msg_txt.lower()
+                if any(w in low_m for w in ("подожд", "через", "минут", "час", "сек", "wait")):
+                    cooldown.append({"category_id": cid, "name": cname, "message": msg_txt or "На перезарядке"})
+                else:
+                    errors.append({"category_id": cid, "name": cname, "message": msg_txt or f"HTTP {r.status_code}"})
+        except Exception as exc:
+            errors.append({"category_id": cid, "name": cname, "message": str(exc)})
+    return {
+        "raised": raised,
+        "cooldown": cooldown,
+        "errors": errors,
+        "raised_categories": raised_categories,
+    }
+
+
+def _raise_lots_sync(
+    golden_key: str, user_agent: str, category_ids: list[int] | None
+) -> list[int]:
+    res = _raise_lots_detailed_sync(golden_key, user_agent, category_ids=category_ids)
+    return res["raised_categories"]
 
 
 def _set_global_hide_sync(golden_key: str, user_agent: str, hidden: bool) -> bool:
@@ -366,12 +424,18 @@ async def raise_lots(
 ) -> dict:
     acc = await _get_active_fp_account(db)
     cids = body.category_ids if body else None
-    raised = await asyncio.to_thread(
-        _raise_lots_sync, acc.golden_key, acc.user_agent, cids
+    cnames = body.category_names if body else None
+    res = await asyncio.to_thread(
+        _raise_lots_detailed_sync, acc.golden_key, acc.user_agent, cids, cnames
     )
-    await emit_log("info", f"Подняты лоты в категориях: {raised}", plugin="AutoRaise")
-    await sio.emit("raise_log", {"raised_categories": raised})
-    return {"raised_categories": raised}
+    raised_names = [x["name"] for x in res["raised"]]
+    cd_names = [f"{x['name']} ({x['message']})" for x in res["cooldown"]]
+    if raised_names:
+        await emit_log("info", f"Подняты лоты: {', '.join(raised_names)}", plugin="AutoRaise")
+    elif cd_names:
+        await emit_log("info", f"Поднятие на перезарядке: {', '.join(cd_names)}", plugin="AutoRaise")
+    await sio.emit("raise_log", res)
+    return res
 
 
 @router.post("/global-hide")

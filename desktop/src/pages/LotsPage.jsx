@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   bulkUpdateLots,
+  getSetting,
   raiseLots,
   setGlobalHide,
   setSetting,
@@ -17,6 +18,59 @@ export default function LotsPage() {
   const [autoFilter, setAutoFilter] = useState("all"); // all | auto | manual
   const [msg, setMsg] = useState("");
   const [togglingIds, setTogglingIds] = useState({});
+  const [bumpModalOpen, setBumpModalOpen] = useState(false);
+  const [bumpCats, setBumpCats] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("cache_auto_bump_cats") || "[]");
+      return Array.isArray(saved) ? saved : [];
+    } catch {
+      return [];
+    }
+  });
+  const [raising, setRaising] = useState(false);
+  const [raiseReport, setRaiseReport] = useState(null);
+
+  useEffect(() => {
+    getSetting("auto_bump_categories")
+      .then((d) => {
+        if (d?.value) {
+          const parsed = JSON.parse(d.value);
+          if (Array.isArray(parsed)) {
+            setBumpCats(parsed);
+            localStorage.setItem("cache_auto_bump_cats", JSON.stringify(parsed));
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const saveBumpCats = async (nextList) => {
+    setBumpCats(nextList);
+    localStorage.setItem("cache_auto_bump_cats", JSON.stringify(nextList));
+    try {
+      await setSetting("auto_bump_categories", JSON.stringify(nextList));
+    } catch {}
+  };
+
+  const handleRaiseNow = async (catsOverride = null) => {
+    if (raising) return;
+    setRaising(true);
+    setMsg("Поднимаем лоты...");
+    try {
+      const targetCats = catsOverride !== null ? catsOverride : bumpCats.length > 0 ? bumpCats : null;
+      const res = await raiseLots(null, targetCats);
+      setRaiseReport(res);
+      const rCnt = res?.raised?.length || 0;
+      const cCnt = res?.cooldown?.length || 0;
+      const eCnt = res?.errors?.length || 0;
+      setMsg(`Поднято: ${rCnt} • На кд: ${cCnt}${eCnt ? ` • Ошибок: ${eCnt}` : ""}`);
+      setTimeout(() => setMsg(""), 4000);
+    } catch (err) {
+      setMsg(err?.response?.data?.detail || err?.message || "Не удалось поднять лоты");
+    } finally {
+      setRaising(false);
+    }
+  };
 
   const allLots = lotsData?.lots || [];
   const activeCount = allLots.filter((l) => l.active).length;
@@ -154,7 +208,24 @@ export default function LotsPage() {
                 className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${autoBump ? "left-4" : "left-0.5"}`}
               />
             </button>
+            <button
+              type="button"
+              onClick={() => setBumpModalOpen(true)}
+              className="ml-1 px-2 py-0.5 rounded-lg bg-[#18181D] border border-[#27272E] text-[11px] text-zinc-300 hover:text-white"
+              title="Выбрать категории для автоподнятия"
+            >
+              ⚙ {bumpCats.length > 0 ? `(${bumpCats.length})` : "Все"}
+            </button>
           </div>
+
+          <button
+            type="button"
+            disabled={raising}
+            onClick={() => handleRaiseNow(null)}
+            className="px-3 py-1.5 rounded-xl bg-[#13251B] border border-[#22C55E]/50 text-xs font-medium text-[#22C55E] hover:bg-[#193525] disabled:opacity-50"
+          >
+            {raising ? "Поднятие..." : bumpCats.length > 0 ? `↑ Поднять (${bumpCats.length})` : "↑ Поднять все"}
+          </button>
 
           <button
             type="button"
@@ -220,6 +291,41 @@ export default function LotsPage() {
           </button>
         </div>
       </div>
+
+      {raiseReport && (
+        <div className="bg-[#111114] border border-[#27272E] rounded-2xl p-4 space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-semibold text-white">📈 Результат поднятия лотов</div>
+            <button
+              type="button"
+              onClick={() => setRaiseReport(null)}
+              className="text-xs text-zinc-400 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="space-y-1 text-xs">
+            {(raiseReport.raised || []).map((item, i) => (
+              <div key={`r-${i}`} className="text-[#22C55E]">
+                ✅ <b>{item.name}</b> — {item.message}
+              </div>
+            ))}
+            {(raiseReport.cooldown || []).map((item, i) => (
+              <div key={`c-${i}`} className="text-amber-300">
+                ⏳ <b>{item.name}</b> — {item.message}
+              </div>
+            ))}
+            {(raiseReport.errors || []).map((item, i) => (
+              <div key={`e-${i}`} className="text-red-400">
+                ❌ <b>{item.name}</b> — {item.message}
+              </div>
+            ))}
+            {!(raiseReport.raised?.length || raiseReport.cooldown?.length || raiseReport.errors?.length) && (
+              <div className="text-zinc-400">Нет активных лотов для выбранных категорий.</div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Split: Left Categories + Right Lots List */}
       <div className="flex gap-4 items-start">
@@ -295,13 +401,9 @@ export default function LotsPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={async () => {
-                        setMsg("Поднимаем...");
-                        await raiseLots(null);
-                        setMsg("Лоты подняты");
-                        setTimeout(() => setMsg(""), 2500);
-                      }}
-                      className="text-[11px] text-zinc-300 hover:text-[#22C55E]"
+                      disabled={raising}
+                      onClick={() => handleRaiseNow([catName])}
+                      className="text-[11px] text-zinc-300 hover:text-[#22C55E] disabled:opacity-50"
                     >
                       ↑ Поднять
                     </button>
@@ -361,6 +463,125 @@ export default function LotsPage() {
           )}
         </div>
       </div>
+
+      {bumpModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setBumpModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-sm font-semibold text-white">↑ Настройка автоподнятия лотов</div>
+                <div className="text-[11px] text-zinc-400">Выберите категории (пусто = поднимать все)</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBumpModalOpen(false)}
+                className="text-xs text-zinc-400 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2.5">
+              <span className="text-xs text-zinc-200">Автоподнятие 24/7 на VPS</span>
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = !autoBump;
+                  try {
+                    await setSetting("auto_bump", next ? "true" : "false");
+                    setAutoBump(next);
+                    localStorage.setItem("cache_auto_bump", String(next));
+                  } catch {}
+                }}
+                className={`w-10 h-5 rounded-full transition relative ${autoBump ? "bg-[#22C55E]" : "bg-zinc-700"}`}
+              >
+                <span
+                  className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${autoBump ? "left-5" : "left-0.5"}`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px]">
+              <button
+                type="button"
+                onClick={() => saveBumpCats([])}
+                className={`px-2.5 py-1 rounded-lg border ${
+                  bumpCats.length === 0
+                    ? "bg-[#13251B] border-[#22C55E] text-white"
+                    : "bg-[#18181D] border-[#27272E] text-zinc-400"
+                }`}
+              >
+                Поднимать все категории
+              </button>
+              <button
+                type="button"
+                onClick={() => saveBumpCats(categories.map(([name]) => name))}
+                className="text-sky-400 hover:underline"
+              >
+                Выбрать все галочки
+              </button>
+            </div>
+
+            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+              {categories.map(([catName, count]) => {
+                const checked = bumpCats.includes(catName);
+                return (
+                  <label
+                    key={catName}
+                    className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 cursor-pointer text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const next = e.target.checked
+                            ? [...bumpCats, catName]
+                            : bumpCats.filter((c) => c !== catName);
+                          saveBumpCats(next);
+                        }}
+                      />
+                      <span className="text-zinc-200 truncate">{catName}</span>
+                    </div>
+                    <span className="text-[11px] text-zinc-500">{count}</span>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={raising}
+                onClick={() => {
+                  setBumpModalOpen(false);
+                  handleRaiseNow([]);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#18181D] border border-[#27272E] text-xs text-zinc-200 hover:text-white"
+              >
+                ↑ Поднять все сейчас
+              </button>
+              <button
+                type="button"
+                disabled={raising}
+                onClick={() => {
+                  setBumpModalOpen(false);
+                  handleRaiseNow(null);
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-[#22C55E] text-[#09090B] text-xs font-semibold hover:bg-[#16A34A]"
+              >
+                {bumpCats.length > 0 ? `↑ Поднять выбранные (${bumpCats.length})` : "Готово"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -32,10 +32,18 @@ class TestSaleReq(BaseModel):
     robux: int = 30
 
 
+class MerchantUpsertReq(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    rate: float | str = 0.0
+    api_key: str | None = None
+    enabled: bool = True
+
+
 @router.get("/state")
 async def autorobux_state(request: Request, refresh: bool = False) -> dict[str, Any]:
     p = _get_plugin(request)
-    if p.config.get("api_key"):
+    if p._has_any_api_key():
         await p.fetch_rbx_market(force=refresh)
     if refresh:
         try:
@@ -83,6 +91,35 @@ async def autorobux_check_rbx(request: Request) -> dict[str, Any]:
     return {"market": market, "state": p.get_state()}
 
 
+@router.post("/merchants")
+async def autorobux_upsert_merchant(req: MerchantUpsertReq, request: Request) -> dict[str, Any]:
+    """Добавить или обновить мерчанта RBXCRATE с привязкой курса ($/1k)."""
+    p = _get_plugin(request)
+    try:
+        _, mid = p.upsert_merchant(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    chk = await p.check_merchant_balance(mid)
+    if not p._market_cache.get("ok"):
+        await p.fetch_rbx_market(force=True)
+    return {"ok": True, "merchant_id": mid, "check": chk, "state": p.get_state()}
+
+
+@router.delete("/merchants/{merchant_id}")
+async def autorobux_delete_merchant(merchant_id: str, request: Request) -> dict[str, Any]:
+    """Удалить мерчанта из лесенки курсов."""
+    p = _get_plugin(request)
+    return p.delete_merchant(merchant_id)
+
+
+@router.post("/merchants/{merchant_id}/check")
+async def autorobux_check_merchant(merchant_id: str, request: Request) -> dict[str, Any]:
+    """Проверить баланс конкретного ключа мерчанта."""
+    p = _get_plugin(request)
+    chk = await p.check_merchant_balance(merchant_id)
+    return {**chk, "state": p.get_state()}
+
+
 @router.post("/orders/{order_id}/sync")
 async def autorobux_sync_order(order_id: str, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
@@ -113,6 +150,17 @@ async def autorobux_pause_order(order_id: str, request: Request) -> dict[str, An
 class RobuxUpdateReq(BaseModel):
     ordered_robux: int | None = None
     provider_robux: int | None = None
+
+
+class ManualDeliverReq(BaseModel):
+    roblox_username: str
+    place_input: str | int
+    provider_robux: int | None = None
+    ordered_robux: int | None = None
+    buyer_username: str = ""
+    buyer_chat_id: int = 0
+    description: str = ""
+    notify_buyer: bool = True
 
 
 async def _load_active_fp_dict() -> dict[str, Any] | None:
@@ -161,6 +209,31 @@ async def autorobux_update_order_robux(
             order_id,
             ordered_robux=req.ordered_robux,
             provider_robux=req.provider_robux,
+            account=acc_dict,
+        )
+        return {**res, "state": p.get_state()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "order_id": order_id}
+
+
+@router.post("/orders/{order_id}/manual-deliver")
+async def autorobux_manual_deliver(
+    order_id: str, req: ManualDeliverReq, request: Request
+) -> dict[str, Any]:
+    """Ручной ввод ника и Place ID в приложении для выдачи R$ через RBXCRATE и оповещения покупателя."""
+    p = _get_plugin(request)
+    acc_dict = await _load_active_fp_dict()
+    try:
+        res = await p.manual_deliver(
+            order_id,
+            roblox_username=req.roblox_username,
+            place_input=req.place_input,
+            provider_robux=req.provider_robux,
+            ordered_robux=req.ordered_robux,
+            buyer_username=req.buyer_username,
+            buyer_chat_id=req.buyer_chat_id,
+            description=req.description,
+            notify_buyer=req.notify_buyer,
             account=acc_dict,
         )
         return {**res, "state": p.get_state()}
