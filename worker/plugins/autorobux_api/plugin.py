@@ -362,8 +362,17 @@ class AutoRobuxAPIPlugin(BasePlugin):
         while self.config.get("enabled"):
             try:
                 await asyncio.sleep(max(15, int(self.config.get("poll_interval") or 20)))
-                if self._account_auth.get("golden_key"):
-                    await self.resume_stale_orders()
+                if not self._account_auth.get("golden_key"):
+                    continue
+                # FunPay недоступен (breaker открыт) — не тратим потоки впустую
+                from app.funpay_session import funpay_available  # noqa: PLC0415
+
+                if not funpay_available():
+                    continue
+                # Жёсткий предел: обход заказов не должен блокировать воркер
+                await asyncio.wait_for(self.resume_stale_orders(), timeout=60.0)
+            except asyncio.TimeoutError:
+                self._add_log("Автовосстановление заказов: превышен лимит 60 с, повтор позже", "WARN")
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -1984,6 +1993,22 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self._save_json(ORDERS_PATH, self.orders)
         await self._send_fp_chat(cid, self._render_continue(rec), account)
 
+    def _is_falsely_completed(self, rec: dict[str, Any]) -> bool:
+        """Заказ помечен completed, но фактически не выдан.
+
+        Признаки: на FunPay заказ ещё PAID (не CLOSED/REFUNDED),
+        покупателю ничего не отправляли и данных Roblox нет.
+        """
+        fp = str(rec.get("fp_status") or "").upper()
+        if not fp or not any(x in fp for x in ("PAID", "CONFIRM")):
+            return False
+        if rec.get("greeted") or rec.get("roblox_username"):
+            return False
+        # Если RBXCRATE уже подтвердил выдачу — не трогаем
+        if str(rec.get("rbx_status") or "").lower().startswith("подтверждено") and rec.get("place_id"):
+            return False
+        return True
+
     async def resume_stale_orders(
         self, order_ids: list[str] | None = None, force: bool = False
     ) -> int:
@@ -2002,7 +2027,22 @@ class AutoRobuxAPIPlugin(BasePlugin):
             try:
                 if selected_set is not None and oid not in selected_set:
                     continue
-                if rec.get("paused") or rec.get("state") not in active_states:
+                if rec.get("paused"):
+                    continue
+                # Заказ помечен completed, но на FunPay он ещё PAID, а покупателю
+                # ничего не писали — значит выдачи не было, возвращаем в работу.
+                if rec.get("state") == "completed" and self._is_falsely_completed(rec):
+                    rec["state"] = "await_username"
+                    rec["rbx_status"] = "Ждёт имя Roblox"
+                    rec["greeted"] = False
+                    rec["updated_at"] = int(time.time())
+                    rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
+                    self._save_json(ORDERS_PATH, self.orders)
+                    self._add_log(
+                        f"Заказ #{oid} возвращён в работу (был completed, но на FunPay PAID и без выдачи)",
+                        "WARN",
+                    )
+                if rec.get("state") not in active_states:
                     continue
                 if not force and rec.get("greeted"):
                     continue
@@ -2109,7 +2149,10 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     "user_agent": acc.get("user_agent", ""),
                     "username": acc.get("username", ""),
                 }
-            await self.resume_stale_orders()
+            # Тяжёлый обход заказов (resume_stale_orders) здесь НЕ вызываем:
+            # это событие приходит каждые 5 с, а обход делает HTTP-запросы к FunPay
+            # и блокировал плагины -> «бесконечная загрузка» в UI.
+            # Восстановлением занимается отдельный _resume_loop с лимитом времени.
             return
 
         if etype == "new_order":

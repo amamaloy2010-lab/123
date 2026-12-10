@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.security import require_worker_auth
+from app.funpay_session import funpay_available, funpay_cooldown_left
 
 router = APIRouter(
     prefix="/api/autorobux",
@@ -45,7 +46,7 @@ async def autorobux_state(request: Request, refresh: bool = False) -> dict[str, 
     p = _get_plugin(request)
     if p._has_any_api_key():
         await p.fetch_rbx_market(force=refresh)
-    if refresh:
+    if refresh and funpay_available():
         try:
             import asyncio  # noqa: PLC0415
             from sqlalchemy import select  # noqa: PLC0415
@@ -69,7 +70,13 @@ async def autorobux_state(request: Request, refresh: bool = False) -> dict[str, 
                     await p._ensure_order_record(o, acc_dict, notify_buyer=False)
         except Exception:
             pass
-    return p.get_state()
+    state = p.get_state()
+    # Диагностика связи с FunPay — видно прямо в приложении
+    state["funpay_link"] = {
+        "available": funpay_available(),
+        "retry_in_sec": funpay_cooldown_left(),
+    }
+    return state
 
 
 @router.post("/config")

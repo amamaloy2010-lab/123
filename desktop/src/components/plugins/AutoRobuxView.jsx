@@ -125,6 +125,16 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
       );
     } catch (e) {
       setNotice(formatWorkerError(e, "Ошибка загрузки"));
+      // Пробуем получить хотя бы кэшированное состояние без refresh,
+      // чтобы плагин не оставался навсегда на экране «Загрузка...»
+      if (!silent && !state) {
+        try {
+          const fallback = await fetchAutoRobuxState(false);
+          if (fallback) setState(fallback);
+        } catch {
+          /* ignore */
+        }
+      }
     } finally {
       if (!silent) setLoading(false);
     }

@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -9,10 +10,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
-from app.funpay_session import get_fp_account, invalidate_fp_account
+from app.funpay_session import (
+    FunPayUnavailable,
+    funpay_cooldown_left,
+    funpay_available,
+    get_fp_account,
+    invalidate_fp_account,
+    is_network_error,
+)
 from app.models import AutoDeliveryRule, FunPayAccount, OrderRecord
 from app.security import require_worker_auth
 from app.sockets import emit_log, sio
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/orders",
@@ -48,11 +58,24 @@ async def _get_active_fp_account(db: AsyncSession) -> FunPayAccount:
     return acc
 
 
+def _is_network_error(exc: BaseException) -> bool:
+    """Сетевые ошибки (funpay.com недоступен) — это не повод ретраить авторизацию."""
+    return is_network_error(exc)
+
+
 def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
-    account = get_fp_account(golden_key, user_agent)
     try:
+        account = get_fp_account(golden_key, user_agent)
         _, sells = account.get_sells()
-    except Exception:
+    except (FunPayUnavailable, OSError) as exc:
+        # Breaker уже открыт — не тратим поток на повторный таймаут
+        raise FunPayUnavailable(str(exc)) from exc
+    except Exception as exc:
+        if _is_network_error(exc):
+            # funpay.com недоступен с VPS — не делаем второй таймаут
+            logger.warning("FunPay недоступен при получении заказов: %s", exc)
+            raise
+        # Ошибка сессии/парсинга — пересоздаём сессию и пробуем ещё раз
         invalidate_fp_account(golden_key, user_agent)
         account = get_fp_account(golden_key, user_agent, force_refresh=True)
         _, sells = account.get_sells()
@@ -180,9 +203,22 @@ async def list_orders(
             return cached
 
     acc = await _get_active_fp_account(db)
-    orders = await asyncio.to_thread(
-        _fetch_orders_sync, acc.golden_key, acc.user_agent
-    )
+    try:
+        orders = await asyncio.to_thread(
+            _fetch_orders_sync, acc.golden_key, acc.user_agent
+        )
+    except Exception as exc:
+        # FunPay недоступен с VPS (ConnectTimeout и т.п.).
+        # Отдаём последний кэш, чтобы приложение не получало 500 / "network error".
+        stale = get_cache("orders", max_age_seconds=86400.0)
+        if stale is not None:
+            logger.warning("FunPay недоступен, отдаю кэш заказов: %s", exc)
+            return stale
+        logger.warning("FunPay недоступен, кэша заказов нет: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="FunPay временно недоступен. Проверьте соединение VPS с funpay.com.",
+        ) from exc
     now = datetime.now(timezone.utc)
     oids = [o["order_id"] for o in orders]
     existing_map: dict[str, OrderRecord] = {}

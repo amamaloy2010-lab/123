@@ -37,7 +37,9 @@ export async function stopPlugin(name) {
 export async function fetchAutoRobuxState(refresh = false) {
   const { data } = await getClient().get("/api/autorobux/state", {
     params: refresh ? { refresh: true } : {},
-    timeout: refresh ? 45000 : 10000,
+    // Обычный опрос должен быть быстрым: state не ходит в FunPay.
+    // Refresh может дёрнуть историю заказов — даём больше времени.
+    timeout: refresh ? 60000 : 20000,
   });
   return data;
 }

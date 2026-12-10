@@ -125,6 +125,8 @@ export async function connectFunPay(golden_key) {
 export async function getFunPayProfile(refresh = false) {
   const { data } = await createClient().get("/api/funpay/profile", {
     params: refresh ? { refresh: true } : undefined,
+    // Не даём UI висеть вечно, если FunPay недоступен с сервера
+    timeout: refresh ? 30000 : 20000,
   });
   return data;
 }
@@ -302,6 +304,35 @@ export async function checkAllProxies() {
 
 export async function deleteProxy(id) {
   const { data } = await createClient().delete(`/api/proxies/${encodeURIComponent(id)}`);
+  return data;
+}
+
+// Прокси для FunPay (настройка пользователя в приложении)
+export async function getFunpayProxy() {
+  const { data } = await createClient().get("/api/funpay-proxy");
+  return data;
+}
+
+export async function testFunpayProxy(address) {
+  const { data } = await createClient().post(
+    "/api/funpay-proxy/test",
+    { address },
+    { timeout: 45000 }
+  );
+  return data;
+}
+
+export async function saveFunpayProxy(address) {
+  const { data } = await createClient().put(
+    "/api/funpay-proxy",
+    { address },
+    { timeout: 45000 }
+  );
+  return data;
+}
+
+export async function disableFunpayProxy() {
+  const { data } = await createClient().post("/api/funpay-proxy/disable");
   return data;
 }
 

@@ -32,6 +32,7 @@ router = APIRouter(
 
 PROXIES_KEY = "proxies_json"
 TG_CONFIG_KEY = "tg_notify_config"
+FUNPAY_PROXY_KEY = "funpay_proxy"
 
 
 async def _get_setting_json(db: AsyncSession, key: str, default):
@@ -158,6 +159,157 @@ async def delete_proxy(proxy_id: str, db: AsyncSession = Depends(get_db)) -> dic
     filtered = [i for i in items if i.get("id") != proxy_id]
     await _set_setting_json(db, PROXIES_KEY, filtered)
     return {"status": "deleted"}
+
+
+# =============================================================================
+# 1b. ПРОКСИ ДЛЯ FUNPAY (пользовательские настройки в приложении)
+# =============================================================================
+class FunpayProxyRequest(BaseModel):
+    address: str = ""  # пустая строка = отключить прокси
+
+
+async def _probe_funpay_proxy(url: str) -> dict:
+    """Проверяет прокси: доступность FunPay, внешний IP и страну."""
+    from app.funpay_session import normalize_proxy_url  # noqa: PLC0415
+
+    result: dict = {
+        "url": url,
+        "ok": False,
+        "funpay_ok": False,
+        "ip": "",
+        "country": "",
+        "city": "",
+        "org": "",
+        "latency_ms": None,
+        "error": "",
+        "warnings": [],
+    }
+    if not url:
+        result["error"] = "Адрес прокси не задан"
+        return result
+
+    normalized = normalize_proxy_url(url)
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(proxy=normalized, timeout=20.0) as client:
+            # 1. FunPay — главный критерий
+            r = await client.get(
+                "https://funpay.com/",
+                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "ru-RU,ru;q=0.9"},
+            )
+            result["funpay_ok"] = r.status_code == 200
+            result["latency_ms"] = int((time.perf_counter() - t0) * 1000)
+            if r.status_code != 200:
+                result["error"] = f"FunPay вернул HTTP {r.status_code}"
+
+            # 2. IP и гео
+            try:
+                geo = await client.get("https://ipinfo.io/json", timeout=15.0)
+                info = geo.json()
+                result["ip"] = str(info.get("ip") or "")
+                result["country"] = str(info.get("country") or "").upper()
+                result["city"] = str(info.get("city") or "")
+                result["org"] = str(info.get("org") or "")
+            except Exception:
+                pass
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        return result
+
+    result["ok"] = bool(result["funpay_ok"])
+
+    # Подсказки по качеству прокси
+    country = result["country"]
+    if not country:
+        result["warnings"].append("Не удалось определить страну — проверьте вручную")
+    elif country != "RU":
+        result["warnings"].append(
+            f"Страна {country}, а рекомендуется Россия: у FunPay российская аудитория, "
+            "иностранный IP вызывает подозрения"
+        )
+    org = (result["org"] or "").lower()
+    dc_markers = ("hosting", "datacenter", "data center", "server", "cloud", "vps", "llc selectel",
+                  "timeweb", "aeza", "hetzner", "ovh", "digitalocean", "amazon", "google")
+    if any(m in org for m in dc_markers):
+        result["warnings"].append(
+            "Похоже на датацентровый прокси — FunPay может блокировать такие IP. "
+            "Лучше резидентный (residential)"
+        )
+    return result
+
+
+@router.get("/funpay-proxy")
+async def get_funpay_proxy(db: AsyncSession = Depends(get_db)) -> dict:
+    """Текущая настройка прокси для FunPay + информация о статусе."""
+    from app.funpay_session import (  # noqa: PLC0415
+        funpay_available,
+        funpay_cooldown_left,
+        get_funpay_proxies,
+    )
+
+    saved = await _get_setting_json(db, FUNPAY_PROXY_KEY, {})
+    address = str((saved or {}).get("address") or "")
+    active = get_funpay_proxies()
+    return {
+        "address": address,
+        "enabled": bool(address),
+        "active_url": (active or {}).get("https", "") if active else "",
+        "funpay_available": funpay_available(),
+        "retry_in_sec": funpay_cooldown_left(),
+        "last_check": (saved or {}).get("last_check") or {},
+    }
+
+
+@router.put("/funpay-proxy")
+async def update_funpay_proxy(
+    body: FunpayProxyRequest, db: AsyncSession = Depends(get_db)
+) -> dict:
+    """Сохранить или отключить прокси для FunPay (без перезапуска воркера)."""
+    from app.funpay_session import (  # noqa: PLC0415
+        normalize_proxy_url,
+        set_runtime_funpay_proxy,
+    )
+
+    address = (body.address or "").strip()
+
+    if not address:
+        # Отключение
+        await _set_setting_json(db, FUNPAY_PROXY_KEY, {})
+        set_runtime_funpay_proxy("")
+        return {"ok": True, "enabled": False, "address": "", "check": {}}
+
+    check = await _probe_funpay_proxy(address)
+    if not check["ok"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Прокси не работает: {check['error'] or 'FunPay недоступен через него'}. "
+                "Проверьте адрес, логин и пароль."
+            ),
+        )
+
+    url = normalize_proxy_url(address)
+    await _set_setting_json(
+        db, FUNPAY_PROXY_KEY, {"address": address, "url": url, "last_check": check}
+    )
+    set_runtime_funpay_proxy(url)
+    return {"ok": True, "enabled": True, "address": address, "check": check}
+
+
+@router.post("/funpay-proxy/test")
+async def test_funpay_proxy(body: FunpayProxyRequest) -> dict:
+    """Проверить прокси без сохранения — для кнопки «Проверить» в UI."""
+    return await _probe_funpay_proxy((body.address or "").strip())
+
+
+@router.post("/funpay-proxy/disable")
+async def disable_funpay_proxy(db: AsyncSession = Depends(get_db)) -> dict:
+    """Отключить прокси и вернуться к прямому подключению."""
+    from app.funpay_session import set_runtime_funpay_proxy  # noqa: PLC0415
+
+    await _set_setting_json(db, FUNPAY_PROXY_KEY, {})
+    set_runtime_funpay_proxy("")
+    return {"ok": True, "enabled": False}
 
 
 # =============================================================================

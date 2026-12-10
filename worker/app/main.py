@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import io
+import json
 import logging
 from pathlib import Path
 import re
@@ -46,7 +47,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.25"
+WORKER_VERSION = "1.0.26"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -843,6 +844,45 @@ async def lifespan(fastapi_app: FastAPI):
         dedupe_sec=0.0,
     )
     fastapi_app.state.is_licensed = True
+
+    # КРИТИЧНО: дефолтный ThreadPoolExecutor имеет всего ~32 потока.
+    # Когда funpay.com недоступен (ConnectTimeout), каждый поток висит 10-30 с.
+    # Пять фоновых циклов быстро вычерпывают пул, и HTTP-запросы из приложения
+    # (asyncio.to_thread) начинают ждать свободный поток -> "Превышено время
+    # ожидания ответа от Worker". Увеличиваем пул с запасом.
+    try:
+        import concurrent.futures  # noqa: PLC0415
+
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=64, thread_name_prefix="fp-worker"
+            )
+        )
+        logger.info("ThreadPoolExecutor увеличен до 64 потоков")
+    except Exception as exc:
+        logger.warning("Не удалось увеличить пул потоков: %s", exc)
+
+    # Прокси FunPay, сохранённый пользователем в приложении (БД), имеет приоритет
+    # над FUNPAY_PROXY из .env. Загружаем до старта фоновых циклов.
+    try:
+        from app.funpay_session import set_runtime_funpay_proxy  # noqa: PLC0415
+        from app.models import Setting  # noqa: PLC0415
+
+        async with async_session_factory() as db:
+            row = await db.get(Setting, "funpay_proxy")
+            saved_proxy = ""
+            if row is not None and row.value:
+                try:
+                    saved_proxy = str((json.loads(row.value) or {}).get("url") or "")
+                except Exception:
+                    saved_proxy = ""
+        if saved_proxy:
+            set_runtime_funpay_proxy(saved_proxy)
+            logger.info("Прокси FunPay загружен из настроек приложения")
+    except Exception as exc:
+        logger.debug("Прокси FunPay из настроек не загружен: %s", exc)
+
     license_task = asyncio.create_task(license_check_loop(fastapi_app))
     funpay_task = asyncio.create_task(funpay_sync_loop())
     chats_task = asyncio.create_task(chats_sync_loop())

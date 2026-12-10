@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import logging
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -10,9 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
-from app.funpay_session import get_fp_account, get_fp_http_session
+from app.funpay_session import FunPayUnavailable, get_fp_account, get_fp_http_session
 from app.models import FunPayAccount
 from app.security import require_worker_auth
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/funpay",
@@ -317,8 +320,16 @@ def fetch_funpay_profile_sync(
 ) -> dict:
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    account = get_fp_account(golden_key, user_agent, force_refresh=force_refresh)
-    sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=force_refresh)
+    from app.funpay_session import FunPayUnavailable  # noqa: PLC0415
+
+    try:
+        account = get_fp_account(golden_key, user_agent, force_refresh=force_refresh)
+        sess, _csrf, uid, _uname = get_fp_http_session(
+            golden_key, user_agent, force_refresh=force_refresh
+        )
+    except FunPayUnavailable as exc:
+        # FunPay недоступен (breaker открыт) — отдаём кэш, не блокируем UI
+        raise FunPayUnavailable(str(exc)) from exc
 
     balance_rub = float(getattr(account, "total_balance", 0.0) or 0.0)
     rating = ""
@@ -576,8 +587,12 @@ async def get_funpay_profile(
                 "active_orders_count": active_orders_count,
             })
             await db.commit()
-        except Exception:
-            pass
+        except FunPayUnavailable as exc:
+            # FunPay недоступен — отдаём то, что есть в БД/кэше.
+            # UI не должен «висеть» на бесконечном обновлении.
+            logger.warning("Профиль FunPay из кэша (сервис недоступен): %s", exc)
+        except Exception as exc:
+            logger.debug("Профиль FunPay: ошибка обновления (%s)", exc)
 
     resp = FunPayProfileResponse(
         funpay_username=acc.funpay_username,

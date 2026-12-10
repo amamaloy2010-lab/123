@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     bot_username: str = ""
     billing_enabled: bool = False
     control_url: str = ""
+    # Прокси только для запросов к funpay.com (RBXCRATE/Roblox идут напрямую).
+    # Формат: http://user:pass@host:port  (https-схема тоже принимается)
+    funpay_proxy: str = ""
 
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),

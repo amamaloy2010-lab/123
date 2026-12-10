@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from typing import Any
@@ -15,9 +16,147 @@ _SESSIONS: dict[tuple[str, str], tuple[float, Any]] = {}
 _HTTP_SESSIONS: dict[tuple[str, str], dict[str, Any]] = {}
 _TTL_SECONDS = 600.0
 
+# Circuit breaker: если funpay.com недоступен с этого VPS, не долбим его каждым
+# циклом (иначе все потоки висят в ConnectTimeout и API воркера перестаёт отвечать).
+_BREAKER_LOCK = threading.Lock()
+_BREAKER_OPEN_UNTIL = 0.0
+_BREAKER_TRIES = 0
+_BREAKER_BASE_COOLDOWN = 30.0     # первая пауза
+_BREAKER_MAX_COOLDOWN = 300.0     # максимум 5 минут
+
+# Прокси из настроек приложения (БД). Приоритет выше FUNPAY_PROXY из .env.
+_RUNTIME_PROXY = ""
+
+
+class FunPayUnavailable(RuntimeError):
+    """funpay.com недоступен — используйте кэш, не делайте новый запрос."""
+
+
+def funpay_available() -> bool:
+    """Можно ли сейчас пытаться достучаться до FunPay."""
+    return time.monotonic() >= _BREAKER_OPEN_UNTIL
+
+
+def funpay_cooldown_left() -> int:
+    """Сколько секунд осталось до следующей попытки (0 — можно пробовать)."""
+    left = _BREAKER_OPEN_UNTIL - time.monotonic()
+    return max(0, int(left))
+
+
+def _trip_breaker(reason: str = "") -> None:
+    """Открывает breaker с экспоненциальной паузой."""
+    global _BREAKER_OPEN_UNTIL, _BREAKER_TRIES
+    with _BREAKER_LOCK:
+        _BREAKER_TRIES += 1
+        cooldown = min(
+            _BREAKER_MAX_COOLDOWN,
+            _BREAKER_BASE_COOLDOWN * (2 ** (_BREAKER_TRIES - 1)),
+        )
+        _BREAKER_OPEN_UNTIL = time.monotonic() + cooldown
+    print(
+        f"[FunPay] недоступен ({reason}). Пауза {int(cooldown)} с "
+        f"(попытка #{_BREAKER_TRIES})"
+    )
+
+
+def _reset_breaker() -> None:
+    """FunPay снова отвечает — сбрасываем счётчики."""
+    global _BREAKER_OPEN_UNTIL, _BREAKER_TRIES
+    with _BREAKER_LOCK:
+        if _BREAKER_TRIES or _BREAKER_OPEN_UNTIL:
+            print("[FunPay] соединение восстановлено")
+        _BREAKER_OPEN_UNTIL = 0.0
+        _BREAKER_TRIES = 0
+
+
+def is_network_error(exc: BaseException) -> bool:
+    """Сетевые ошибки (funpay.com недоступен) — не повод ретраить авторизацию."""
+    return isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ProxyError,
+            requests.exceptions.SSLError,
+        ),
+    )
+
+
+def normalize_proxy_url(raw: str) -> str:
+    """Приводит адрес прокси к виду, понятному requests/httpx.
+
+    Принимает: host:port:user:pass, user:pass@host:port, https://..., socks5://...
+    """
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith(("http://", "https://", "socks5://", "socks4://")):
+        # https:// -> http:// : прокси работает через CONNECT-туннель
+        if s.startswith("https://"):
+            return "http://" + s[len("https://"):]
+        return s
+    # Формат host:port:login:password (частый у провайдеров)
+    parts = s.split(":")
+    if len(parts) == 4 and parts[1].isdigit():
+        host, port, user, pwd = parts
+        return f"http://{user}:{pwd}@{host}:{port}"
+    # Формат host:port
+    if len(parts) == 2 and parts[1].isdigit():
+        return f"http://{s}"
+    return f"http://{s}"
+
+
+def set_runtime_funpay_proxy(url: str) -> None:
+    """Устанавливает прокси из настроек приложения (БД), без перезапуска воркера.
+
+    Вызывается из API при сохранении настроек прокси в UI.
+    Пустая строка — прокси отключён (используется FUNPAY_PROXY из .env, если задан).
+    """
+    global _RUNTIME_PROXY
+    with _BREAKER_LOCK:
+        _RUNTIME_PROXY = (url or "").strip()
+    _reset_breaker()
+    print(f"[FunPay] прокси из настроек приложения: {_RUNTIME_PROXY or 'не задан'}")
+
+
+def get_runtime_funpay_proxy() -> str:
+    """Текущий прокси из настроек приложения (для отображения в UI)."""
+    return _RUNTIME_PROXY
+
+
+def get_funpay_proxies() -> dict[str, str] | None:
+    """Прокси для запросов к FunPay.
+
+    Приоритет: настройка из UI (БД) -> FUNPAY_PROXY из .env.
+    Возвращает None, если прокси не задан (прямое подключение).
+    Схему https:// приводим к http:// — для CONNECT-туннеля это корректно
+    и поддерживается всеми провайдерами.
+    """
+    raw = _RUNTIME_PROXY.strip()
+    if not raw:
+        try:
+            from app.config import settings  # noqa: PLC0415
+
+            raw = str(getattr(settings, "funpay_proxy", "") or "").strip()
+        except Exception:
+            pass
+    if not raw:
+        raw = os.environ.get("FUNPAY_PROXY", "").strip()
+    if not raw:
+        return None
+    url = normalize_proxy_url(raw)
+    return {"http": url, "https": url}
+
 
 def get_fp_account(golden_key: str, user_agent: str, force_refresh: bool = False) -> Any:
     from FunPayAPI import Account  # noqa: PLC0415
+
+    if not funpay_available() and not force_refresh:
+        raise FunPayUnavailable(
+            f"funpay.com недоступен, повтор через {funpay_cooldown_left()} с"
+        )
 
     key = (golden_key, user_agent)
     now = time.monotonic()
@@ -29,8 +168,25 @@ def get_fp_account(golden_key: str, user_agent: str, force_refresh: bool = False
                 if (now - ts) < _TTL_SECONDS and getattr(acc, "csrf_token", None):
                     return acc
 
-        acc = Account(golden_key, user_agent=user_agent)
-        acc.get()
+        # Короткий таймаут и прокси: FunPayAPI принимает proxy в конструкторе
+        # и прокидывает в requests (requests.get(..., proxies=self.proxy)).
+        acc = Account(
+            golden_key,
+            user_agent=user_agent,
+            proxy=get_funpay_proxies(),
+        )
+        try:
+            # В части версий FunPayAPI значение из конструктора не применяется
+            acc.requests_timeout = 15
+        except Exception:
+            pass
+        try:
+            acc.get()
+        except Exception as exc:
+            if is_network_error(exc):
+                _trip_breaker(type(exc).__name__)
+            raise
+        _reset_breaker()
         _SESSIONS[key] = (now, acc)
         return acc
 
@@ -48,6 +204,11 @@ def get_fp_http_session(
     Возвращает (requests.Session, csrf_token, user_id, username) со всеми реальными cookie FunPay
     (включая golden_seal и PHPSESSID, которые теряются в старом FunPayAPI.method).
     """
+    if not funpay_available() and not force_refresh:
+        raise FunPayUnavailable(
+            f"funpay.com недоступен, повтор через {funpay_cooldown_left()} с"
+        )
+
     key = (golden_key, user_agent)
     now = time.monotonic()
     with _LOCK:
@@ -58,8 +219,16 @@ def get_fp_http_session(
         sess = requests.Session()
         sess.headers.update({"user-agent": user_agent})
         sess.cookies.set("golden_key", golden_key, domain="funpay.com")
-        resp = sess.get("https://funpay.com/", timeout=20)
-        resp.raise_for_status()
+        proxies = get_funpay_proxies()
+        if proxies:
+            sess.proxies.update(proxies)
+        try:
+            resp = sess.get("https://funpay.com/", timeout=15)
+            resp.raise_for_status()
+        except Exception as exc:
+            if is_network_error(exc):
+                _trip_breaker(type(exc).__name__)
+            raise
         soup = BeautifulSoup(resp.text, "html.parser")
         body = soup.find("body")
         app_data_raw = body.get("data-app-data") if body else None

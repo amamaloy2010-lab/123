@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { addProxy, checkAllProxies, deleteProxy, getProxies, importProxies } from "../../api/workerApi";
+import FunpayProxyCard from "./FunpayProxyCard";
 
 export default function ProxiesTab() {
   const [items, setItems] = useState([]);
@@ -64,6 +65,8 @@ export default function ProxiesTab() {
 
   return (
     <div className="space-y-4">
+      <FunpayProxyCard />
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-white">Прокси</h2>
