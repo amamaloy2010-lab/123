@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import appPkg from "../../package.json";
 import ProxiesTab from "../components/settings/ProxiesTab";
 import { usePulse } from "../context/PulseContext";
+import { isNewerVersion, runFullSystemUpdate } from "../utils/updater";
 import DashboardLayout from "../layouts/DashboardLayout";
 import AccountsPage from "./AccountsPage";
 import AutoDeliveryPage from "./AutoDeliveryPage";
@@ -20,18 +21,6 @@ import SubscriptionPage from "./SubscriptionPage";
 
 const APP_VERSION = appPkg.version || "1.0.0";
 
-function isNewerVersion(remote, current) {
-  const r = String(remote || "").replace(/^v/i, "").split(".").map(Number);
-  const c = String(current || "").replace(/^v/i, "").split(".").map(Number);
-  for (let i = 0; i < Math.max(r.length, c.length); i += 1) {
-    const rv = r[i] || 0;
-    const cv = c[i] || 0;
-    if (rv > cv) return true;
-    if (rv < cv) return false;
-  }
-  return false;
-}
-
 export default function Dashboard() {
   const navigate = useNavigate();
   const { token, workerUrl, logout, appPrefs } = usePulse();
@@ -48,12 +37,13 @@ export default function Dashboard() {
     let cancelled = false;
     const checkVersion = async () => {
       try {
+        const curVer = (await window.electronAPI?.getUiVersion?.()) || APP_VERSION;
         const res = await fetch(
           `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`
         );
         if (!res.ok) return;
         const pkg = await res.json();
-        if (!cancelled && pkg?.version && isNewerVersion(pkg.version, APP_VERSION)) {
+        if (!cancelled && pkg?.version && isNewerVersion(pkg.version, curVer)) {
           if (localStorage.getItem("updated_to_version") !== pkg.version) {
             setUpdateVersion(pkg.version);
             setUpdateNotes(Array.isArray(pkg.changelog) ? pkg.changelog : []);
@@ -203,21 +193,15 @@ export default function Dashboard() {
                 disabled={updating}
                 onClick={async () => {
                   setUpdating(true);
-                  setUpdateMsg("Скачиваем обновление и перезапускаем Worker...");
+                  setUpdateMsg("Запуск обновления...");
                   try {
-                    const { createClient } = await import("../api/workerApi");
-                    const { data } = await createClient().post("/api/system/update");
-                    localStorage.setItem("updated_to_version", updateVersion);
-                    if (data?.status === "updated" && window.electronAPI?.stopLocalWorker && window.electronAPI?.startLocalWorker) {
-                      setUpdateMsg("Обновление скачано, перезапуск локального Worker...");
-                      await window.electronAPI.stopLocalWorker();
-                      await window.electronAPI.startLocalWorker();
-                    } else {
-                      setUpdateMsg(data?.message || "Обновление запущено. Перезапуск...");
-                    }
-                    setTimeout(() => window.location.reload(), 2000);
+                    await runFullSystemUpdate({
+                      workerUrl,
+                      targetVersion: updateVersion,
+                      onStatus: setUpdateMsg,
+                    });
                   } catch (e) {
-                    setUpdateMsg(e?.response?.data?.detail || "Не удалось запустить обновление");
+                    setUpdateMsg(e?.response?.data?.detail || e?.message || "Не удалось запустить обновление");
                     setUpdating(false);
                   }
                 }}

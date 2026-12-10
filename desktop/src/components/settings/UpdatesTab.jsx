@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import appPkg from "../../../package.json";
 import { checkWorkerHealth } from "../../api/workerApi";
 import { usePulse } from "../../context/PulseContext";
+import { isNewerVersion, runFullSystemUpdate } from "../../utils/updater";
 
 export default function UpdatesTab() {
   const { workerUrl, appPrefs, updateAppPrefs } = usePulse();
@@ -13,19 +14,28 @@ export default function UpdatesTab() {
   const [modalOpen, setModalOpen] = useState(false);
 
   const APP_VERSION = appPkg.version || "1.0.0";
+  const [curUiVersion, setCurUiVersion] = useState(APP_VERSION);
   const isLocal = workerUrl.includes("127.0.0.1") || workerUrl.includes("localhost");
+
+  useEffect(() => {
+    window.electronAPI?.getUiVersion?.().then((v) => {
+      if (v) setCurUiVersion(v);
+    });
+  }, []);
 
   const checkUpdatesNow = async () => {
     setChecking(true);
     setStatusText("Проверка обновлений...");
     try {
+      const activeVer = (await window.electronAPI?.getUiVersion?.()) || curUiVersion;
+      setCurUiVersion(activeVer);
       await checkWorkerHealth(workerUrl);
       const res = await fetch(
         `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`
       );
       if (res.ok) {
         const pkg = await res.json();
-        if (pkg?.version && pkg.version !== APP_VERSION) {
+        if (pkg?.version && isNewerVersion(pkg.version, activeVer)) {
           setUpdateInfo({
             version: pkg.version,
             changelog: Array.isArray(pkg.changelog) ? pkg.changelog : [],
@@ -46,20 +56,14 @@ export default function UpdatesTab() {
 
   const updateRemoteWorker = async () => {
     setChecking(true);
-    setStatusText("Обновление VPS Worker с GitHub...");
     try {
-      const { createClient } = await import("../../api/workerApi");
-      const { data } = await createClient().post("/api/system/update");
-      if (isLocal && data?.status === "updated" && window.electronAPI?.stopLocalWorker && window.electronAPI?.startLocalWorker) {
-        setStatusText("Обновление скачано, перезапуск локального воркера...");
-        await window.electronAPI.stopLocalWorker();
-        const res = await window.electronAPI.startLocalWorker();
-        setStatusText(res?.ok ? "Worker обновлён и перезапущен!" : res?.error || "Ошибка перезапуска");
-      } else {
-        setStatusText(data?.message || "Обновление запущено, воркер перезапускается...");
-      }
+      await runFullSystemUpdate({
+        workerUrl,
+        targetVersion: updateInfo?.version,
+        onStatus: setStatusText,
+      });
     } catch (e) {
-      setStatusText(e?.response?.data?.detail || "Не удалось обновить VPS Worker");
+      setStatusText(e?.response?.data?.detail || e?.message || "Не удалось обновить Worker");
     } finally {
       setChecking(false);
     }
@@ -83,7 +87,7 @@ export default function UpdatesTab() {
       <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 flex items-center justify-between gap-4">
         <div>
           <div className="text-xs font-semibold text-white">Target Desktop</div>
-          <div className="text-[11px] text-zinc-400">Приложение на этом компьютере • Установлена v{APP_VERSION}</div>
+          <div className="text-[11px] text-zinc-400">Приложение на этом компьютере • Установлена v{curUiVersion}</div>
         </div>
         <button
           type="button"
@@ -167,7 +171,7 @@ export default function UpdatesTab() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="text-base font-semibold text-white">🚀 Доступно обновление • v{updateInfo.version}</div>
-                <div className="text-xs text-zinc-400 mt-0.5">Текущая версия: v{APP_VERSION}</div>
+                <div className="text-xs text-zinc-400 mt-0.5">Текущая версия: v{curUiVersion}</div>
               </div>
               <button
                 type="button"
