@@ -74,6 +74,9 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
   const [queueFilter, setQueueFilter] = useState("all");
   const [queueSearch, setQueueSearch] = useState("");
   const [selectedOid, setSelectedOid] = useState("");
+  const [editRobuxOpen, setEditRobuxOpen] = useState(false);
+  const [editOrdRobux, setEditOrdRobux] = useState("");
+  const [editProvRobux, setEditProvRobux] = useState("");
 
   // Settings local draft
   const [newKey, setNewKey] = useState("");
@@ -167,7 +170,7 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
   const filteredQueue = useMemo(() => {
     const q = queueSearch.trim().toLowerCase();
     return orders.filter((o) => {
-      if (queueFilter === "check" && !["await_fix", "await_confirm", "await_username", "await_place_id"].includes(o.state)) return false;
+      if (queueFilter === "check" && !["await_start_cmd", "await_fix", "await_confirm", "await_username", "await_place_id"].includes(o.state)) return false;
       if (queueFilter === "wip" && o.state !== "processing") return false;
       if (queueFilter === "history" && !["completed", "cancelled"].includes(o.state)) return false;
       if (q) {
@@ -603,7 +606,94 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                       >
                         🔄 Начать выдачу заново
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditOrdRobux(String(selectedOrder.ordered_robux || ""));
+                          setEditProvRobux("");
+                          setEditRobuxOpen((v) => !v);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-purple-300 hover:border-purple-400"
+                      >
+                        ✏️ Изменить R$
+                      </button>
                     </div>
+                    {editRobuxOpen && (
+                      <div className="bg-[#0B0B0D] border border-[#27272A] rounded-xl p-3 space-y-2.5">
+                        <div className="text-[11px] font-medium text-zinc-300">
+                          Изменить сумму выдачи для #{selectedOrder.order_id} (покупателю уйдёт уведомление в чат + команда !выдать)
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <div className="text-[10px] text-zinc-400 mb-1">Покупатель получит (R$)</div>
+                            <input
+                              type="number"
+                              min="1"
+                              value={editOrdRobux}
+                              onChange={(e) => setEditOrdRobux(e.target.value)}
+                              placeholder="Напр. 279"
+                              className="w-full bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-purple-400"
+                            />
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-zinc-400 mb-1">Сумма пасса R$ (пусто = авто)</div>
+                            <input
+                              type="number"
+                              min="1"
+                              value={editProvRobux}
+                              onChange={(e) => setEditProvRobux(e.target.value)}
+                              placeholder="Авто по комиссии"
+                              className="w-full bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-purple-400"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditRobuxOpen(false)}
+                            className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-zinc-400 hover:text-white"
+                          >
+                            Отмена
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const orderedVal = parseInt(String(editOrdRobux || "").trim(), 10);
+                              if (!orderedVal || orderedVal <= 0) {
+                                window.alert("Укажите корректное число Robux");
+                                return;
+                              }
+                              const provVal = String(editProvRobux || "").trim()
+                                ? parseInt(String(editProvRobux).trim(), 10)
+                                : null;
+                              try {
+                                const { createClient } = await import("../../api/workerApi");
+                                const { data } = await createClient().post(`/api/autorobux/orders/${selectedOrder.order_id}/robux`, {
+                                  ordered_robux: orderedVal,
+                                  provider_robux: provVal && provVal > 0 ? provVal : null,
+                                });
+                                setEditRobuxOpen(false);
+                                await load(true);
+                                if (data?.ok === false) {
+                                  window.alert(data?.error || data?.detail || "Не удалось изменить сумму");
+                                } else {
+                                  window.alert(
+                                    data?.notified
+                                      ? "✓ Сумма обновлена, покупатель уведомлён в чате (ждёт !выдать)"
+                                      : "✓ Сумма обновлена (чат не найден — нажмите «Написать покупателю заново»)"
+                                  );
+                                }
+                              } catch (e) {
+                                window.alert(e?.response?.data?.detail || e?.message || "Ошибка обновления суммы");
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-xs font-semibold text-white"
+                          >
+                            💾 Применить и уведомить
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

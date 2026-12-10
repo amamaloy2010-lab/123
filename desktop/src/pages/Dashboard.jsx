@@ -64,7 +64,7 @@ export default function Dashboard() {
       }
     };
     checkVersion();
-    const timer = setInterval(checkVersion, 10 * 60 * 1000);
+    const timer = setInterval(checkVersion, 60 * 1000);
     return () => {
       cancelled = true;
       clearInterval(timer);

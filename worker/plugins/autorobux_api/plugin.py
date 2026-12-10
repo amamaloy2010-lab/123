@@ -136,6 +136,12 @@ DEFAULT_TEMPLATES = {
         "⏸ Похоже, вы сейчас общаетесь в чате. Автовыдача по заказу #{order_id} приостановлена, чтобы не мешать.\n"
         "Когда будете готовы продолжить — напишите команду: !выдать"
     ),
+    "robux_changed": (
+        "✏️ Продавец изменил количество выдачи по заказу #{order_id}:\n"
+        "🎫 Создайте GamePass ровно на: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n"
+        "🌍 Убедитесь, что плейс публичный (Public), и подготовьте ссылку именно на игру.\n\n"
+        "▶️ Напишите команду !выдать, чтобы встать на выдачу товара!"
+    ),
 }
 
 DEFAULT_CONFIG = {
@@ -532,6 +538,50 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self._add_log(f"Заказ #{oid}: выдача сброшена и начата заново")
         sent = await self.send_opener(oid, account=account, force=True)
         return {"ok": True, "sent": sent, "order": rec}
+
+    async def update_order_robux(
+        self,
+        oid: str,
+        ordered_robux: int | None = None,
+        provider_robux: int | None = None,
+        account: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        rec = self.orders.get(oid)
+        if not rec:
+            return {"ok": False, "detail": "Заказ не найден"}
+        if ordered_robux is not None and int(ordered_robux) > 0:
+            rec["ordered_robux"] = int(ordered_robux)
+        if provider_robux is not None and int(provider_robux) > 0:
+            rec["provider_robux"] = int(provider_robux)
+        else:
+            mode = str(self.config.get("calc_mode", "after_fee"))
+            pct = float(self.config.get("calc_percent") or 0.0)
+            rec["provider_robux"] = self._calc_provider_robux(int(rec.get("ordered_robux") or 1), mode, pct)
+
+        rec["roblox_username"] = ""
+        rec["place_id"] = 0
+        rec["last_error"] = ""
+        rec["paused"] = False
+        rec["hint_sent_for_state"] = ""
+        rec["greeted"] = True
+        rec["state"] = "await_start_cmd" if self.config.get("require_start_command", True) else "await_username"
+        rec["rbx_status"] = "Ждёт !выдать" if rec["state"] == "await_start_cmd" else "Ждёт имя Roblox"
+        rec["updated_at"] = int(time.time())
+        rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
+        self._save_json(ORDERS_PATH, self.orders)
+        self._add_log(
+            f"Заказ #{oid}: изменено количество R$ ({rec['ordered_robux']} → {rec['provider_robux']})"
+        )
+
+        cid = int(rec.get("buyer_chat_id") or 0)
+        if not cid and rec.get("buyer_username"):
+            cid = await self._resolve_chat_id(str(rec["buyer_username"]), account)
+            if cid:
+                rec["buyer_chat_id"] = cid
+                self._save_json(ORDERS_PATH, self.orders)
+        if cid:
+            await self._send_fp_chat(cid, self._render_tpl("robux_changed", rec), account)
+        return {"ok": True, "notified": bool(cid), "order": rec}
 
     def create_test_sale(self, ordered_robux: int = 30) -> dict[str, Any]:
         oid = f"TEST{int(time.time()) % 10000}"

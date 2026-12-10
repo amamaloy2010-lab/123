@@ -110,11 +110,12 @@ async def autorobux_pause_order(order_id: str, request: Request) -> dict[str, An
     return p.pause_order(order_id, paused=paused)
 
 
-@router.post("/orders/{order_id}/reset")
-async def autorobux_reset_order(order_id: str, request: Request) -> dict[str, Any]:
-    """Сбросить данные заказа и начать автовыдачу полностью заново."""
-    p = _get_plugin(request)
-    acc_dict: dict[str, Any] | None = None
+class RobuxUpdateReq(BaseModel):
+    ordered_robux: int | None = None
+    provider_robux: int | None = None
+
+
+async def _load_active_fp_dict() -> dict[str, Any] | None:
     try:
         from sqlalchemy import select  # noqa: PLC0415
         from app.database import async_session_factory  # noqa: PLC0415
@@ -125,7 +126,7 @@ async def autorobux_reset_order(order_id: str, request: Request) -> dict[str, An
                 await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
             ).scalar_one_or_none()
         if acc:
-            acc_dict = {
+            return {
                 "id": acc.id,
                 "username": acc.funpay_username,
                 "golden_key": acc.golden_key,
@@ -133,8 +134,35 @@ async def autorobux_reset_order(order_id: str, request: Request) -> dict[str, An
             }
     except Exception:
         pass
+    return None
+
+
+@router.post("/orders/{order_id}/reset")
+async def autorobux_reset_order(order_id: str, request: Request) -> dict[str, Any]:
+    """Сбросить данные заказа и начать автовыдачу полностью заново."""
+    p = _get_plugin(request)
+    acc_dict = await _load_active_fp_dict()
     try:
         res = await p.reset_order(order_id, account=acc_dict)
+        return {**res, "state": p.get_state()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "order_id": order_id}
+
+
+@router.post("/orders/{order_id}/robux")
+async def autorobux_update_order_robux(
+    order_id: str, req: RobuxUpdateReq, request: Request
+) -> dict[str, Any]:
+    """Изменить количество Robux в заказе, перевести в ожидание !выдать и уведомить покупателя."""
+    p = _get_plugin(request)
+    acc_dict = await _load_active_fp_dict()
+    try:
+        res = await p.update_order_robux(
+            order_id,
+            ordered_robux=req.ordered_robux,
+            provider_robux=req.provider_robux,
+            account=acc_dict,
+        )
         return {**res, "state": p.get_state()}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "order_id": order_id}
@@ -144,25 +172,7 @@ async def autorobux_reset_order(order_id: str, request: Request) -> dict[str, An
 async def autorobux_greet_order(order_id: str, request: Request) -> dict[str, Any]:
     """Вручную отправить покупателю стартовое сообщение по заказу (если бот промолчал)."""
     p = _get_plugin(request)
-    acc_dict: dict[str, Any] | None = None
-    try:
-        from sqlalchemy import select  # noqa: PLC0415
-        from app.database import async_session_factory  # noqa: PLC0415
-        from app.models import FunPayAccount  # noqa: PLC0415
-
-        async with async_session_factory() as db:
-            acc = (
-                await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
-            ).scalar_one_or_none()
-        if acc:
-            acc_dict = {
-                "id": acc.id,
-                "username": acc.funpay_username,
-                "golden_key": acc.golden_key,
-                "user_agent": acc.user_agent,
-            }
-    except Exception:
-        pass
+    acc_dict = await _load_active_fp_dict()
     try:
         sent = await p.send_opener(order_id, account=acc_dict, force=True)
         return {"ok": sent, "order_id": order_id, "state": p.get_state()}
