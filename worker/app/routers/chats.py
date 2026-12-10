@@ -93,6 +93,7 @@ def _sync_chats_from_funpay(golden_key: str, user_agent: str) -> list[dict]:
                 "name": name_el.get_text(" ", strip=True) if name_el else f"Чат #{raw_id}",
                 "last_message": msg_el.get_text(" ", strip=True) if msg_el else "",
                 "unread": "unread" in classes,
+                "last_msg_id": str(el.get("data-node-msg") or ""),
             }
         )
     return parsed

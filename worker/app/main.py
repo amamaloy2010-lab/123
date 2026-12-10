@@ -278,6 +278,7 @@ async def chats_sync_loop() -> None:
     import json as _json  # noqa: PLC0415
 
     last_seen: dict[int, str] = {}
+    last_mid: dict[int, int] = {}
     seeded_accounts: set[int] = set()
     preloaded_chats: set[int] = set()
     greeted_path = Path(__file__).resolve().parent.parent / "data" / "cardinal_greeted.json"
@@ -285,6 +286,11 @@ async def chats_sync_loop() -> None:
         greeted_map: dict[str, float] = _json.loads(greeted_path.read_text(encoding="utf-8")) if greeted_path.exists() else {}
     except Exception:
         greeted_map = {}
+
+    def _to_int_id(val: object) -> int:
+        s = str(val or "").strip()
+        return int(s) if s.isdigit() else 0
+
     await asyncio.sleep(3)
     while True:
         try:
@@ -313,89 +319,152 @@ async def chats_sync_loop() -> None:
                     is_initial_seed = acc.id not in seeded_accounts
                     if is_initial_seed:
                         for ch in chats:
-                            last_seen[ch["chat_id"]] = ch["last_message"]
+                            cid_i = ch["chat_id"]
+                            if not ch.get("unread"):
+                                last_seen[cid_i] = f"{ch.get('last_msg_id', '')}|{ch['last_message']}"
+                                mid_i = _to_int_id(ch.get("last_msg_id"))
+                                if mid_i:
+                                    last_mid[cid_i] = mid_i
                         seeded_accounts.add(acc.id)
                         continue
 
                     for ch in chats:
                         cid = ch["chat_id"]
                         msg_text = ch["last_message"]
-                        if ch["unread"] and last_seen.get(cid) != msg_text:
-                            last_seen[cid] = msg_text
-                            await sio.emit("chat_message", ch)
-                            await forward_chat_to_sync_topic(cid, ch.get("name", "Покупатель"), msg_text)
-                            sender_name = ch.get("name", "Покупатель")
-                            acc_name = getattr(acc, "username", None) or f"#{acc.id}"
-                            msg_kb = {
-                                "inline_keyboard": [
-                                    [
-                                        {"text": "💬 Ответить", "callback_data": f"fp_reply:{acc.id}:{cid}"},
-                                        {"text": "📋 Шаблоны", "callback_data": f"fp_tpl:{acc.id}:{cid}"},
-                                    ],
-                                    [{"text": "📜 История", "callback_data": f"fp_hist:{acc.id}:{cid}"}],
-                                ]
-                            }
-                            lower_msg = msg_text.lower()
-                            if "!позвать" in lower_msg or "!зов" in lower_msg:
-                                await send_tg_event(
-                                    "call_seller",
-                                    f"📣 Вызов продавца\n"
-                                    f"────────────────────\n"
-                                    f"✉️ От: {sender_name}\n"
-                                    f"👤 Аккаунт: {acc_name}\n"
-                                    f"💬 Чат: #{cid}\n\n"
-                                    f"💬 Текст: {msg_text}",
-                                    reply_markup=msg_kb,
-                                )
-                            else:
-                                await send_tg_event(
-                                    "message",
-                                    f"📥 Новое сообщение\n"
-                                    f"────────────────────\n"
-                                    f"✉️ От: {sender_name}\n"
-                                    f"👤 Аккаунт: {acc_name}\n"
-                                    f"💬 Чат: #{cid}\n\n"
-                                    f"💬 Текст: {msg_text}",
-                                    reply_markup=msg_kb,
-                                )
+                        sig = f"{ch.get('last_msg_id', '')}|{msg_text}"
+                        if ch["unread"] or last_seen.get(cid) != sig:
+                            last_seen[cid] = sig
                             preloaded_chats.discard(cid)
-                            await plugin_manager.dispatch_event({
-                                "type": "new_message",
-                                "chat": ch,
-                                "account": {
-                                    "id": acc.id,
-                                    "username": acc.funpay_username,
-                                    "golden_key": acc.golden_key,
-                                    "user_agent": acc.user_agent,
-                                },
-                            })
-                            for rule in rules:
-                                if rule.keyword.lower() in lower_msg:
-                                    await asyncio.to_thread(
-                                        _send_chat_message_sync,
-                                        acc.golden_key,
-                                        acc.user_agent,
-                                        cid,
-                                        rule.response_text,
-                                    )
-                                    await emit_log(
-                                        "info",
-                                        f"Автоответ в чат #{cid} по ключу '{rule.keyword}'",
-                                        plugin="AutoReply",
-                                    )
-                                    break
                             try:
-                                await _process_cardinal_features(
-                                    cardinal_cfg,
-                                    acc,
-                                    cid,
-                                    sender_name,
-                                    msg_text,
-                                    greeted_map,
-                                    greeted_path,
+                                msgs = await asyncio.to_thread(
+                                    _fetch_chat_history_sync, acc.golden_key, acc.user_agent, cid
                                 )
-                            except Exception as c_exc:
-                                logger.debug("Cardinal feature error: %s", c_exc)
+                                if isinstance(msgs, list) and msgs:
+                                    set_cache(f"chat_msgs_{cid}", msgs)
+                            except Exception:
+                                msgs = []
+
+                            prev_mid = last_mid.get(cid, 0)
+                            if msgs:
+                                max_mid = max((_to_int_id(m.get("id")) for m in msgs), default=0)
+                                if max_mid:
+                                    last_mid[cid] = max(prev_mid, max_mid)
+                                if prev_mid > 0:
+                                    new_msgs = [m for m in msgs if _to_int_id(m.get("id")) > prev_mid]
+                                else:
+                                    # Берём хвостовые сообщения после последнего нашего ответа (или последнее)
+                                    tail: list[dict] = []
+                                    for m in reversed(msgs):
+                                        if m.get("by_bot"):
+                                            break
+                                        tail.append(m)
+                                    new_msgs = list(reversed(tail)) if tail else [msgs[-1]]
+                            else:
+                                new_msgs = [
+                                    {
+                                        "id": ch.get("last_msg_id") or "",
+                                        "author": ch.get("name", "Покупатель"),
+                                        "text": msg_text,
+                                        "by_bot": False,
+                                    }
+                                ]
+
+                            for m in new_msgs:
+                                m_text = str(m.get("text") or "").strip()
+                                m_author = str(m.get("author") or ch.get("name") or "Покупатель")
+                                if not m_text:
+                                    continue
+                                if m.get("by_bot"):
+                                    continue
+
+                                m_author_low = m_author.lower()
+                                is_sys_msg = (
+                                    "funpay" in m_author_low
+                                    or m_author_low == "система"
+                                )
+
+                                try:
+                                    await _process_cardinal_features(
+                                        cardinal_cfg,
+                                        acc,
+                                        cid,
+                                        m_author,
+                                        m_text,
+                                        greeted_map,
+                                        greeted_path,
+                                    )
+                                except Exception as c_exc:
+                                    logger.debug("Cardinal feature error: %s", c_exc)
+
+                                if is_sys_msg:
+                                    continue
+
+                                ch_evt = {
+                                    **ch,
+                                    "last_message": m_text,
+                                    "msg_id": str(m.get("id") or ""),
+                                    "author": m_author,
+                                }
+                                await sio.emit("chat_message", ch_evt)
+                                await forward_chat_to_sync_topic(cid, m_author, m_text)
+                                acc_name = getattr(acc, "username", None) or f"#{acc.id}"
+                                msg_kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {"text": "💬 Ответить", "callback_data": f"fp_reply:{acc.id}:{cid}"},
+                                            {"text": "📋 Шаблоны", "callback_data": f"fp_tpl:{acc.id}:{cid}"},
+                                        ],
+                                        [{"text": "📜 История", "callback_data": f"fp_hist:{acc.id}:{cid}"}],
+                                    ]
+                                }
+                                lower_msg = m_text.lower()
+                                if "!позвать" in lower_msg or "!зов" in lower_msg:
+                                    await send_tg_event(
+                                        "call_seller",
+                                        f"📣 Вызов продавца\n"
+                                        f"────────────────────\n"
+                                        f"✉️ От: {m_author}\n"
+                                        f"👤 Аккаунт: {acc_name}\n"
+                                        f"💬 Чат: #{cid}\n\n"
+                                        f"💬 Текст: {m_text}",
+                                        reply_markup=msg_kb,
+                                    )
+                                else:
+                                    await send_tg_event(
+                                        "message",
+                                        f"📥 Новое сообщение\n"
+                                        f"────────────────────\n"
+                                        f"✉️ От: {m_author}\n"
+                                        f"👤 Аккаунт: {acc_name}\n"
+                                        f"💬 Чат: #{cid}\n\n"
+                                        f"💬 Текст: {m_text}",
+                                        reply_markup=msg_kb,
+                                    )
+                                await plugin_manager.dispatch_event({
+                                    "type": "new_message",
+                                    "chat": ch_evt,
+                                    "account": {
+                                        "id": acc.id,
+                                        "username": acc.funpay_username,
+                                        "golden_key": acc.golden_key,
+                                        "user_agent": acc.user_agent,
+                                    },
+                                })
+                                for rule in rules:
+                                    if rule.keyword.lower() in lower_msg:
+                                        await asyncio.to_thread(
+                                            _send_chat_message_sync,
+                                            acc.golden_key,
+                                            acc.user_agent,
+                                            cid,
+                                            rule.response_text,
+                                        )
+                                        await emit_log(
+                                            "info",
+                                            f"Автоответ в чат #{cid} по ключу '{rule.keyword}'",
+                                            plugin="AutoReply",
+                                        )
+                                        break
                     # Фоновая предзагрузка топ-15 чатов в кэш, чтобы в приложении всё открывалось мгновенно
                     to_preload = [ch["chat_id"] for ch in chats[:15] if ch["chat_id"] not in preloaded_chats][:2]
                     for pcid in to_preload:
@@ -641,41 +710,42 @@ async def system_update() -> dict[str, str]:
     import tempfile
     import urllib.request
 
-    if sys.platform.startswith("linux"):
-        cmd = (
-            "sleep 1 && "
-            "curl -fsSL https://github.com/amamaloy2010-lab/123/archive/refs/heads/main.tar.gz -o /tmp/ft_upd.tar.gz && "
-            "tar -xzf /tmp/ft_upd.tar.gz -C /tmp && "
-            "for d in /opt/funpay-target/worker/plugins/*/; do name=$(basename \"$d\"); [ ! -d \"/tmp/123-main/worker/plugins/$name\" ] && rm -rf \"$d\"; done && "
-            "cp -rf /tmp/123-main/worker/* /opt/funpay-target/worker/ && "
-            "rm -rf /tmp/ft_upd.tar.gz /tmp/123-main && "
-            "systemctl restart funpay-worker"
-        )
-        subprocess.Popen(["bash", "-c", cmd], start_new_session=True)
-        return {"status": "updating", "message": "Обновление воркера запущено, перезапуск через пару секунд"}
-
     worker_root = Path(__file__).resolve().parent.parent
     url = "https://github.com/amamaloy2010-lab/123/archive/refs/heads/main.tar.gz"
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tgz_path = Path(tmpdir) / "main.tar.gz"
-        urllib.request.urlretrieve(url, tgz_path)
-        with tarfile.open(tgz_path, "r:gz") as tar:
-            tar.extractall(tmpdir)
-        src_worker = Path(tmpdir) / "123-main" / "worker"
-        if not src_worker.is_dir():
-            return {"status": "error", "message": "В архиве GitHub не найдена папка worker/"}
-        plugins_dst = worker_root / "plugins"
-        plugins_src = src_worker / "plugins"
-        if plugins_dst.is_dir() and plugins_src.is_dir():
-            for d in plugins_dst.iterdir():
-                if d.is_dir() and not (plugins_src / d.name).is_dir():
-                    shutil.rmtree(d, ignore_errors=True)
-        for item in src_worker.iterdir():
-            dst = worker_root / item.name
-            if item.is_dir():
-                shutil.copytree(item, dst, dirs_exist_ok=True)
-            else:
-                shutil.copy2(item, dst)
+
+    def _apply_archive() -> str | None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tgz_path = Path(tmpdir) / "main.tar.gz"
+            urllib.request.urlretrieve(url, tgz_path)
+            with tarfile.open(tgz_path, "r:gz") as tar:
+                tar.extractall(tmpdir)
+            src_worker = Path(tmpdir) / "123-main" / "worker"
+            if not src_worker.is_dir():
+                return "В архиве GitHub не найдена папка worker/"
+            plugins_dst = worker_root / "plugins"
+            plugins_src = src_worker / "plugins"
+            if plugins_dst.is_dir() and plugins_src.is_dir():
+                for d in plugins_dst.iterdir():
+                    if d.is_dir() and not (plugins_src / d.name).is_dir():
+                        shutil.rmtree(d, ignore_errors=True)
+            for item in src_worker.iterdir():
+                dst = worker_root / item.name
+                if item.is_dir():
+                    shutil.copytree(item, dst, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, dst)
+        return None
+
+    err = await asyncio.to_thread(_apply_archive)
+    if err:
+        return {"status": "error", "message": err}
+
+    if sys.platform.startswith("linux"):
+        subprocess.Popen(
+            ["bash", "-c", "sleep 1 && systemctl restart funpay-worker"],
+            start_new_session=True,
+        )
+        return {"status": "updating", "message": "Обновление скачано, воркер перезапускается..."}
     return {"status": "updated", "message": "Обновление скачано с GitHub!"}
 
 

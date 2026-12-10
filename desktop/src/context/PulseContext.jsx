@@ -164,10 +164,14 @@ export function PulseProvider({ children }) {
                 setProfile(reconnected);
                 writeJson("cache_fp_profile", reconnected);
               } catch {
-                // ignore
+                setProfile(null);
+                localStorage.removeItem("cache_fp_profile");
               } finally {
                 rebindingRef.current = false;
               }
+            } else if (err?.response?.status === 404) {
+              setProfile(null);
+              localStorage.removeItem("cache_fp_profile");
             }
           }),
         getLots(forceRefresh).then((d) => {

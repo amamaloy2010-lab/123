@@ -589,18 +589,19 @@ class AutoRobuxAPIPlugin(BasePlugin):
         kws = [w.strip().lower() for w in str(self.config.get("robux_keywords") or "").split(",") if w.strip()]
         if kws and not any(w in text for w in kws):
             return 0
-        # Extract number before [ед.] robux/r$/рб or first number (ignoring "(5 дней)")
-        m = re.search(r"(\d{1,7})\s*(?:ед\.?\s*)?(?:robux|rbx|r\$|робукс\w*|рб)", text)
+        # Extract number (including decimals like 279.38) before [ед.] robux/r$/рб or first number (ignoring "(5 дней)")
+        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:ед\.?\s*)?(?:robux|rbx|r\$|робукс\w*|рб)", text)
         if not m:
             cleaned = re.sub(r"\d+\s*(?:дн\w*|day\w*|час\w*|ч\.)", " ", text)
-            m = re.search(r"(\d{1,7})", cleaned)
+            m = re.search(r"(\d+(?:[.,]\d+)?)", cleaned)
         if not m:
             return int(self.config.get("fallback_unit_robux") or 0)
-        val = int(m.group(1))
+        raw_num = float(m.group(1).replace(",", "."))
         # Multiply by amount if present like ", 2 шт" (not "18 ед.")
         m_amt = re.search(r"(\d+)\s*шт\.?", text)
         if m_amt:
-            val *= int(m_amt.group(1))
+            raw_num *= int(m_amt.group(1))
+        val = int(round(raw_num))
         min_r = int(self.config.get("min_robux") or 1)
         max_r = int(self.config.get("max_robux") or 100000)
         if val < min_r or val > max_r:
@@ -1034,8 +1035,20 @@ class AutoRobuxAPIPlugin(BasePlugin):
             ch = data.get("chat") or {}
             cid = int(ch.get("chat_id") or 0)
             msg = str(ch.get("last_message") or "").strip()
+            msg_id = str(ch.get("msg_id") or "").strip()
             if not cid or not msg:
                 return
+            if msg_id:
+                seen_ids = getattr(self, "_seen_msg_ids", None)
+                if seen_ids is None:
+                    seen_ids = set()
+                    self._seen_msg_ids = seen_ids
+                dedup_key = f"{cid}:{msg_id}"
+                if dedup_key in seen_ids:
+                    return
+                seen_ids.add(dedup_key)
+                if len(seen_ids) > 2000:
+                    seen_ids.clear()
             low = msg.lower().strip()
             bot_name = str(acc.get("username") or "")
             if self._is_noise_message(msg, bot_name):
