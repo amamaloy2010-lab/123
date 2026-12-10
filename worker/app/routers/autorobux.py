@@ -161,6 +161,13 @@ class ManualDeliverReq(BaseModel):
     buyer_chat_id: int = 0
     description: str = ""
     notify_buyer: bool = True
+    check_ownership: bool | None = None
+    allow_ambiguous_price: bool = False
+
+
+class ClearOrdersReq(BaseModel):
+    order_ids: list[str] | None = None
+    mode: str = "selected"  # selected | done | all
 
 
 async def _load_active_fp_dict() -> dict[str, Any] | None:
@@ -234,6 +241,8 @@ async def autorobux_manual_deliver(
             buyer_chat_id=req.buyer_chat_id,
             description=req.description,
             notify_buyer=req.notify_buyer,
+            check_ownership=req.check_ownership,
+            allow_ambiguous_price=req.allow_ambiguous_price,
             account=acc_dict,
         )
         return {**res, "state": p.get_state()}
@@ -253,11 +262,37 @@ async def autorobux_greet_order(order_id: str, request: Request) -> dict[str, An
         return {"ok": False, "error": str(exc), "order_id": order_id}
 
 
+@router.get("/inspect-roblox")
+async def autorobux_inspect_roblox(target: str, request: Request) -> dict[str, Any]:
+    """Проверить Place / GamePass в Roblox API и вернуть список продаваемых пассов."""
+    p = _get_plugin(request)
+    return await p.inspect_roblox_target(target)
+
+
+@router.post("/orders/clear")
+async def autorobux_clear_orders(req: ClearOrdersReq, request: Request) -> dict[str, Any]:
+    """Удалить выбранные, завершённые или все заказы из очереди."""
+    p = _get_plugin(request)
+    removed = p.clear_orders(order_ids=req.order_ids, mode=req.mode)
+    return {"ok": True, "removed": removed, "state": p.get_state()}
+
+
 @router.post("/resume-orders")
 async def autorobux_resume_orders(request: Request) -> dict[str, Any]:
-    """Принудительно дослать стартовые сообщения по всем незавершённым заказам."""
+    """Принудительно дослать стартовые сообщения по всем или выбранным незавершённым заказам."""
     p = _get_plugin(request)
-    sent = await p.resume_stale_orders()
+    body: dict[str, Any] = {}
+    if request.headers.get("content-type", "").startswith("application/json"):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+    order_ids = body.get("order_ids")
+    force = bool(body.get("force", False))
+    sent = await p.resume_stale_orders(
+        order_ids=order_ids if isinstance(order_ids, list) else None,
+        force=force,
+    )
     return {"sent": sent, "state": p.get_state()}
 
 

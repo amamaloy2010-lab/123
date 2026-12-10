@@ -5,6 +5,7 @@ import {
   cancelAutoRobuxOrder,
   checkAutoRobuxConnection,
   checkAutoRobuxMerchant,
+  clearAutoRobuxOrders,
   createAutoRobuxTestSale,
   deleteAutoRobuxKey,
   deleteAutoRobuxMerchant,
@@ -82,6 +83,12 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
   const [editOrdRobux, setEditOrdRobux] = useState("");
   const [editProvRobux, setEditProvRobux] = useState("");
   const [manualOpen, setManualOpen] = useState(false);
+  const [greetModalOpen, setGreetModalOpen] = useState(false);
+  const [greetSelectedIds, setGreetSelectedIds] = useState([]);
+  const [greetBusy, setGreetBusy] = useState(false);
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [clearSelectedIds, setClearSelectedIds] = useState([]);
+  const [clearBusy, setClearBusy] = useState(false);
 
   // Settings local draft
   const [newKey, setNewKey] = useState("");
@@ -107,9 +114,10 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
       setState(data);
       setCfgDraft((prev) => (silent && prev ? prev : data.config));
       setTplDraft((prev) => (silent && Object.keys(prev || {}).length ? prev : data.config?.templates || {}));
-      if (!selectedOid && data.orders?.length) {
-        setSelectedOid(data.orders[0].order_id);
-      }
+      setSelectedOid((prev) => {
+        if (prev && (data.orders || []).some((o) => o.order_id === prev)) return prev;
+        return data.orders?.[0]?.order_id || "";
+      });
     } catch (e) {
       setNotice(e?.response?.data?.detail || e.message || "Ошибка загрузки");
     } finally {
@@ -340,6 +348,11 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                     {" "}
                     (${Number(state.config.merchants[0].rate || 0).toFixed(2)} → $
                     {Number(state.config.merchants[state.config.merchants.length - 1].rate || 0).toFixed(2)}/1k)
+                    {Number(state?.config?.max_rate_usd || 0) > 0 && (
+                      <span className="text-amber-300 ml-1">
+                        · макс ≤ ${Number(state.config.max_rate_usd).toFixed(2)}
+                      </span>
+                    )}
                   </div>
                 ) : (
                   <div className={`text-xs font-medium mt-0.5 ${state?.config?.has_api_key ? "text-[#22C55E]" : "text-amber-400"}`}>
@@ -379,17 +392,17 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                 <h3 className="text-sm font-semibold text-white">Очередь заказов</h3>
                 <p className="text-[11px] text-zinc-400">Откройте заказ, чтобы увидеть текущий этап.</p>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={async () => {
-                    try {
-                      const res = await resumeAutoRobuxOrders();
-                      await load(true);
-                      window.alert(`Готово: отправлено приветствий — ${res?.sent ?? 0}`);
-                    } catch (e) {
-                      window.alert(e?.response?.data?.detail || e?.message || "Ошибка отправки приветствий");
-                    }
+                  onClick={() => {
+                    const eligible = (orders || []).filter(
+                      (o) => !["completed", "cancelled", "processing"].includes(o.state)
+                    );
+                    setGreetSelectedIds(
+                      eligible.filter((o) => !o.greeted).map((o) => o.order_id)
+                    );
+                    setGreetModalOpen(true);
                   }}
                   className="text-xs px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-white hover:border-[#22C55E]/50"
                 >
@@ -397,8 +410,22 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    setClearSelectedIds(
+                      (orders || [])
+                        .filter((o) => ["completed", "cancelled"].includes(o.state))
+                        .map((o) => o.order_id)
+                    );
+                    setClearModalOpen(true);
+                  }}
+                  className="text-xs px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-300 hover:border-red-400/60 hover:text-red-300"
+                >
+                  🧹 Очистить очередь
+                </button>
+                <button
+                  type="button"
                   onClick={() => setTab("orders")}
-                  className="text-xs text-zinc-400 hover:text-[#22C55E]"
+                  className="text-xs text-zinc-400 hover:text-[#22C55E] ml-1"
                 >
                   Сверка заказов →
                 </button>
@@ -888,22 +915,37 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
               <div className="space-y-2">
                 {(cfgDraft.merchants || []).map((m, idx) => {
                   const st = rbxMarket.merchants_status?.[m.id];
+                  const cap = Number(cfgDraft.max_rate_usd || 0);
+                  const aboveCap = cap > 0 && Number(m.rate || 0) > cap + 1e-6;
                   return (
                     <div
                       key={m.id}
                       className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs ${
-                        m.enabled ? "bg-[#0C0C0E] border-[#1F1F24]" : "bg-[#09090B] border-[#18181B] opacity-60"
+                        aboveCap
+                          ? "bg-[#11100C] border-amber-500/30 opacity-70"
+                          : m.enabled
+                          ? "bg-[#0C0C0E] border-[#1F1F24]"
+                          : "bg-[#09090B] border-[#18181B] opacity-60"
                       }`}
                     >
                       <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                         <span className="px-1.5 py-0.5 rounded bg-[#18181B] text-[10px] font-mono text-zinc-400">
                           #{idx + 1}
                         </span>
-                        <span className="px-2 py-0.5 rounded-lg bg-[#22C55E]/15 text-[#22C55E] font-semibold">
+                        <span
+                          className={`px-2 py-0.5 rounded-lg font-semibold ${
+                            aboveCap ? "bg-amber-500/15 text-amber-300" : "bg-[#22C55E]/15 text-[#22C55E]"
+                          }`}
+                        >
                           ${Number(m.rate || 0).toFixed(2)}/1k
                         </span>
                         <span className="font-medium text-white">{m.name}</span>
                         <span className="text-[11px] font-mono text-zinc-500">{m.api_key_masked}</span>
+                        {aboveCap && (
+                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-[10px] text-amber-300">
+                            ⛔ Выше потолка (${cap.toFixed(2)})
+                          </span>
+                        )}
                         {st && (
                           <span
                             className={`text-[11px] ${st.ok ? "text-[#22C55E]" : "text-red-400"}`}
@@ -1616,6 +1658,298 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
               4) Ищет Game Pass на нужную сумму (с учётом 30% комиссии) →
               5) Создаёт заказ на <b>RBXCRATE</b> и отслеживает выполнение. Если не хватает баланса или курс выше лимита — заказ ставится в очередь «Нужна проверка».
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Select orders to send greetings */}
+      {greetModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-white">💬 Разослать приветствия</h3>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Выберите заказы, которым нужно отправить стартовое сообщение в чат FunPay.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGreetModalOpen(false)}
+                className="text-zinc-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            {(() => {
+              const eligible = (orders || []).filter(
+                (o) => !["completed", "cancelled", "processing"].includes(o.state)
+              );
+              const toggleId = (id) =>
+                setGreetSelectedIds((prev) =>
+                  prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                );
+              return (
+                <>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setGreetSelectedIds(eligible.filter((o) => !o.greeted).map((o) => o.order_id))}
+                      className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-300 hover:text-white"
+                    >
+                      Без приветствия ({eligible.filter((o) => !o.greeted).length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGreetSelectedIds(eligible.map((o) => o.order_id))}
+                      className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-300 hover:text-white"
+                    >
+                      Выбрать все ({eligible.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGreetSelectedIds([])}
+                      className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-400 hover:text-white"
+                    >
+                      Снять все
+                    </button>
+                  </div>
+
+                  <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
+                    {eligible.length === 0 ? (
+                      <div className="py-6 text-center text-zinc-500 border border-[#1F1F24] rounded-xl">
+                        Нет активных заказов для приветствия
+                      </div>
+                    ) : (
+                      eligible.map((o) => {
+                        const checked = greetSelectedIds.includes(o.order_id);
+                        return (
+                          <label
+                            key={o.order_id}
+                            className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 cursor-pointer transition ${
+                              checked ? "border-[#22C55E]/60 bg-[#121C15]" : "border-[#1F1F24] bg-[#0C0C0E]"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleId(o.order_id)}
+                                className="accent-[#22C55E] w-3.5 h-3.5 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-white font-semibold">
+                                  #{o.order_id} · {o.buyer_username || "Покупатель"}
+                                </div>
+                                <div className="text-[11px] text-zinc-400">
+                                  {o.ordered_robux} R$ → {o.provider_robux} R$ · {o.rbx_status || o.state}
+                                </div>
+                              </div>
+                            </div>
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded shrink-0 ${
+                                o.greeted ? "bg-zinc-800 text-zinc-400" : "bg-[#22C55E]/15 text-[#22C55E]"
+                              }`}
+                            >
+                              {o.greeted ? "Отправлялось" : "Не отправлено"}
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[#1F1F24]">
+                    <button
+                      type="button"
+                      disabled={greetBusy}
+                      onClick={() => setGreetModalOpen(false)}
+                      className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-zinc-300"
+                    >
+                      Отмена
+                    </button>
+                    <button
+                      type="button"
+                      disabled={greetBusy || greetSelectedIds.length === 0}
+                      onClick={async () => {
+                        setGreetBusy(true);
+                        try {
+                          const res = await resumeAutoRobuxOrders(greetSelectedIds, true);
+                          if (res?.state) setState(res.state);
+                          else await load(true);
+                          setGreetModalOpen(false);
+                          setNotice(`Отправлено приветствий: ${res?.sent ?? 0}`);
+                          setTimeout(() => setNotice(""), 3000);
+                        } catch (e) {
+                          window.alert(e?.response?.data?.detail || e?.message || "Ошибка отправки");
+                        } finally {
+                          setGreetBusy(false);
+                        }
+                      }}
+                      className="px-3.5 py-1.5 rounded-xl bg-[#22C55E] text-black font-semibold disabled:opacity-40"
+                    >
+                      {greetBusy ? "Отправка..." : `💬 Отправить выбранным (${greetSelectedIds.length})`}
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Clear orders queue */}
+      {clearModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-white">🧹 Очистить очередь заказов</h3>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Удаляет выбранные или все заказы из списка плагина (на FunPay заказы не затрагиваются).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClearModalOpen(false)}
+                className="text-zinc-400 hover:text-white text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            {(() => {
+              const toggleClear = (id) =>
+                setClearSelectedIds((prev) =>
+                  prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                );
+              return (
+                <>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setClearSelectedIds(
+                          (orders || [])
+                            .filter((o) => ["completed", "cancelled"].includes(o.state))
+                            .map((o) => o.order_id)
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-300 hover:text-white"
+                    >
+                      Завершённые/отменённые
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClearSelectedIds((orders || []).map((o) => o.order_id))}
+                      className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-300 hover:text-white"
+                    >
+                      Выбрать все ({orders.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClearSelectedIds([])}
+                      className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-400 hover:text-white"
+                    >
+                      Снять все
+                    </button>
+                  </div>
+
+                  <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
+                    {orders.length === 0 ? (
+                      <div className="py-6 text-center text-zinc-500 border border-[#1F1F24] rounded-xl">
+                        Очередь уже пуста
+                      </div>
+                    ) : (
+                      orders.map((o) => {
+                        const checked = clearSelectedIds.includes(o.order_id);
+                        return (
+                          <label
+                            key={o.order_id}
+                            className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 cursor-pointer transition ${
+                              checked ? "border-red-500/50 bg-red-500/10" : "border-[#1F1F24] bg-[#0C0C0E]"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleClear(o.order_id)}
+                                className="accent-red-500 w-3.5 h-3.5 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-white font-semibold">
+                                  #{o.order_id} · {o.buyer_username || "Покупатель"}
+                                </div>
+                                <div className="text-[11px] text-zinc-400">
+                                  {o.ordered_robux} → {o.provider_robux} R$ · {o.rbx_status || o.state}
+                                </div>
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1F1F24]">
+                    <button
+                      type="button"
+                      disabled={clearBusy || orders.length === 0}
+                      onClick={async () => {
+                        if (!window.confirm(`Очистить ВСЮ очередь (${orders.length} заказов)?`)) return;
+                        setClearBusy(true);
+                        try {
+                          const res = await clearAutoRobuxOrders("all", []);
+                          if (res?.state) setState(res.state);
+                          else await load(true);
+                          setSelectedOid("");
+                          setClearModalOpen(false);
+                          setNotice(`Очередь очищена (удалено: ${res?.removed ?? 0})`);
+                          setTimeout(() => setNotice(""), 3000);
+                        } finally {
+                          setClearBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 hover:bg-red-500/25 disabled:opacity-40"
+                    >
+                      🗑 Очистить всю очередь
+                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={clearBusy}
+                        onClick={() => setClearModalOpen(false)}
+                        className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-zinc-300"
+                      >
+                        Отмена
+                      </button>
+                      <button
+                        type="button"
+                        disabled={clearBusy || clearSelectedIds.length === 0}
+                        onClick={async () => {
+                          setClearBusy(true);
+                          try {
+                            const res = await clearAutoRobuxOrders("selected", clearSelectedIds);
+                            if (res?.state) setState(res.state);
+                            else await load(true);
+                            setClearModalOpen(false);
+                            setNotice(`Удалено заказов из очереди: ${res?.removed ?? 0}`);
+                            setTimeout(() => setNotice(""), 3000);
+                          } finally {
+                            setClearBusy(false);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-xl bg-red-600 text-white font-semibold hover:bg-red-500 disabled:opacity-40"
+                      >
+                        {clearBusy ? "Удаление..." : `🗑 Удалить выбранные (${clearSelectedIds.length})`}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

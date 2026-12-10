@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { manualDeliverAutoRobuxOrder } from "../api/pluginsApi";
+import { useEffect, useMemo, useState } from "react";
+import { inspectAutoRobuxTarget, manualDeliverAutoRobuxOrder } from "../api/pluginsApi";
 
 function guessOrderedRobux(description = "") {
   const m = String(description || "").match(
@@ -42,6 +42,10 @@ export default function ManualRobuxDeliverForm({
     return guessed > 0 ? calcPassRobux(guessed, autoCfg) : "";
   });
   const [notifyBuyer, setNotifyBuyer] = useState(true);
+  const [skipOwnership, setSkipOwnership] = useState(true);
+  const [allowAmbiguous, setAllowAmbiguous] = useState(false);
+  const [inspectBusy, setInspectBusy] = useState(false);
+  const [inspectData, setInspectData] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
@@ -58,8 +62,44 @@ export default function ManualRobuxDeliverForm({
       const guessed = guessOrderedRobux(order?.description || "");
       setProvRobux(guessed > 0 ? calcPassRobux(guessed, autoCfg) : "");
     }
+    setInspectData(null);
+    setAllowAmbiguous(false);
     setErr("");
   }, [oid]);
+
+  const handleInspect = async (overrideTarget = null) => {
+    const target = String(overrideTarget ?? placeInput ?? "").trim();
+    if (!target) {
+      setErr("Сначала введите ссылку на плейс/геймпасс или Place ID");
+      return;
+    }
+    setInspectBusy(true);
+    setErr("");
+    try {
+      const res = await inspectAutoRobuxTarget(target);
+      setInspectData(res);
+      if (res?.target_pass_price && !provRobux) {
+        setProvRobux(String(res.target_pass_price));
+      }
+      if (res?.ok === false) {
+        setErr(res.error || "Не удалось загрузить пассы с Roblox");
+      }
+    } catch (ex) {
+      setErr(ex?.response?.data?.detail || ex?.message || "Ошибка проверки пассов Roblox");
+    } finally {
+      setInspectBusy(false);
+    }
+  };
+
+  const onSalePasses = useMemo(() => {
+    return (inspectData?.passes || []).filter((p) => p.is_for_sale && p.price > 0);
+  }, [inspectData]);
+
+  const exactMatches = useMemo(() => {
+    const val = parseInt(String(provRobux || "").trim(), 10);
+    if (!Number.isFinite(val) || val <= 0) return [];
+    return onSalePasses.filter((p) => Number(p.price) === val);
+  }, [onSalePasses, provRobux]);
 
   const handleSubmit = async (e) => {
     e?.preventDefault?.();
@@ -84,8 +124,17 @@ export default function ManualRobuxDeliverForm({
         buyer_chat_id: Number(order?.buyer_chat_id || autoOrder?.buyer_chat_id || 0),
         description: String(order?.description || ""),
         notify_buyer: Boolean(notifyBuyer),
+        check_ownership: !skipOwnership,
+        allow_ambiguous_price: Boolean(allowAmbiguous),
       });
       if (!res?.ok) {
+        if (res?.passes && !inspectData?.passes?.length) {
+          setInspectData({
+            ok: true,
+            place_id: res.order?.place_id,
+            passes: res.passes,
+          });
+        }
         setErr(res?.error || res?.detail || "Не удалось отправить заказ в RBXCRATE");
         return;
       }
@@ -115,8 +164,8 @@ export default function ManualRobuxDeliverForm({
         </span>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-        <div>
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+        <div className="md:col-span-3">
           <div className="text-[10px] text-zinc-400 mb-1">Ник Roblox</div>
           <input
             type="text"
@@ -126,17 +175,28 @@ export default function ManualRobuxDeliverForm({
             className="w-full bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]"
           />
         </div>
-        <div>
-          <div className="text-[10px] text-zinc-400 mb-1">Ссылка на игру или Place ID</div>
-          <input
-            type="text"
-            value={placeInput}
-            onChange={(e) => setPlaceInput(e.target.value)}
-            placeholder="roblox.com/games/... или ID"
-            className="w-full bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]"
-          />
+        <div className="md:col-span-6">
+          <div className="text-[10px] text-zinc-400 mb-1">Ссылка на игру/пасс или Place ID</div>
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              value={placeInput}
+              onChange={(e) => setPlaceInput(e.target.value)}
+              placeholder="roblox.com/games/... или ID"
+              className="flex-1 bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]"
+            />
+            <button
+              type="button"
+              disabled={inspectBusy || !placeInput.trim()}
+              onClick={() => handleInspect()}
+              title="Загрузить список GamePass этой игры и проверить цену"
+              className="px-2.5 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-200 hover:border-[#22C55E]/60 shrink-0 disabled:opacity-40"
+            >
+              {inspectBusy ? "..." : "🔍 Пассы"}
+            </button>
+          </div>
         </div>
-        <div>
+        <div className="md:col-span-3">
           <div className="text-[10px] text-zinc-400 mb-1">Сумма пасса (R$)</div>
           <input
             type="number"
@@ -149,15 +209,78 @@ export default function ManualRobuxDeliverForm({
         </div>
       </div>
 
-      <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
-        <input
-          type="checkbox"
-          checked={notifyBuyer}
-          onChange={(e) => setNotifyBuyer(e.target.checked)}
-          className="accent-[#22C55E] w-3.5 h-3.5"
-        />
-        Оповестить покупателя в чате о постановке в очередь и о поступлении робуксов
-      </label>
+      {onSalePasses.length > 0 && (
+        <div className="bg-[#111114] border border-[#1F1F24] rounded-lg p-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="text-zinc-400">
+              Пассы на плейсе {inspectData?.place_id ? `#${inspectData.place_id}` : ""} (кликните для выбора суммы):
+            </span>
+            {exactMatches.length === 1 && (
+              <span className="text-[#22C55E] font-medium">
+                ✅ Уникальный пасс «{exactMatches[0].name}» ({exactMatches[0].price} R$) — купится именно он
+              </span>
+            )}
+            {exactMatches.length > 1 && (
+              <span className="text-amber-400 font-medium">
+                ⚠️ Найдено {exactMatches.length} пасса за {exactMatches[0].price} R$ — RBXCRATE выбирает по сумме!
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+            {onSalePasses.map((p) => {
+              const selected = Number(provRobux) === Number(p.price);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setProvRobux(String(p.price))}
+                  className={`px-2 py-1 rounded-md border text-[11px] transition ${
+                    selected
+                      ? "bg-[#22C55E]/15 border-[#22C55E] text-[#22C55E]"
+                      : "bg-[#18181B] border-[#27272A] text-zinc-300 hover:border-zinc-500"
+                  }`}
+                >
+                  {p.name} · <b>{p.price} R$</b>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-1.5">
+        <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={skipOwnership}
+            onChange={(e) => setSkipOwnership(e.target.checked)}
+            className="accent-[#22C55E] w-3.5 h-3.5"
+          />
+          Не проверять владельца пасса (для чужих игр, напр. Sakadung, и групповых пассов)
+        </label>
+
+        <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={notifyBuyer}
+            onChange={(e) => setNotifyBuyer(e.target.checked)}
+            className="accent-[#22C55E] w-3.5 h-3.5"
+          />
+          Оповестить покупателя в чате о постановке в очередь и о поступлении робуксов
+        </label>
+
+        {exactMatches.length > 1 && (
+          <label className="flex items-center gap-2 text-[11px] text-amber-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={allowAmbiguous}
+              onChange={(e) => setAllowAmbiguous(e.target.checked)}
+              className="accent-amber-400 w-3.5 h-3.5"
+            />
+            Разрешить покупку при совпадении цен нескольких пассов на этом плейсе
+          </label>
+        )}
+      </div>
 
       {err && (
         <div className="rounded-lg bg-red-500/10 border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-400">

@@ -77,8 +77,25 @@ export async function greetAutoRobuxOrder(orderId) {
   return data;
 }
 
-export async function resumeAutoRobuxOrders() {
-  const { data } = await getClient().post("/api/autorobux/resume-orders");
+export async function resumeAutoRobuxOrders(orderIds = null, force = false) {
+  const payload = orderIds ? { order_ids: orderIds, force } : {};
+  const { data } = await getClient().post("/api/autorobux/resume-orders", payload);
+  return data;
+}
+
+export async function clearAutoRobuxOrders(mode = "selected", orderIds = []) {
+  const { data } = await getClient().post("/api/autorobux/orders/clear", {
+    mode,
+    order_ids: orderIds,
+  });
+  return data;
+}
+
+export async function inspectAutoRobuxTarget(target) {
+  const { data } = await getClient().get("/api/autorobux/inspect-roblox", {
+    params: { target },
+    timeout: 15000,
+  });
   return data;
 }
 

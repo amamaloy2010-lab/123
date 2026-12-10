@@ -795,7 +795,7 @@ app.include_router(autorobux_router)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok", "version": "1.0.17"}
+    return {"status": "ok", "version": "1.0.19"}
 
 
 @app.post("/api/system/update")

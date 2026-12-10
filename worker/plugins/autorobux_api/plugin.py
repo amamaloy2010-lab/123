@@ -173,6 +173,7 @@ DEFAULT_CONFIG = {
     "chat_scan_limit": 5,
     "resume_cooldown": 90,
     "opener_repeat_limit": 1,
+    "cleared_order_ids": [],
     "templates": dict(DEFAULT_TEMPLATES),
 }
 
@@ -237,7 +238,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self.config = cfg
         raw_orders = self._load_json(ORDERS_PATH, {})
         seeded = False
-        if not raw_orders and SEED_ORDERS_PATH.is_file():
+        if not raw_orders and not ORDERS_PATH.is_file() and SEED_ORDERS_PATH.is_file():
             # После редеплоя на Render DATA_DIR пуст — восстанавливаем заказы из бандла
             raw_orders = self._load_json(SEED_ORDERS_PATH, {})
             seeded = bool(raw_orders)
@@ -639,6 +640,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     merged.sort(key=lambda x: float(x.get("rate") or 0.0))
                     self.config["merchants"] = merged
                 continue
+            if k == "max_rate_usd":
+                try:
+                    self.config["max_rate_usd"] = max(0.0, round(float(str(v or 0).replace(",", ".")), 4))
+                except Exception:
+                    self.config["max_rate_usd"] = 0.0
+                continue
             if k == "templates" and isinstance(v, dict):
                 self.config["templates"].update(v)
                 continue
@@ -777,12 +784,14 @@ class AutoRobuxAPIPlugin(BasePlugin):
             self._add_log(f"Заказ #{oid}: {msg}", "WARN")
             return {"ok": False, "res": msg, "order": rec}
 
+        covr = rec.get("check_ownership_override")
+        eff_check_ownership = bool(covr) if covr is not None else bool(self.config.get("check_ownership", False))
         base_payload = {
             "orderId": f"fp_{oid}",
             "robloxUsername": rec.get("roblox_username") or "Builderman",
             "robuxAmount": int(rec.get("provider_robux") or 1),
             "placeId": int(rec.get("place_id") or 0),
-            "checkOwnership": bool(self.config.get("check_ownership", False)),
+            "checkOwnership": eff_check_ownership,
         }
         allow_pre_order = bool(self.config.get("is_pre_order", True))
         is_multi = len(ladder) > 1 or any(m.get("id") != "default" for m in ladder)
@@ -846,6 +855,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
             res_final: Any = bought_by
         else:
             rec["state"] = "await_fix"
+            if not buyer_blocked and cap > 0:
+                last_err = f"До потолка ${cap:.2f}/1k нет подходящего стока ({last_err})"
             rec["last_error"] = str(last_err)
             self._add_log(f"Заказ #{oid}: {last_err}", "ERROR")
             ok_final = False
@@ -955,6 +966,135 @@ class AutoRobuxAPIPlugin(BasePlugin):
             await self._send_fp_chat(cid, self._render_tpl("robux_changed", rec), account)
         return {"ok": True, "notified": bool(cid), "order": rec}
 
+    async def inspect_roblox_target(self, target: str) -> dict[str, Any]:
+        """Получает Place ID, Universe ID и список продаваемых GamePass с ценами для точной проверки."""
+        raw = str(target or "").strip()
+        pid = self._extract_place_id_input(raw)
+        pass_id = self._extract_gamepass_id_input(raw)
+        if not pid and not pass_id:
+            return {"ok": False, "error": "Не распознан Place ID или ссылка на игру / GamePass"}
+
+        async def _fetch_universe_passes(client: httpx.AsyncClient, uid: int) -> tuple[list[dict[str, Any]], bool]:
+            passes: list[dict[str, Any]] = []
+            page_token = ""
+            truncated = False
+            v1_ok = False
+            for page in range(3):
+                url = f"https://apis.roblox.com/game-passes/v1/universes/{uid}/game-passes?passView=Full&pageSize=100"
+                if page_token:
+                    url += f"&pageToken={page_token}"
+                r = await client.get(url)
+                if r.status_code >= 400:
+                    break
+                v1_ok = True
+                j = r.json() if r.content else {}
+                for gp in j.get("gamePasses") or []:
+                    creator = gp.get("creator") or {}
+                    passes.append({
+                        "id": int(gp.get("id") or 0),
+                        "name": str(gp.get("name") or gp.get("displayName") or f"Pass #{gp.get('id')}"),
+                        "price": int(gp["price"]) if gp.get("price") is not None else None,
+                        "is_for_sale": bool(gp.get("isForSale", gp.get("price") is not None)),
+                        "seller_name": str(creator.get("name") or ""),
+                        "creator_type": str(creator.get("creatorType") or ""),
+                    })
+                page_token = str(j.get("nextPageToken") or "")
+                if not page_token:
+                    break
+                if page == 2:
+                    truncated = True
+            if not v1_ok:
+                r2 = await client.get(f"https://games.roblox.com/v1/games/{uid}/game-passes?limit=100")
+                if r2.status_code < 400:
+                    j2 = r2.json() if r2.content else {}
+                    for gp in j2.get("data") or []:
+                        passes.append({
+                            "id": int(gp.get("id") or 0),
+                            "name": str(gp.get("name") or gp.get("displayName") or f"Pass #{gp.get('id')}"),
+                            "price": int(gp["price"]) if gp.get("price") is not None else None,
+                            "is_for_sale": bool(gp.get("price") is not None),
+                            "seller_name": str(gp.get("sellerName") or ""),
+                            "creator_type": "",
+                        })
+                    truncated = bool(j2.get("nextPageCursor"))
+                else:
+                    return [], True
+            return passes, truncated
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                universe_id = 0
+                passes: list[dict[str, Any]] = []
+                truncated = False
+                target_pass_name = ""
+                target_pass_price: int | None = None
+
+                if pass_id and not pid:
+                    rp = await client.get(f"https://apis.roblox.com/game-passes/v1/game-passes/{pass_id}/product-info")
+                    if rp.status_code >= 400:
+                        return {"ok": False, "error": f"Roblox API вернул {rp.status_code} при поиске GamePass #{pass_id}"}
+                    pinfo = rp.json() if rp.content else {}
+                    target_pass_name = str(pinfo.get("Name") or "")
+                    if pinfo.get("PriceInRobux") is not None:
+                        target_pass_price = int(pinfo["PriceInRobux"])
+                    creator = pinfo.get("Creator") or {}
+                    cid = creator.get("CreatorTargetId") or creator.get("Id")
+                    ctype = str(creator.get("CreatorType") or "User")
+                    if cid:
+                        scope = "groups" if ctype.lower() == "group" else "users"
+                        rg = await client.get(f"https://games.roblox.com/v2/{scope}/{cid}/games?limit=50")
+                        if rg.status_code < 400:
+                            for exp in (rg.json() or {}).get("data") or []:
+                                u_id = int(exp.get("id") or 0)
+                                root_pid = int((exp.get("rootPlace") or {}).get("id") or 0)
+                                if not u_id or not root_pid:
+                                    continue
+                                gp_list, gp_trunc = await _fetch_universe_passes(client, u_id)
+                                if any(p["id"] == pass_id for p in gp_list):
+                                    universe_id = u_id
+                                    pid = root_pid
+                                    passes = gp_list
+                                    truncated = gp_trunc
+                                    break
+                    if not pid:
+                        return {
+                            "ok": False,
+                            "target_pass_id": pass_id,
+                            "target_pass_name": target_pass_name,
+                            "target_pass_price": target_pass_price,
+                            "error": "Не удалось автоматически найти Place ID игры для этого GamePass — вставьте ссылку вида roblox.com/games/...",
+                        }
+                    return {
+                        "ok": True,
+                        "place_id": pid,
+                        "universe_id": universe_id,
+                        "target_pass_id": pass_id,
+                        "target_pass_name": target_pass_name,
+                        "target_pass_price": target_pass_price,
+                        "passes": passes,
+                        "truncated": truncated,
+                    }
+
+                ru = await client.get(f"https://apis.roblox.com/universes/v1/places/{pid}/universe")
+                if ru.status_code >= 400:
+                    return {"ok": False, "place_id": pid, "error": f"Не удалось получить Universe ID (HTTP {ru.status_code})"}
+                universe_id = int((ru.json() or {}).get("universeId") or 0)
+                if not universe_id:
+                    return {"ok": False, "place_id": pid, "error": "Universe ID не найден"}
+                passes, truncated = await _fetch_universe_passes(client, universe_id)
+                return {
+                    "ok": True,
+                    "place_id": pid,
+                    "universe_id": universe_id,
+                    "target_pass_id": 0,
+                    "target_pass_name": "",
+                    "target_pass_price": None,
+                    "passes": passes,
+                    "truncated": truncated,
+                }
+        except Exception as exc:
+            return {"ok": False, "place_id": pid, "error": str(exc)}
+
     async def manual_deliver(
         self,
         oid: str,
@@ -966,20 +1106,35 @@ class AutoRobuxAPIPlugin(BasePlugin):
         buyer_chat_id: int = 0,
         description: str = "",
         notify_buyer: bool = True,
+        check_ownership: bool | None = None,
+        allow_ambiguous_price: bool = False,
         account: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Ручной ввод ника и Place ID в приложении: запускает выдачу и уведомляет покупателя."""
+        """Ручной ввод ника и Place ID/ссылки в приложении: проверяет уникальный пасс, запускает выдачу и уведомляет."""
         clean_uname = self._extract_username_input(roblox_username) or str(roblox_username or "").strip().lstrip("@")
         if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", clean_uname):
             return {
                 "ok": False,
                 "error": "Укажите корректный Roblox username (3–20 латинских букв, цифр или _)",
             }
-        pid = self._extract_place_id_input(str(place_input or ""))
+
+        raw_place = str(place_input or "").strip()
+        pid = self._extract_place_id_input(raw_place)
+        target_info: dict[str, Any] = {}
+        if pid > 0 or self._extract_gamepass_id_input(raw_place) > 0:
+            target_info = await self.inspect_roblox_target(raw_place)
+            if target_info.get("place_id"):
+                pid = int(target_info["place_id"])
+            elif not pid:
+                return {
+                    "ok": False,
+                    "error": str(target_info.get("error") or "Не удалось определить Place ID для этой ссылки на GamePass"),
+                }
+
         if pid <= 0:
             return {
                 "ok": False,
-                "error": "Укажите корректный Place ID или ссылку на игру Roblox (не ссылку на GamePass)",
+                "error": "Укажите корректный Place ID или ссылку на игру Roblox",
             }
 
         if account and account.get("golden_key"):
@@ -1003,23 +1158,76 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     max_rate_cap = mr
                 break
 
-        if not rec:
-            ord_r = int(ordered_robux or 0) or (self._extract_robux(description) if description else 0)
-            if ord_r <= 0 and provider_robux and int(provider_robux) > 0:
-                ord_r = max(1, round(int(provider_robux) * 0.7)) if mode == "after_fee" else int(provider_robux)
-            ord_r = max(1, ord_r)
-            prov_r = (
+        if provider_robux is None and target_info.get("target_pass_price"):
+            provider_robux = int(target_info["target_pass_price"])
+
+        if rec:
+            target_prov = int(provider_robux) if provider_robux and int(provider_robux) > 0 else int(rec.get("provider_robux") or 1)
+        else:
+            ord_guess = int(ordered_robux or 0) or (self._extract_robux(description) if description else 0)
+            if ord_guess <= 0 and provider_robux and int(provider_robux) > 0:
+                ord_guess = max(1, round(int(provider_robux) * 0.7)) if mode == "after_fee" else int(provider_robux)
+            ord_guess = max(1, ord_guess)
+            target_prov = (
                 int(provider_robux)
                 if provider_robux and int(provider_robux) > 0
-                else self._calc_provider_robux(ord_r, mode, pct)
+                else self._calc_provider_robux(ord_guess, mode, pct)
             )
+
+        # Проверяем геймпассы на плейсе, чтобы гарантировать покупку именно нужного пасса
+        eff_ownership_override = check_ownership
+        passes = target_info.get("passes") or []
+        if target_info.get("ok") and passes:
+            on_sale = [p for p in passes if p.get("is_for_sale", True) and p.get("price") is not None]
+            exact_matches = [p for p in on_sale if int(p["price"]) == int(target_prov)]
+            if len(exact_matches) > 1 and not allow_ambiguous_price:
+                names = ", ".join(f"«{p['name']}»" for p in exact_matches[:5])
+                return {
+                    "ok": False,
+                    "ambiguous": True,
+                    "matches": exact_matches,
+                    "passes": on_sale,
+                    "error": (
+                        f"На плейсе {pid} найдено {len(exact_matches)} пасса по одинаковой цене {target_prov} R$: {names}. "
+                        "RBXCRATE выбирает по сумме, поэтому может купиться другой пасс! Отметьте подтверждение или смените цену."
+                    ),
+                }
+            if len(exact_matches) == 0 and not target_info.get("truncated") and len(on_sale) > 0:
+                avail = ", ".join(f"{p['name']} ({p['price']} R$)" for p in on_sale[:6])
+                return {
+                    "ok": False,
+                    "no_price_match": True,
+                    "passes": on_sale,
+                    "error": f"На плейсе {pid} нет пасса в продаже ровно за {target_prov} R$. Доступные пассы: {avail}",
+                }
+            if len(exact_matches) == 1:
+                matched_gp = exact_matches[0]
+                self._add_log(
+                    f"Заказ #{oid}: подтверждён единственный пасс «{matched_gp['name']}» ({target_prov} R$) на плейсе {pid}"
+                )
+                seller = str(matched_gp.get("seller_name") or "").lower()
+                if eff_ownership_override is None and (
+                    matched_gp.get("creator_type") == "Group" or (seller and seller != clean_uname.lower())
+                ):
+                    eff_ownership_override = False
+
+        # Если заказ ранее убирали из очереди — возвращаем в работу по ручному запуску
+        cleared = list(self.config.get("cleared_order_ids") or [])
+        if oid in cleared:
+            self.config["cleared_order_ids"] = [x for x in cleared if x != oid]
+            self._save_json(CONFIG_PATH, self.config)
+
+        if not rec:
+            ord_r = int(ordered_robux or 0) or (self._extract_robux(description) if description else 0)
+            if ord_r <= 0:
+                ord_r = max(1, round(target_prov * 0.7)) if mode == "after_fee" else target_prov
             rec = {
                 "order_id": oid,
                 "buyer_username": str(buyer_username or ""),
                 "buyer_chat_id": int(buyer_chat_id or 0),
                 "account_label": str((account or {}).get("username") or "FunPay"),
                 "ordered_robux": ord_r,
-                "provider_robux": prov_r,
+                "provider_robux": target_prov,
                 "max_rate_usd": max_rate_cap,
                 "roblox_username": "",
                 "place_id": 0,
@@ -1036,8 +1244,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
         else:
             if ordered_robux and int(ordered_robux) > 0:
                 rec["ordered_robux"] = int(ordered_robux)
-            if provider_robux and int(provider_robux) > 0:
-                rec["provider_robux"] = int(provider_robux)
+            rec["provider_robux"] = int(target_prov)
             if buyer_username and not rec.get("buyer_username"):
                 rec["buyer_username"] = str(buyer_username)
             if buyer_chat_id and not rec.get("buyer_chat_id"):
@@ -1048,6 +1255,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         rec["paused"] = False
         rec["manual_entry"] = True
         rec["notify_on_complete"] = bool(notify_buyer)
+        if eff_ownership_override is not None:
+            rec["check_ownership_override"] = bool(eff_ownership_override)
         rec["hint_sent_for_state"] = ""
         rec["updated_at"] = int(time.time())
         rec["updated_label"] = datetime.now().strftime("%d.%m, %H:%M")
@@ -1083,6 +1292,31 @@ class AutoRobuxAPIPlugin(BasePlugin):
             "merchant_name": rec.get("merchant_name"),
             "order": rec,
         }
+
+    def clear_orders(self, order_ids: list[str] | None = None, mode: str = "selected") -> int:
+        """Удаляет выбранные или все заказы из очереди и запоминает их ID, чтобы они не возвращались при синке."""
+        if mode == "all":
+            to_del = list(self.orders.keys())
+        elif mode == "done":
+            to_del = [oid for oid, r in self.orders.items() if r.get("state") in ("completed", "cancelled")]
+        else:
+            want = {str(x).strip() for x in (order_ids or []) if str(x).strip()}
+            to_del = [oid for oid in list(self.orders.keys()) if oid in want]
+        if not to_del:
+            return 0
+        for oid in to_del:
+            self.orders.pop(oid, None)
+        cleared = list(self.config.get("cleared_order_ids") or [])
+        seen = set(cleared)
+        for oid in to_del:
+            if oid not in seen:
+                cleared.append(oid)
+                seen.add(oid)
+        self.config["cleared_order_ids"] = cleared[-500:]
+        self._save_json(ORDERS_PATH, self.orders)
+        self._save_json(CONFIG_PATH, self.config)
+        self._add_log(f"Очищено заказов из очереди: {len(to_del)}")
+        return len(to_del)
 
     def create_test_sale(self, ordered_robux: int = 30) -> dict[str, Any]:
         oid = f"TEST{int(time.time()) % 10000}"
@@ -1385,6 +1619,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         is_fp_closed = any(x in fp_status for x in ("CLOSED", "COMPLET", "DONE"))
 
         existing = self.orders.get(oid)
+        if existing is None and not is_probe and oid in set(self.config.get("cleared_order_ids") or []):
+            return None
         if existing is not None:
             existing["fp_status"] = fp_status
             if is_fp_refund and existing.get("state") != "cancelled":
@@ -1591,20 +1827,27 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
     @staticmethod
     def _extract_place_id_input(msg: str) -> int:
-        """Извлекает Place ID из ссылки на плейс, placeId=... или числа (исключая game-pass)."""
+        """Извлекает Place ID из ссылки на плейс (/games/..., /places/...), placeId=... или числа (до 20 цифр)."""
         s = (msg or "").strip()
         low_s = s.lower()
         if not s or "game-pass" in low_s or "/pass" in low_s:
             return 0
         m = (
-            re.search(r"(?:games|places)(?:/|%2f)(\d{4,15})", s, re.IGNORECASE)
-            or re.search(r"[?&]placeId=(\d{4,15})", s, re.IGNORECASE)
+            re.search(r"(?:games|places)(?:/|%2f)(\d{4,20})", s, re.IGNORECASE)
+            or re.search(r"[?&]placeId=(\d{4,20})", s, re.IGNORECASE)
             or re.fullmatch(
-                r"(?:(?:place\s*)?id\s*[:=\-–—]?\s*|плейс\s*[:=\-–—]?\s*)?(\d{4,15})[!.,]*",
+                r"(?:(?:place\s*)?id\s*[:=\-–—]?\s*|плейс\s*[:=\-–—]?\s*)?(\d{4,20})[!.,]*",
                 s,
                 re.IGNORECASE,
             )
         )
+        return int(m.group(1)) if m else 0
+
+    @staticmethod
+    def _extract_gamepass_id_input(msg: str) -> int:
+        """Извлекает GamePass ID из ссылки вида roblox.com/game-pass/123456/..."""
+        s = (msg or "").strip()
+        m = re.search(r"game-pass(?:es)?(?:/|%2f)(\d{4,20})", s, re.IGNORECASE)
         return int(m.group(1)) if m else 0
 
     @staticmethod
@@ -1680,19 +1923,27 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self._save_json(ORDERS_PATH, self.orders)
         await self._send_fp_chat(cid, self._render_continue(rec), account)
 
-    async def resume_stale_orders(self) -> int:
-        """Досылает стартовые сообщения по заказам, где бот промолчал (например, был выключен)."""
-        if not self.config.get("enabled"):
+    async def resume_stale_orders(
+        self, order_ids: list[str] | None = None, force: bool = False
+    ) -> int:
+        """Досылает стартовые сообщения по заказам (всем подходящим или выбранным order_ids)."""
+        selected_set = {str(x).strip() for x in (order_ids or []) if str(x).strip()} if order_ids is not None else None
+        if selected_set is None and not self.config.get("enabled"):
             return 0
-        acc = dict(self._account_auth)
-        if not acc.get("golden_key"):
+        gk, ua = await self._get_fp_auth()
+        if not gk:
             return 0
+        acc = dict(self._account_auth) or {"golden_key": gk, "user_agent": ua, "username": ""}
         active_states = ("await_start_cmd", "await_username", "await_place_id", "await_confirm", "await_fix")
         bot_name = str(acc.get("username") or "")
         sent = 0
         for oid, rec in list(self.orders.items()):
             try:
-                if rec.get("paused") or rec.get("greeted") or rec.get("state") not in active_states:
+                if selected_set is not None and oid not in selected_set:
+                    continue
+                if rec.get("paused") or rec.get("state") not in active_states:
+                    continue
+                if not force and rec.get("greeted"):
                     continue
                 cid = int(rec.get("buyer_chat_id") or 0)
                 if not cid:
@@ -1702,15 +1953,15 @@ class AutoRobuxAPIPlugin(BasePlugin):
                         self._save_json(ORDERS_PATH, self.orders)
                 if not cid:
                     continue
-                if await self._was_opener_sent(rec, bot_name, acc):
+                if not force and await self._was_opener_sent(rec, bot_name, acc):
                     if not rec.get("greeted"):
                         rec["greeted"] = True
                         rec["buyer_chat_id"] = cid
                         self._save_json(ORDERS_PATH, self.orders)
                     continue
-                if not self._can_retry_opener(oid):
+                if not force and not self._can_retry_opener(oid):
                     continue
-                if await self.send_opener(oid, acc):
+                if await self.send_opener(oid, acc, force=force):
                     sent += 1
             except Exception as exc:
                 self._add_log(f"Заказ #{oid}: ошибка автовосстановления ({exc})", "WARN")
