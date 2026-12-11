@@ -33,7 +33,10 @@ DEFAULT_TEMPLATES = {
         "📋 Что нужно сделать для успешной выдачи:\n"
         "1️⃣ Создайте GamePass ровно на {provider_robux} R$ (вам придёт {ordered_robux} R$) и отключите Regional Pricing.\n"
         "2️⃣ Сделайте ваш плейс (игру) публичным (Public).\n"
-        "3️⃣ Подготовьте ссылку именно на страницу игры (плейс) вида https://www.roblox.com/games/1234567890/ (НЕ ссылку на сам GamePass!).\n\n"
+        "3️⃣ Подготовьте ОДНУ из трёх ссылок:\n"
+        "   • ссылку на игру — https://www.roblox.com/games/1234567890/\n"
+        "   • ссылку на GamePass — https://www.roblox.com/game-pass/123456789/\n"
+        "   • ссылку из режима разработчика — https://create.roblox.com/dashboard/creations/experiences/123456789/overview\n\n"
         "▶️ Когда будете готовы, напишите команду: !выдать\n\n"
         "📌 Команды: !выдать — начать выдачу | !гайд — подробная инструкция | !режим — как считается комиссия"
     ),
@@ -55,7 +58,9 @@ DEFAULT_TEMPLATES = {
     ),
     "continue_need_username": "1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).",
     "continue_need_place_id": (
-        "2️⃣ Отправьте Place ID игры или ссылку вида https://www.roblox.com/games/1234567890/ "
+        "2️⃣ Отправьте одну из трёх ссылок: 🎮 на игру (roblox.com/games/...), "
+        "🎫 на GamePass (roblox.com/game-pass/...) или 🛠 из режима разработчика "
+        "(create.roblox.com/.../experiences/...) — я сам найду игру и проверю цену "
         "(ник: {roblox_username})."
     ),
     "continue_need_confirm": (
@@ -78,12 +83,22 @@ DEFAULT_TEMPLATES = {
     ),
     "ask_place_id": (
         "✅ Ник принят: {roblox_username}.\n\n"
-        "2️⃣ Отправьте ссылку ИМЕННО на вашу публичную игру (плейс) вида https://www.roblox.com/games/1234567890/ "
-        "(НЕ на сам GamePass!) — внутри должен быть пасс на {provider_robux} R$.\n"
+        "2️⃣ Отправьте ОДНУ из трёх ссылок:\n\n"
+        "🎮 Ссылку на игру (плейс):\n"
+        "https://www.roblox.com/games/1234567890/\n\n"
+        "🎫 Или ссылку на GamePass:\n"
+        "https://www.roblox.com/game-pass/123456789/\n\n"
+        "🛠 Или ссылку из режима разработчика (Studio):\n"
+        "https://create.roblox.com/dashboard/creations/experiences/123456789/overview\n\n"
+        "💎 GamePass должен стоить ровно {provider_robux} R$.\n"
         "(Чтобы изменить ник — отправьте -)"
     ),
     "invalid_place_id": (
-        "⚠️ Не удалось распознать Place ID. Отправьте только число или ссылку на игру Roblox (или - для сброса)."
+        "⚠️ Не удалось распознать ссылку. Отправьте ОДНУ из трёх:\n"
+        "🎮 ссылку на игру (roblox.com/games/...),\n"
+        "🎫 ссылку на GamePass (roblox.com/game-pass/...) или\n"
+        "🛠 ссылку из режима разработчика (create.roblox.com/.../experiences/...).\n"
+        "Чтобы изменить ник — отправьте -."
     ),
     "confirm_data": (
         "3️⃣ Проверьте данные заказа #{order_id}:\n\n"
@@ -128,7 +143,10 @@ DEFAULT_TEMPLATES = {
         "2️⃣ Перейдите в Monetization → Passes → Create a Pass.\n"
         "3️⃣ Откройте созданный пасс → Sales → включите «Item for Sale».\n"
         "4️⃣ Укажите точную цену в Robux, отключите Regional Pricing и нажмите Save Changes.\n"
-        "5️⃣ Откройте страницу игры на roblox.com и отправьте ссылку вида https://www.roblox.com/games/1234567890/"
+        "5️⃣ Пришлите мне одну из трёх ссылок:\n"
+        "   • на игру — https://www.roblox.com/games/1234567890/\n"
+        "   • на GamePass — https://www.roblox.com/game-pass/123456789/\n"
+        "   • из режима разработчика — https://create.roblox.com/dashboard/creations/experiences/123456789/overview"
     ),
     "cmd_mode": (
         "ℹ️ Режим выдачи Robux: {calc_mode_label}\n\n"
@@ -141,7 +159,7 @@ DEFAULT_TEMPLATES = {
     "robux_changed": (
         "✏️ Продавец изменил количество выдачи по заказу #{order_id}:\n"
         "🎫 Создайте GamePass ровно на: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n"
-        "🌍 Убедитесь, что плейс публичный (Public), и подготовьте ссылку именно на игру.\n\n"
+        "🌍 Убедитесь, что плейс публичный (Public), и подготовьте одну из трёх ссылок (на игру, на GamePass или из режима разработчика).\n\n"
         "▶️ Напишите команду !выдать, чтобы встать на выдачу товара!"
     ),
 }
@@ -150,6 +168,7 @@ DEFAULT_CONFIG = {
     "enabled": False,
     "require_start_command": True,
     "api_key": "",
+    "templates_version": 2,
     "merchants": [],  # [{"id": str, "name": str, "rate": float, "api_key": str, "enabled": bool}]
     "delivery_method": "gamepass",
     "is_pre_order": True,
@@ -234,6 +253,29 @@ class AutoRobuxAPIPlugin(BasePlugin):
         tpl = dict(DEFAULT_TEMPLATES)
         if isinstance(cfg.get("templates"), dict):
             tpl.update({k: v for k, v in cfg["templates"].items() if isinstance(v, str) and v.strip()})
+        # Миграция шаблонов: при обновлении плагина принудительно обновляем
+        # «канареечные» ключи на новые формулировки (приём 4 типов ссылок).
+        # Индивидуально отредактированные пользователем тексты других ключей не трогаем.
+        # Важно: версию берём из сохранённого raw_cfg, а не из DEFAULT_CONFIG —
+        # иначе у свежего пользователя всегда стоит актуальная версия и миграция пропускается.
+        try:
+            saved_ver = int((raw_cfg if isinstance(raw_cfg, dict) else {}).get("templates_version") or 0)
+        except (TypeError, ValueError):
+            saved_ver = 0
+        cfg["templates_version"] = 2
+        if saved_ver < 2:
+            _MIGRATE_KEYS = (
+                "ask_start_cmd",
+                "ask_place_id",
+                "invalid_place_id",
+                "continue_need_place_id",
+                "cmd_guide",
+                "robux_changed",
+            )
+            for k in _MIGRATE_KEYS:
+                if k in DEFAULT_TEMPLATES:
+                    tpl[k] = DEFAULT_TEMPLATES[k]
+            cfg["templates_version"] = 2
         cfg["templates"] = tpl
         self.config = cfg
         raw_orders = self._load_json(ORDERS_PATH, {})
@@ -251,6 +293,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
             except Exception:
                 pass
             self._add_log(f"Восстановлено заказов из бандла: {len(self.orders)}")
+        # Персистим конфиг после миграции шаблонов (templates_version -> 2)
+        if int(cfg.get("templates_version") or 0) >= 2:
+            try:
+                self._save_json(CONFIG_PATH, self.config)
+            except Exception:
+                pass
 
     def _add_log(self, message: str, level: str = "INFO") -> None:
         lvl_up = level.upper()
@@ -1001,7 +1049,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         raw = str(target or "").strip()
         pid = self._extract_place_id_input(raw)
         pass_id = self._extract_gamepass_id_input(raw)
-        if not pid and not pass_id:
+        exp_id = self._extract_create_experience_id(raw)
+        if not pid and not pass_id and not exp_id:
             return {"ok": False, "error": "Не распознан Place ID или ссылка на игру / GamePass"}
 
         async def _fetch_universe_passes(client: httpx.AsyncClient, uid: int) -> tuple[list[dict[str, Any]], bool]:
@@ -1058,6 +1107,36 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 truncated = False
                 target_pass_name = ""
                 target_pass_price: int | None = None
+
+                if exp_id and not pid and not pass_id:
+                    # create.roblox.com ссылка — это universeId. Конвертируем в root placeId.
+                    # Рабочий эндпоинт: games.roblox.com/v1/games?universeIds={id} -> data[0].rootPlaceId
+                    root_pid = 0
+                    rg2 = await client.get(f"https://games.roblox.com/v1/games?universeIds={exp_id}")
+                    if rg2.status_code < 400:
+                        data = (rg2.json() or {}).get("data") or []
+                        if data:
+                            root_pid = int(data[0].get("rootPlaceId") or 0)
+                    if not root_pid:
+                        return {
+                            "ok": False,
+                            "experience_id": exp_id,
+                            "error": "Не удалось найти Place ID по ссылке create.roblox.com. Отправьте обычную ссылку на игру roblox.com/games/...",
+                        }
+                    universe_id = exp_id
+                    pid = root_pid
+                    passes, truncated = await _fetch_universe_passes(client, universe_id)
+                    return {
+                        "ok": True,
+                        "place_id": pid,
+                        "universe_id": universe_id,
+                        "experience_id": exp_id,
+                        "target_pass_id": 0,
+                        "target_pass_name": "",
+                        "target_pass_price": None,
+                        "passes": passes,
+                        "truncated": truncated,
+                    }
 
                 if pass_id and not pid:
                     rp = await client.get(f"https://apis.roblox.com/game-passes/v1/game-passes/{pass_id}/product-info")
@@ -1888,6 +1967,27 @@ class AutoRobuxAPIPlugin(BasePlugin):
         return int(m.group(1)) if m else 0
 
     @staticmethod
+    def _extract_create_experience_id(msg: str) -> int:
+        """Извлекает universeId (опыт) из ссылки create.roblox.com вида
+        /dashboard/creations/experiences/7370624204/overview.
+
+        Это НЕ placeId — для выдачи нужно сконвертировать в root placeId
+        через Roblox API (см. inspect_roblox_target).
+        """
+        s = (msg or "").strip()
+        # create.roblox.com/dashboard/creations/experiences/7370624204/...
+        m = re.search(
+            r"(?:create\.roblox\.com|roblox\.com)/dashboard/creations/experiences(?:/|%2f)(\d{4,20})",
+            s,
+            re.IGNORECASE,
+        )
+        if m:
+            return int(m.group(1))
+        # универсальный: /experiences/ID (без create)
+        m = re.search(r"/experiences/(\d{4,20})", s, re.IGNORECASE)
+        return int(m.group(1)) if m else 0
+
+    @staticmethod
     def _extract_gamepass_id_input(msg: str) -> int:
         """Извлекает GamePass ID из ссылки вида roblox.com/game-pass/123456/..."""
         s = (msg or "").strip()
@@ -1895,12 +1995,13 @@ class AutoRobuxAPIPlugin(BasePlugin):
         return int(m.group(1)) if m else 0
 
     async def _resolve_place_from_message(self, msg: str, rec: dict[str, Any]) -> tuple[int, str]:
-        """Распознаёт Place ID из ссылки на плейс/числа или вычисляет его по ссылке на GamePass."""
+        """Распознаёт Place ID из ссылки на плейс/числа, GamePass или create.roblox.com (опыт)."""
         pid = self._extract_place_id_input(msg)
         if pid > 0:
             return pid, ""
         gp_id = self._extract_gamepass_id_input(msg)
-        if gp_id <= 0:
+        exp_id = self._extract_create_experience_id(msg)
+        if gp_id <= 0 and exp_id <= 0:
             return 0, ""
         info = await self.inspect_roblox_target(msg)
         if info.get("ok") and info.get("place_id"):
@@ -1911,9 +2012,14 @@ class AutoRobuxAPIPlugin(BasePlugin):
                     f"⚠️ По этой ссылке GamePass стоит {tp} R$, а для заказа #{rec['order_id']} "
                     f"нужен GamePass ровно на {req_p} R$. Измените цену и отправьте ссылку снова (или - для сброса)."
                 )
-            self._add_log(
-                f"Заказ #{rec['order_id']}: по ссылке GamePass #{gp_id} определён Place ID {info['place_id']}"
-            )
+            if gp_id:
+                self._add_log(
+                    f"Заказ #{rec['order_id']}: по ссылке GamePass #{gp_id} определён Place ID {info['place_id']}"
+                )
+            else:
+                self._add_log(
+                    f"Заказ #{rec['order_id']}: по ссылке create.roblox.com (опыт #{exp_id}) определён Place ID {info['place_id']}"
+                )
             return int(info["place_id"]), ""
         return 0, str(
             info.get("error")
@@ -1976,6 +2082,27 @@ class AutoRobuxAPIPlugin(BasePlugin):
             self._save_json(ORDERS_PATH, self.orders)
             await self._send_fp_chat(cid, self._render_tpl("confirm_data", rec), account)
             return
+        if (
+            st == "await_place_id"
+            and not pid
+            and (
+                self._extract_gamepass_id_input(msg) > 0
+                or self._extract_create_experience_id(msg) > 0
+            )
+        ):
+            # Покупатель прислал ссылку на GamePass или create.roblox.com вместо плейса — определяем Place ID автоматически
+            pid2, gp_err = await self._resolve_place_from_message(msg, rec)
+            if pid2:
+                rec["place_id"] = pid2
+                rec["state"] = "await_confirm"
+                rec["rbx_status"] = "Ждёт подтверждения"
+                rec["updated_at"] = int(time.time())
+                self._save_json(ORDERS_PATH, self.orders)
+                await self._send_fp_chat(cid, self._render_tpl("confirm_data", rec), account)
+                return
+            if gp_err:
+                await self._send_fp_chat(cid, gp_err, account)
+                return
         if st in ("await_confirm", "await_fix") and sig == "+":
             res = await self.force_order(str(rec.get("order_id")))
             if res.get("ok"):
