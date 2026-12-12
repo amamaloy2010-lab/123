@@ -9,6 +9,7 @@ export default function OrdersPage({ onOpenChat }) {
   const [filter, setFilter] = useState("active"); // active | closed | all
   const [search, setSearch] = useState("");
   const [busyId, setBusyId] = useState("");
+  const [error, setError] = useState("");
   const [manualOrderId, setManualOrderId] = useState("");
   const [manualNoticeById, setManualNoticeById] = useState({});
   const [autoState, setAutoState] = useState(null);
@@ -52,15 +53,23 @@ export default function OrdersPage({ onOpenChat }) {
   });
 
   const handleOpenBuyerChat = async (order) => {
-    if (order.buyer_chat_id && onOpenChat) {
-      onOpenChat(order.buyer_chat_id);
+    if (!onOpenChat) return;
+    if (order.buyer_chat_id) {
+      onOpenChat(Number(order.buyer_chat_id));
       return;
     }
-    if (!order.buyer || !onOpenChat) return;
+    if (!order.buyer) return;
     setBusyId(order.order_id);
     try {
       const res = await getChatByUsername(order.buyer);
-      if (res?.chat_id) onOpenChat(res.chat_id);
+      if (res?.chat_id) {
+        onOpenChat(Number(res.chat_id));
+      } else {
+        setError(`Чат с ${order.buyer} не найден`);
+      }
+    } catch (e) {
+      // Раньше здесь не было catch: ошибка 404 «проглатывалась» и переход не происходил
+      setError(e?.response?.data?.detail || `Не удалось открыть чат с ${order.buyer}`);
     } finally {
       setBusyId("");
     }
@@ -131,6 +140,15 @@ export default function OrdersPage({ onOpenChat }) {
           </button>
         </div>
       </div>
+
+      {error && (
+        <div className="mb-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 flex items-center justify-between gap-2">
+          <div className="text-xs text-amber-200">{error}</div>
+          <button type="button" onClick={() => setError("")} className="text-amber-300 hover:text-white text-xs">
+            ✕
+          </button>
+        </div>
+      )}
 
       {filtered.length === 0 ? (
         <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-8 text-center text-xs text-zinc-400">

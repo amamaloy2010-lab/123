@@ -100,8 +100,12 @@ export default function Dashboard() {
   };
 
   const openChat = (chatId) => {
-    setActiveChatId(chatId);
+    const id = Number(chatId) || null;
+    // Сбрасываем и заново ставим — чтобы повторное нажатие на тот же чат
+    // тоже срабатывало (useEffect в InboxPage зависит от initialChatId).
+    setActiveChatId(null);
     setActiveTab("inbox");
+    setTimeout(() => setActiveChatId(id), 0);
   };
 
   const renderPage = () => {
