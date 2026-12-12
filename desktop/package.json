@@ -1,9 +1,20 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.40",
+  "version": "1.0.41",
   "releases": [
     {
       "version": "1.0.41",
+      "channel": "Stable",
+      "date": "2026-12-12T08:00:00Z",
+      "title": "Desktop 1.0.41",
+      "heading": "Новый дизайн Neon Glass",
+      "changelog": [
+        "Стеклянные карточки, неоновые акценты и новое боковое меню",
+        "Плавные переходы, анимации и тумблеры"
+      ]
+    },
+    {
+      "version": "1.0.40",
       "channel": "Stable",
       "date": "2026-12-12T15:00:00Z",
       "title": "Desktop Рё Worker 1.0.40",
