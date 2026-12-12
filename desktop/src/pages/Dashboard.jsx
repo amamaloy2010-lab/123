@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import appPkg from "../../package.json";
-import { formatWorkerError } from "../api/workerApi";
+import { createClient, formatWorkerError, getWorkerBaseUrl } from "../api/workerApi";
 import ProxiesTab from "../components/settings/ProxiesTab";
 import { usePulse } from "../context/PulseContext";
 import { fetchRemotePackageJson, isNewerVersion, runFullSystemUpdate } from "../utils/updater";
@@ -31,6 +31,17 @@ export default function Dashboard() {
   const [updateVersion, setUpdateVersion] = useState("");
   const [updateNotes, setUpdateNotes] = useState([]);
   const [updateDismissed, setUpdateDismissed] = useState(false);
+
+  // Запоминаем, что эту версию пользователь уже видел/закрыл,
+  // чтобы окно не всплывало каждую минуту.
+  const dismissUpdate = () => {
+    setUpdateDismissed(true);
+    try {
+      if (updateVersion) localStorage.setItem("update_dismissed_for", updateVersion);
+    } catch {
+      /* ignore */
+    }
+  };
   const [updating, setUpdating] = useState(false);
   const [updateMsg, setUpdateMsg] = useState("");
 
@@ -40,11 +51,30 @@ export default function Dashboard() {
       try {
         const curVer = (await window.electronAPI?.getUiVersion?.()) || APP_VERSION;
         const pkg = await fetchRemotePackageJson();
-        if (!cancelled && pkg?.version && isNewerVersion(pkg.version, curVer)) {
-          if (localStorage.getItem("updated_to_version") !== pkg.version) {
-            setUpdateVersion(pkg.version);
-            setUpdateNotes(Array.isArray(pkg.changelog) ? pkg.changelog : []);
+        if (cancelled || !pkg?.version) return;
+
+        // Проверяем ОТСТАВАНИЕ любого компонента: UI или Worker.
+        // Иначе при обновлении только Worker (или только UI) напоминание не появлялось.
+        const uiNeeds = isNewerVersion(pkg.version, curVer);
+        let workerNeeds = false;
+        try {
+          const base = (workerUrl || getWorkerBaseUrl() || "").replace(/\/+$/, "");
+          if (base) {
+            const h = await createClient(base).get("/health", { timeout: 8000 });
+            const wVer = h?.data?.version || "";
+            workerNeeds = Boolean(pkg.version && (!wVer || isNewerVersion(pkg.version, wVer)));
           }
+        } catch {
+          /* worker недоступен — не блокируем уведомление об UI */
+        }
+
+        // Отдельно запоминаем «эту версию уже видел», чтобы не спамить бесконечно
+        const dismissedFor = localStorage.getItem("update_dismissed_for");
+        if ((uiNeeds || workerNeeds) && dismissedFor !== pkg.version) {
+          setUpdateVersion(pkg.version);
+          setUpdateNotes(Array.isArray(pkg.changelog) ? pkg.changelog : []);
+        } else if (!uiNeeds && !workerNeeds) {
+          setUpdateVersion("");
         }
       } catch {
         // ignore network errors
@@ -167,7 +197,7 @@ export default function Dashboard() {
               <button
                 type="button"
                 disabled={updating}
-                onClick={() => setUpdateDismissed(true)}
+                onClick={dismissUpdate}
                 className="w-7 h-7 rounded-lg text-zinc-400 hover:text-white hover:bg-[#1C1C22] flex items-center justify-center text-xs"
                 title="Закрыть"
               >
@@ -195,7 +225,7 @@ export default function Dashboard() {
               <button
                 type="button"
                 disabled={updating}
-                onClick={() => setUpdateDismissed(true)}
+                onClick={dismissUpdate}
                 className="px-3.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white transition disabled:opacity-50"
               >
                 Позже
