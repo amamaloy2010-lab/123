@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { usePulse } from "../context/PulseContext";
+import NewsPanel, { NotificationsPanel } from "../components/TopPanels";
 
 export default function DashboardLayout({
   activeTab,
@@ -9,10 +10,13 @@ export default function DashboardLayout({
   onLogout,
   children,
 }) {
-  const { profile, chats, plugins, logs, socketConnected, workerUrl, syncAll, syncing, appPrefs, updateAppPrefs } =
+  const { profile, chats, plugins, logs, socketConnected, workerUrl, syncAll, syncing, appPrefs, updateAppPrefs, orders } =
     usePulse();
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
   const [helpMenuOpen, setHelpMenuOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [newsOpen, setNewsOpen] = useState(false);
+  const [newsUnread, setNewsUnread] = useState(true);
   const [toolsOpen, setToolsOpen] = useState(true);
   const [diagOpen, setDiagOpen] = useState(false);
   const [docNote, setDocNote] = useState(false);
@@ -25,6 +29,8 @@ export default function DashboardLayout({
 
   const menuRef = useRef(null);
   const helpRef = useRef(null);
+  const notifRef = useRef(null);
+  const newsRef = useRef(null);
 
   const unreadCount = chats.filter((c) => c.unread).length;
   const isLocal = workerUrl.includes("127.0.0.1") || workerUrl.includes("localhost");
@@ -41,6 +47,12 @@ export default function DashboardLayout({
       if (helpRef.current && !helpRef.current.contains(e.target)) {
         setHelpMenuOpen(false);
         setDocNote(false);
+      }
+      if (notifRef.current && !notifRef.current.contains(e.target)) {
+        setNotifOpen(false);
+      }
+      if (newsRef.current && !newsRef.current.contains(e.target)) {
+        setNewsOpen(false);
       }
     };
     const onKeyDown = (e) => {
@@ -327,14 +339,60 @@ export default function DashboardLayout({
             </div>
 
             {/* Notification Bell */}
-            <button
-              type="button"
-              onClick={() => onTabChange("settings")}
-              className="w-8 h-8 rounded-lg bg-[#141418] border border-[#23232A] flex items-center justify-center text-xs text-zinc-300 hover:text-white"
-              title="Настройки уведомлений"
-            >
-              🔔
-            </button>
+            <div className="relative" ref={notifRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setNotifOpen((v) => !v);
+                  setNewsOpen(false);
+                  setHelpMenuOpen(false);
+                  setAvatarMenuOpen(false);
+                }}
+                className="relative w-8 h-8 rounded-lg bg-[#141418] border border-[#23232A] flex items-center justify-center text-xs text-zinc-300 hover:text-white"
+                title="Уведомления"
+              >
+                🔔
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-1 rounded-full bg-[#22C55E] text-[9px] font-bold text-black flex items-center justify-center">
+                    {unreadCount > 9 ? "9+" : unreadCount}
+                  </span>
+                )}
+              </button>
+              <NotificationsPanel
+                open={notifOpen}
+                onClose={() => setNotifOpen(false)}
+                onNavigate={onTabChange}
+                orders={orders}
+                chats={chats}
+                profile={profile}
+              />
+            </div>
+
+            {/* News (газета) */}
+            <div className="relative" ref={newsRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewsOpen((v) => !v);
+                  setNewsUnread(false);
+                  setNotifOpen(false);
+                  setHelpMenuOpen(false);
+                  setAvatarMenuOpen(false);
+                }}
+                className="relative w-8 h-8 rounded-lg bg-[#141418] border border-[#23232A] flex items-center justify-center text-zinc-300 hover:text-white"
+                title="Новости и обновления"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                  <path d="M4 5h13a2 2 0 0 1 2 2v10a2 2 0 0 0 2 2H6a2 2 0 0 1-2-2V5Z" />
+                  <path d="M4 5a2 2 0 0 0-2 2v1h2" />
+                  <path d="M8 9h7M8 12.5h7M8 16h4" />
+                </svg>
+                {newsUnread && (
+                  <span className="absolute -top-1 -right-1 w-[8px] h-[8px] rounded-full bg-[#22C55E]" />
+                )}
+              </button>
+              <NewsPanel open={newsOpen} onClose={() => setNewsOpen(false)} onNavigate={onTabChange} />
+            </div>
 
             {/* Top-right Avatar + Dropdown Menu */}
             <div className="relative" ref={menuRef}>

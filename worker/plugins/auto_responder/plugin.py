@@ -330,8 +330,8 @@ class AutoResponderPlugin(BasePlugin):
         etype = data.get("type")
         if etype == "new_message":
             await self._handle_message(data)
-        elif etype == "new_review":
-            await self._handle_review(data)
+        # Ответы на отзывы настраиваются в аккаунте FunPay (Cardinal),
+        # поэтому плагин на событие new_review не реагирует.
 
     async def _handle_message(self, data: dict[str, Any]) -> None:
         ch = data.get("chat") or {}

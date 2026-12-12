@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+﻿import { useEffect, useMemo, useState } from "react";
 import {
   fetchAutoResponderState,
   testAutoResponder,
@@ -6,11 +6,10 @@ import {
 } from "../../api/pluginsApi";
 
 const TABS = [
-  { id: "greeting", label: "Приветствия" },
-  { id: "keywords", label: "Ключевые слова" },
-  { id: "commands", label: "Команды" },
-  { id: "reviews", label: "Отзывы" },
-  { id: "logs", label: "Логи" },
+  { id: "greeting", label: "Приветствия", icon: "👋" },
+  { id: "keywords", label: "Ключевые слова", icon: "🔑" },
+  { id: "commands", label: "Команды", icon: "⌨️" },
+  { id: "logs", label: "Логи", icon: "📜" },
 ];
 const MODES = [
   { id: "exact", label: "точно" },
@@ -334,72 +333,6 @@ export default function AutoResponderView({ onToggleStart, onToggleStop } = {}) 
       );
     }
 
-    if (tab === "reviews") {
-      const rt = cfg.review_templates || {};
-      const setReview = (star, val) =>
-        setField("review_templates", { ...rt, [String(star)]: val });
-      return (
-        <div className={`${cardCls} space-y-3`}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-white">Ответы на отзывы</h3>
-              <p className="text-[11px] text-zinc-400">Отдельный текст для каждой оценки 1–5★</p>
-            </div>
-            <label className="flex items-center gap-2 text-xs text-zinc-300">
-              <input
-                type="checkbox"
-                checked={Boolean(cfg.reviews_enabled)}
-                onChange={(e) => setField("reviews_enabled", e.target.checked)}
-                className="accent-[#22C55E]"
-              />
-              Включено
-            </label>
-          </div>
-
-          <div className="grid sm:grid-cols-2 gap-2">
-            <label className="text-[11px] text-zinc-400">
-              Задержка, сек
-              <input
-                type="number"
-                min="0"
-                value={cfg.review_delay_sec ?? 5}
-                onChange={(e) => setField("review_delay_sec", Number(e.target.value))}
-                className={`${inputCls} mt-1`}
-              />
-            </label>
-            <label className="flex items-end gap-2 text-[11px] text-zinc-400 pb-2">
-              <input
-                type="checkbox"
-                checked={Boolean(cfg.review_skip_empty)}
-                onChange={(e) => setField("review_skip_empty", e.target.checked)}
-                className="accent-[#22C55E]"
-              />
-              Пропускать пустые отзывы
-            </label>
-          </div>
-
-          {[5, 4, 3, 2, 1].map((star) => (
-            <label key={star} className="block text-[11px] text-zinc-400">
-              <span className="text-amber-400">{"★".repeat(star)}</span>{" "}
-              <span className="text-zinc-500">({star})</span>
-              <textarea
-                rows={2}
-                value={rt[String(star)] ?? ""}
-                onChange={(e) => setReview(star, e.target.value)}
-                placeholder={`Ответ на ${star}★`}
-                className={`${inputCls} mt-1 font-mono`}
-              />
-            </label>
-          ))}
-          <div className="text-[11px] text-zinc-500">
-            Переменные: <code className="text-zinc-300">{"{buyer_name}"}</code>{" "}
-            <code className="text-zinc-300">{"{rating}"}</code>{" "}
-            <code className="text-zinc-300">{"{review_text}"}</code>{" "}
-            <code className="text-zinc-300">{"{order_title}"}</code>
-          </div>
-        </div>
-      );
-    }
 
     const logs = state?.logs || [];
     return (
@@ -439,7 +372,7 @@ export default function AutoResponderView({ onToggleStart, onToggleStop } = {}) 
               </span>
             </h2>
             <p className="text-[11px] text-zinc-400">
-              Приветствия, ключевые слова, команды и ответы на отзывы
+              Приветствия, ключевые слова и команды в чате
             </p>
           </div>
         </div>
@@ -481,30 +414,37 @@ export default function AutoResponderView({ onToggleStart, onToggleStop } = {}) 
         </div>
       )}
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 border border-[#1F1F24] rounded-2xl divide-x divide-[#1F1F24] bg-[#111114]">
+      {/* Статистика */}
+      <div className="grid grid-cols-3 border border-[#1F1F24] rounded-2xl divide-x divide-[#1F1F24] bg-[#111114] overflow-hidden">
         {[
-          { label: "Приветствий", val: stats.greetings || 0 },
-          { label: "По ключевым", val: stats.keywords || 0 },
-          { label: "Команд", val: stats.commands || 0 },
-          { label: "На отзывы", val: stats.reviews || 0 },
+          { label: "Приветствий", val: stats.greetings || 0, icon: "👋", color: "text-[#22C55E]" },
+          { label: "По ключевым", val: stats.keywords || 0, icon: "🔑", color: "text-sky-400" },
+          { label: "Команд", val: stats.commands || 0, icon: "⌨️", color: "text-violet-400" },
         ].map((c) => (
-          <div key={c.label} className="p-4">
-            <div className="text-[11px] text-zinc-400">{c.label}</div>
-            <div className="text-lg font-bold text-white mt-1">{c.val}</div>
+          <div key={c.label} className="px-4 py-3">
+            <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+              <span>{c.icon}</span>
+              {c.label}
+            </div>
+            <div className={`text-2xl font-bold mt-1 ${c.color}`}>{c.val}</div>
           </div>
         ))}
       </div>
 
-      <div className="flex flex-wrap gap-1 bg-[#111114] border border-[#1F1F24] rounded-2xl p-1">
+      {/* Табы */}
+      <div className="flex flex-wrap gap-1 bg-[#111114] border border-[#1F1F24] rounded-2xl p-1.5">
         {TABS.map((t) => (
           <button
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`px-3 py-1.5 rounded-xl text-xs transition ${
-              tab === t.id ? "bg-[#1C1C22] text-white" : "text-zinc-400 hover:text-zinc-200"
+            className={`px-3.5 py-2 rounded-xl text-xs font-medium transition flex items-center gap-1.5 ${
+              tab === t.id
+                ? "bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30"
+                : "text-zinc-400 hover:text-zinc-200 border border-transparent"
             }`}
           >
+            <span>{t.icon}</span>
             {t.label}
           </button>
         ))}
