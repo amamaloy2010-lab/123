@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { startPlugin, stopPlugin } from "../api/workerApi";
 import AutoRobuxView from "../components/plugins/AutoRobuxView";
+import AutoResponderView from "../components/plugins/AutoResponderView";
 import { usePulse } from "../context/PulseContext";
 
 const CATEGORIES = [
@@ -111,7 +112,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-[#18181B] border border-[#27272A] flex items-center justify-center text-lg">
-              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : "🔌"}
+              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : "🔌"}
             </div>
             <div>
               <h1 className="text-lg font-bold text-white">{targetConfigPlugin.name}</h1>
@@ -239,6 +240,41 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
             )
           )
         }
+      />
+    );
+  }
+
+  if (openedPlugin && openedPlugin.name === "AutoResponder") {
+    return (
+      <AutoResponderView
+        onToggleStart={async () => {
+          try {
+            await startPlugin("AutoResponder");
+            setPlugins((prev) =>
+              prev.map((item) =>
+                item.name === "AutoResponder"
+                  ? { ...item, running: true, enabled: true, status: "running" }
+                  : item
+              )
+            );
+          } catch {
+            /* ignore */
+          }
+        }}
+        onToggleStop={async () => {
+          try {
+            await stopPlugin("AutoResponder");
+            setPlugins((prev) =>
+              prev.map((item) =>
+                item.name === "AutoResponder"
+                  ? { ...item, running: false, enabled: false, status: "stopped" }
+                  : item
+              )
+            );
+          } catch {
+            /* ignore */
+          }
+        }}
       />
     );
   }

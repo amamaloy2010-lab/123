@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  createAutoReplyRule,
   createClient,
-  deleteAutoReplyRule,
   deliverOrder,
   getChatMessages,
   sendChatMessage,
@@ -65,8 +63,7 @@ function ChatImage({ url }) {
 }
 
 export default function InboxPage({ initialChatId }) {
-  const { chats, orders, profile, syncAll, autoReplyRules, setAutoReplyRules, chatMsgsCacheRef } = usePulse();
-  const [viewMode, setViewMode] = useState("chats"); // chats | autoreply
+  const { chats, orders, profile, syncAll, chatMsgsCacheRef } = usePulse();
   const [chatFilter, setChatFilter] = useState("all"); // all | unread
   const [selectedChatId, setSelectedChatId] = useState(() => initialChatId || null);
   const [messages, setMessages] = useState([]);
@@ -74,8 +71,6 @@ export default function InboxPage({ initialChatId }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [search, setSearch] = useState("");
-  const [keyword, setKeyword] = useState("");
-  const [replyText, setReplyText] = useState("");
   const localFallbackRef = useRef({});
   const msgCacheRef = chatMsgsCacheRef || localFallbackRef;
   const bottomRef = useRef(null);
@@ -83,7 +78,6 @@ export default function InboxPage({ initialChatId }) {
   useEffect(() => {
     if (initialChatId) {
       setSelectedChatId(initialChatId);
-      setViewMode("chats");
     }
   }, [initialChatId]);
 
@@ -195,15 +189,6 @@ export default function InboxPage({ initialChatId }) {
     }
   };
 
-  const handleAddRule = async (e) => {
-    e.preventDefault();
-    if (!keyword.trim() || !replyText.trim()) return;
-    const created = await createAutoReplyRule(keyword.trim(), replyText.trim());
-    setAutoReplyRules((prev) => [...prev, created]);
-    setKeyword("");
-    setReplyText("");
-  };
-
   const filteredChats = chats.filter((c) => {
     if (chatFilter === "unread" && !c.unread) return false;
     const q = search.trim().toLowerCase();
@@ -215,68 +200,6 @@ export default function InboxPage({ initialChatId }) {
     ? orders.filter((o) => String(o.buyer || "").toLowerCase() === String(activeChat.name || "").toLowerCase())
     : [];
 
-  if (viewMode === "autoreply") {
-    return (
-      <div className="space-y-4 max-w-3xl">
-        <div className="flex items-center justify-between">
-          <h1 className="text-lg font-bold text-white">Автоответчик в чатах</h1>
-          <button
-            type="button"
-            onClick={() => setViewMode("chats")}
-            className="px-3 py-1.5 rounded-lg bg-[#18181D] border border-[#27272E] text-xs text-white"
-          >
-            ← Назад к чатам
-          </button>
-        </div>
-
-        <form onSubmit={handleAddRule} className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
-          <input
-            type="text"
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            placeholder="Ключевое слово (например: привет / цена / гарантия)"
-            className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2 text-xs text-white"
-          />
-          <textarea
-            rows={3}
-            value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
-            placeholder="Текст автоответа покупателю..."
-            className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2 text-xs text-white"
-          />
-          <button
-            type="submit"
-            disabled={!keyword.trim() || !replyText.trim()}
-            className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-50"
-          >
-            Добавить правило
-          </button>
-        </form>
-
-        <div className="space-y-2">
-          {autoReplyRules.map((r) => (
-            <div key={r.id} className="bg-[#111114] border border-[#1F1F24] rounded-xl p-4 flex justify-between gap-4">
-              <div>
-                <div className="text-xs font-semibold text-[#22C55E]">Ключ: {r.keyword}</div>
-                <div className="text-xs text-zinc-300 mt-1 whitespace-pre-wrap">{r.response_text}</div>
-              </div>
-              <button
-                type="button"
-                onClick={async () => {
-                  await deleteAutoReplyRule(r.id);
-                  setAutoReplyRules((prev) => prev.filter((item) => item.id !== r.id));
-                }}
-                className="text-xs text-rose-400 hover:underline shrink-0"
-              >
-                Удалить
-              </button>
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-3 h-[calc(100vh-92px)] flex flex-col">
       {/* Header matching Pulse Image 2 */}
@@ -287,13 +210,6 @@ export default function InboxPage({ initialChatId }) {
             <span className="px-2.5 py-1 text-xs font-medium text-white border-b-2 border-[#22C55E]">
               Диалоги {unreadTotal > 0 && <span className="ml-1 px-1.5 py-0.5 rounded bg-[#13251B] text-[#22C55E] text-[10px]">{unreadTotal}</span>}
             </span>
-            <button
-              type="button"
-              onClick={() => setViewMode("autoreply")}
-              className="px-2.5 py-1 text-xs text-zinc-400 hover:text-white"
-            >
-              ⚡ Автоответчик ({autoReplyRules.length})
-            </button>
           </div>
         </div>
         <div className="text-[11px] text-zinc-400">

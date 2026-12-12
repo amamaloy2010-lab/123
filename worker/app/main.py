@@ -31,6 +31,7 @@ from app.routers.chats import (
 )
 from app.routers.extras import router as extras_router, send_tg_event
 from app.routers.autorobux import router as autorobux_router
+from app.routers.autoresponder import router as autoresponder_router
 from app.routers.funpay import fetch_funpay_profile_sync, router as funpay_router
 from app.routers.license import router as license_router
 from app.routers.lots import _raise_lots_detailed_sync, _raise_lots_sync, router as lots_router
@@ -47,7 +48,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.28"
+WORKER_VERSION = "1.0.31"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -324,6 +325,27 @@ async def _process_cardinal_features(
                 )
             except Exception:
                 pass
+        # Событие для плагинов (AutoResponder и др.)
+        try:
+            await plugin_manager.dispatch_event({
+                "type": "new_review",
+                "review": {
+                    "chat_id": cid,
+                    "rating": int(stars),
+                    "text": str(msg_text or ""),
+                    "buyer_name": uname,
+                    "order_id": oid,
+                    "order_title": order_title,
+                },
+                "account": {
+                    "id": acc.id,
+                    "username": acc.funpay_username,
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent,
+                },
+            })
+        except Exception as _pg_exc:
+            logger.debug("Review dispatch skipped: %s", _pg_exc)
         rcfg = reviews_cfg.get(str(stars)) or reviews_cfg.get(stars) or {}
         if rcfg.get("enabled") and str(rcfg.get("text") or "").strip():
             reply = (
@@ -595,22 +617,9 @@ async def chats_sync_loop() -> None:
                                         "user_agent": acc.user_agent,
                                     },
                                 })
-                                for rule in rules:
-                                    kw = rule.keyword.lower()
-                                    if kw in lower_msg or kw in norm_msg:
-                                        await asyncio.to_thread(
-                                            _send_chat_message_sync,
-                                            acc.golden_key,
-                                            acc.user_agent,
-                                            cid,
-                                            rule.response_text,
-                                        )
-                                        await emit_log(
-                                            "info",
-                                            f"Автоответ в чат #{cid} по ключу '{rule.keyword}'",
-                                            plugin="AutoReply",
-                                        )
-                                        break
+                                # Legacy-автоответы по ключевым словам отключены:
+                                # их заменяет плагин AutoResponder (гибче: режимы, кулдауны, команды).
+                                # Правила в БД остаются, но больше не дублируют ответы.
                     # Фоновая предзагрузка топ-15 чатов в кэш, чтобы в приложении всё открывалось мгновенно
                     to_preload = [ch["chat_id"] for ch in chats[:15] if ch["chat_id"] not in preloaded_chats][:2]
                     for pcid in to_preload:
@@ -938,6 +947,7 @@ app.include_router(plugins_router)
 app.include_router(vps_router)
 app.include_router(extras_router)
 app.include_router(autorobux_router)
+app.include_router(autoresponder_router)
 
 
 _UPDATE_JOB: dict[str, str] = {"state": "idle", "error": "", "target": ""}

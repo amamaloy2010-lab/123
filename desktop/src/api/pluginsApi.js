@@ -129,3 +129,23 @@ export async function manualDeliverAutoRobuxOrder(orderId, payload) {
   );
   return data;
 }
+
+// --- AutoResponder ---
+export async function fetchAutoResponderState() {
+  const { data } = await getClient().get("/api/autoresponder/state", { timeout: 20000 });
+  return data;
+}
+
+export async function updateAutoResponderConfig(patch) {
+  const { data } = await getClient().post("/api/autoresponder/config", { patch });
+  return data;
+}
+
+export async function testAutoResponder(chatId, kind = "greeting", rating = 5) {
+  const { data } = await getClient().post(
+    "/api/autoresponder/test",
+    { chat_id: Number(chatId), kind, rating: Number(rating) },
+    { timeout: 20000 }
+  );
+  return data;
+}
