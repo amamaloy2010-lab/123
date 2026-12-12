@@ -67,6 +67,51 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     return filtered.find((p) => p.name === selectedName) || filtered[0];
   }, [filtered, selectedName]);
 
+  // Плагины, у которых есть собственный экран настроек
+  if (
+    (workspaceMode === "target" && targetConfigPlugin?.name === "AutoResponder") ||
+    (workspaceMode === "funpay" && openedPlugin?.name === "AutoResponder")
+  ) {
+    const p = targetConfigPlugin || openedPlugin;
+    return (
+      <AutoResponderView
+        plugin={p}
+        onBack={() => {
+          setTargetConfigPlugin(null);
+          setOpenedPlugin(null);
+        }}
+        onToggleStart={async () => {
+          try {
+            await startPlugin("AutoResponder");
+            setPlugins((prev) =>
+              prev.map((item) =>
+                item.name === "AutoResponder"
+                  ? { ...item, running: true, enabled: true, status: "running" }
+                  : item
+              )
+            );
+          } catch {
+            /* ignore */
+          }
+        }}
+        onToggleStop={async () => {
+          try {
+            await stopPlugin("AutoResponder");
+            setPlugins((prev) =>
+              prev.map((item) =>
+                item.name === "AutoResponder"
+                  ? { ...item, running: false, enabled: false, status: "stopped" }
+                  : item
+              )
+            );
+          } catch {
+            /* ignore */
+          }
+        }}
+      />
+    );
+  }
+
   if (workspaceMode === "target" && targetConfigPlugin) {
     const openAccountPlugin = async () => {
       const p = targetConfigPlugin;
@@ -401,7 +446,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                         )}
                       </div>
                       <p className="text-[11px] text-zinc-400 line-clamp-2">
-                        {p.description || "Выдача Robux через поставщика RBXCRATE"}
+                        {p.description || "Модуль автоматизации FunPay Target"}
                       </p>
                     </div>
 
@@ -422,7 +467,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                             setTargetConfigPlugin(p);
                             setTargetSubTab("overview");
                             setPickedAccount(false);
-                          } else if (p.name === "AutoRobux API") {
+                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder") {
                             setOpenedPlugin(p);
                           } else {
                             setSelected(p);

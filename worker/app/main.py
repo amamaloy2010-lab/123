@@ -48,7 +48,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.31"
+WORKER_VERSION = "1.0.34"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -325,29 +325,34 @@ async def _process_cardinal_features(
                 )
             except Exception:
                 pass
-        # Событие для плагинов (AutoResponder и др.)
-        try:
-            await plugin_manager.dispatch_event({
-                "type": "new_review",
-                "review": {
-                    "chat_id": cid,
-                    "rating": int(stars),
-                    "text": str(msg_text or ""),
-                    "buyer_name": uname,
-                    "order_id": oid,
-                    "order_title": order_title,
-                },
-                "account": {
-                    "id": acc.id,
-                    "username": acc.funpay_username,
-                    "golden_key": acc.golden_key,
-                    "user_agent": acc.user_agent,
-                },
-            })
-        except Exception as _pg_exc:
-            logger.debug("Review dispatch skipped: %s", _pg_exc)
         rcfg = reviews_cfg.get(str(stars)) or reviews_cfg.get(stars) or {}
-        if rcfg.get("enabled") and str(rcfg.get("text") or "").strip():
+        cardinal_will_reply = bool(rcfg.get("enabled") and str(rcfg.get("text") or "").strip())
+
+        # Событие для плагинов (AutoResponder и др.) отправляем ТОЛЬКО если Cardinal
+        # не отвечает сам — иначе на один отзыв ушло бы два ответа.
+        if not cardinal_will_reply:
+            try:
+                await plugin_manager.dispatch_event({
+                    "type": "new_review",
+                    "review": {
+                        "chat_id": cid,
+                        "rating": int(stars),
+                        "text": str(msg_text or ""),
+                        "buyer_name": uname,
+                        "order_id": oid,
+                        "order_title": order_title,
+                    },
+                    "account": {
+                        "id": acc.id,
+                        "username": acc.funpay_username,
+                        "golden_key": acc.golden_key,
+                        "user_agent": acc.user_agent,
+                    },
+                })
+            except Exception as _pg_exc:
+                logger.debug("Review dispatch skipped: %s", _pg_exc)
+
+        if cardinal_will_reply:
             reply = (
                 str(rcfg["text"])
                 .replace("$username", uname)
@@ -370,33 +375,10 @@ async def _process_cardinal_features(
         return
 
     # 3. Пользовательские команды и триггеры (!робуксы и др.)
+    # Legacy-команды Cardinal отключены: блок убран из настроек аккаунта,
+    # их заменяет плагин AutoResponder (раздел «Команды»). Иначе бот отвечал бы
+    # «невидимо» на правила, которых пользователь уже не видит в интерфейсе.
     low_norm = _normalize_bang_commands(msg_text)
-    custom_cmds = cfg.get("custom_commands") or []
-    if isinstance(custom_cmds, list) and not is_sys:
-        for item in custom_cmds:
-            if not isinstance(item, dict) or item.get("enabled") is False:
-                continue
-            trig_raw = str(item.get("trigger") or "").strip().lower()
-            ans = str(item.get("reply") or "").strip()
-            if not trig_raw or not ans:
-                continue
-            aliases = [t.strip() for t in _re.split(r"[,|]", trig_raw) if t.strip()]
-            matched = False
-            for t in aliases:
-                t_norm = re.sub(r"^([!/]+)\s+", r"\1", t)
-                if t_norm.startswith("!") or t_norm.startswith("/"):
-                    cmd_pat = r"(?:^|\s)" + _re.escape(t_norm) + r"(?:$|[\s,.!?])"
-                    if _re.search(cmd_pat, low_norm):
-                        matched = True
-                        break
-                elif t in low or t in low_norm:
-                    matched = True
-                    break
-            if matched:
-                reply = ans.replace("$chat_name", sender_name).replace("$username", sender_name)
-                await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
-                await emit_log("info", f"Cardinal: сработала команда '{trig_raw}' в чате #{cid}", plugin="Cardinal")
-                return
 
     # 4. Приветственное сообщение (никогда не приветствуем самого бота FunPay)
     if cfg.get("greeting_enabled"):
@@ -610,6 +592,9 @@ async def chats_sync_loop() -> None:
                                 await plugin_manager.dispatch_event({
                                     "type": "new_message",
                                     "chat": ch_evt,
+                                    # Если Cardinal уже приветствует в этом аккаунте — плагин
+                                    # не должен приветствовать повторно (иначе два сообщения).
+                                    "cardinal_greeting": bool(cardinal_cfg.get("greeting_enabled")),
                                     "account": {
                                         "id": acc.id,
                                         "username": acc.funpay_username,

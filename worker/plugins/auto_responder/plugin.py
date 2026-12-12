@@ -355,8 +355,11 @@ class AutoResponderPlugin(BasePlugin):
         if self.config.get("keywords_enabled") and await self._try_keywords(cid, text, ctx):
             return
 
-        # 3. Приветствие на первое сообщение
-        if self.config.get("greeting_enabled"):
+        # 3. Приветствие на первое сообщение.
+        # Не приветствуем, если это уже делает Cardinal в настройках аккаунта —
+        # иначе покупатель получит два приветствия.
+        cardinal_handles_greeting = bool(data.get("cardinal_greeting"))
+        if self.config.get("greeting_enabled") and not cardinal_handles_greeting:
             await self._maybe_greet(cid, text, ctx)
 
     async def _try_commands(self, cid: int, text: str, ctx: dict[str, Any]) -> bool:

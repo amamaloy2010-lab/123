@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+﻿import { useEffect, useState } from "react";
 import {
   bulkUpdateLots,
   connectFunPay,
@@ -1052,59 +1052,51 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
               <button
                 type="button"
                 onClick={() => setHelpModal("reviews")}
-                className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white shrink-0"
+                className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white"
               >
                 📖 Инструкция
               </button>
             </div>
-            {[1, 2, 3, 4, 5].map((stars) => {
-              const r = cardinalCfg.reviews?.[stars] || { enabled: false, text: "" };
-              const isEditing = editingReviewStar === stars;
+            {[5, 4, 3, 2, 1].map((star) => {
+              const rv = (cardinalCfg.reviews || {})[star] || { enabled: false, text: "" };
               return (
-                <div key={stars} className="bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs text-amber-400 w-20 shrink-0">{"★".repeat(stars)}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        saveCardinalCfg({
-                          ...cardinalCfg,
-                          reviews: { ...cardinalCfg.reviews, [stars]: { ...r, enabled: !r.enabled } },
-                        })
-                      }
-                      className={`w-9 h-5 rounded-full transition relative shrink-0 ${r.enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
-                    >
-                      <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${r.enabled ? "left-4" : "left-0.5"}`} />
-                    </button>
-                    <span className="flex-1 text-[11px] text-zinc-400 truncate">{r.text || "Текст не задан"}</span>
-                    <button
-                      type="button"
-                      onClick={() => setEditingReviewStar(isEditing ? null : stars)}
-                      className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-xs hover:border-[#22C55E]/50"
-                      title="Редактировать текст"
-                    >
-                      ✏️
-                    </button>
-                  </div>
-                  {isEditing && (
-                    <div className="space-y-2 pt-1 border-t border-[#1F1F24]">
-                      <textarea
-                        rows={2}
-                        value={r.text}
-                        onChange={(e) =>
-                          setCardinalCfg({
-                            ...cardinalCfg,
-                            reviews: { ...cardinalCfg.reviews, [stars]: { ...r, text: e.target.value } },
-                          })
-                        }
-                        placeholder={`Ответ на ${stars}★`}
-                        className="w-full bg-[#111114] border border-[#27272E] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
-                      />
-                      <div className="text-[10px] text-zinc-500">
-                        Переменные: $username, $order_id, $order_title, $game, $date, $time
-                      </div>
-                    </div>
-                  )}
+                <div key={star} className="flex items-center gap-2 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-2.5 py-1.5">
+                  <span className="text-[11px] text-amber-400 w-14 shrink-0">{"★".repeat(star)}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      saveCardinalCfg({
+                        ...cardinalCfg,
+                        reviews: {
+                          ...(cardinalCfg.reviews || {}),
+                          [star]: { ...rv, enabled: !rv.enabled },
+                        },
+                      })
+                    }
+                    className={`w-9 h-5 rounded-full transition relative shrink-0 ${
+                      rv.enabled ? "bg-[#22C55E]" : "bg-zinc-700"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+                        rv.enabled ? "left-4" : "left-0.5"
+                      }`}
+                    />
+                  </button>
+                  <input
+                    value={rv.text || ""}
+                    onChange={(e) =>
+                      setCardinalCfg({
+                        ...cardinalCfg,
+                        reviews: {
+                          ...(cardinalCfg.reviews || {}),
+                          [star]: { ...rv, text: e.target.value },
+                        },
+                      })
+                    }
+                    placeholder="Текст ответа. $username, $order_id, $game"
+                    className="flex-1 bg-transparent text-[11px] text-white outline-none truncate"
+                  />
                 </div>
               );
             })}
@@ -1146,174 +1138,9 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
               </button>
             </div>
             {reviewsBatchMsg && <div className="text-[11px] text-zinc-300">{reviewsBatchMsg}</div>}
-            {unrepliedReviews.length > 0 && (
-              <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-zinc-300 font-medium">
-                    Найдено отзывов без ответа: {unrepliedReviews.length}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const all = {};
-                        unrepliedReviews.forEach((rv) => {
-                          all[rv.order_id] = true;
-                        });
-                        setSelectedReviews(all);
-                      }}
-                      className="text-sky-400 hover:underline"
-                    >
-                      Выбрать все
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedReviews({})}
-                      className="text-zinc-400 hover:underline"
-                    >
-                      Снять все
-                    </button>
-                  </div>
-                </div>
-                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                  {unrepliedReviews.map((rv) => (
-                    <label
-                      key={rv.order_id}
-                      className="flex items-start gap-2.5 bg-[#111114] border border-[#1F1F24] rounded-lg p-2 cursor-pointer text-[11px]"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={Boolean(selectedReviews[rv.order_id])}
-                        onChange={(e) =>
-                          setSelectedReviews((prev) => ({ ...prev, [rv.order_id]: e.target.checked }))
-                        }
-                        className="mt-0.5"
-                      />
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-white">
-                            {"★".repeat(rv.stars || 5)} · {rv.author}
-                          </span>
-                          <span className="font-mono text-zinc-500">#{rv.order_id}</span>
-                        </div>
-                        {rv.text && <div className="text-zinc-300 truncate">{rv.text}</div>}
-                        {rv.order_title && <div className="text-[10px] text-zinc-500 truncate">{rv.order_title}</div>}
-                      </div>
-                    </label>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  disabled={
-                    replyingReviews || unrepliedReviews.filter((rv) => selectedReviews[rv.order_id]).length === 0
-                  }
-                  onClick={async () => {
-                    const chosen = unrepliedReviews.filter((rv) => selectedReviews[rv.order_id]);
-                    if (!chosen.length) return;
-                    setReplyingReviews(true);
-                    setReviewsBatchMsg("Отправляем ответы по шаблонам...");
-                    try {
-                      await saveCardinalCfg(cardinalCfg);
-                      const { data } = await createClient().post("/api/funpay/reviews/reply", { items: chosen });
-                      const sentSet = new Set(data?.sent_ids || []);
-                      setUnrepliedReviews((prev) => prev.filter((rv) => !sentSet.has(rv.order_id)));
-                      const errPart = data?.errors?.length ? ` (ошибок: ${data.errors.length})` : "";
-                      setReviewsBatchMsg(`✓ Отвечено: ${data?.sent || 0}${errPart}`);
-                    } catch (e) {
-                      setReviewsBatchMsg(e?.response?.data?.detail || "Ошибка массового ответа");
-                    } finally {
-                      setReplyingReviews(false);
-                    }
-                  }}
-                  className="px-3.5 py-1.5 rounded-xl bg-[#22C55E] text-[#09090B] text-xs font-semibold hover:bg-[#16A34A] disabled:opacity-50"
-                >
-                  {replyingReviews
-                    ? "Отправка..."
-                    : `📨 Ответить по шаблонам (${unrepliedReviews.filter((rv) => selectedReviews[rv.order_id]).length})`}
-                </button>
-              </div>
-            )}
+          </div>
           </div>
 
-          {/* 4. Команды и триггеры в чате (!робуксы, тут? и др.) */}
-          <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
-            <div>
-              <div className="text-xs font-semibold text-white">🤖 Команды и триггеры в чате</div>
-              <div className="text-[11px] text-zinc-400">
-                Задайте команды (например, <code className="text-zinc-300">!робуксы</code>) или слова-триггеры (например, <code className="text-zinc-300">тут?</code>) — бот сам ответит в чат
-              </div>
-            </div>
-            <div className="space-y-2">
-              {(cardinalCfg.custom_commands || []).map((cmd, idx) => (
-                <div key={idx} className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 flex items-start gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = [...(cardinalCfg.custom_commands || [])];
-                      next[idx] = { ...cmd, enabled: cmd.enabled === false };
-                      saveCardinalCfg({ ...cardinalCfg, custom_commands: next });
-                    }}
-                    className={`w-9 h-5 rounded-full transition relative shrink-0 mt-0.5 ${
-                      cmd.enabled !== false ? "bg-[#22C55E]" : "bg-zinc-700"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
-                        cmd.enabled !== false ? "left-4" : "left-0.5"
-                      }`}
-                    />
-                  </button>
-                  <div className="flex-1 min-w-0 space-y-1">
-                    <div className="text-xs font-mono font-semibold text-[#22C55E]">{cmd.trigger}</div>
-                    <div className="text-[11px] text-zinc-300 whitespace-pre-wrap break-words">{cmd.reply}</div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = (cardinalCfg.custom_commands || []).filter((_, i) => i !== idx);
-                      saveCardinalCfg({ ...cardinalCfg, custom_commands: next });
-                    }}
-                    className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-red-400 hover:border-red-500/40"
-                    title="Удалить команду"
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
-            </div>
-            <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2">
-              <input
-                type="text"
-                value={newCmdTrigger}
-                onChange={(e) => setNewCmdTrigger(e.target.value)}
-                placeholder="Команда или слово (напр. !робуксы или тут?, работаешь?)"
-                className="w-full bg-[#111114] border border-[#27272E] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
-              />
-              <textarea
-                rows={2}
-                value={newCmdReply}
-                onChange={(e) => setNewCmdReply(e.target.value)}
-                placeholder="Ответ бота (можно использовать $username / $chat_name)"
-                className="w-full bg-[#111114] border border-[#27272E] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  const trig = newCmdTrigger.trim();
-                  const rep = newCmdReply.trim();
-                  if (!trig || !rep) return;
-                  const next = [...(cardinalCfg.custom_commands || []), { trigger: trig, reply: rep, enabled: true }];
-                  setNewCmdTrigger("");
-                  setNewCmdReply("");
-                  saveCardinalCfg({ ...cardinalCfg, custom_commands: next });
-                }}
-                className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200"
-              >
-                + Добавить команду
-              </button>
-            </div>
-          </div>
-        </div>
       )}
 
       {helpModal && (
