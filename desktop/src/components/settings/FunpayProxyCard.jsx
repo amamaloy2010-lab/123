@@ -6,7 +6,7 @@ import {
   testFunpayProxy,
 } from "../../api/workerApi";
 
-export default function FunpayProxyCard() {
+export default function FunpayProxyCard({ embedded = false }) {
   const [info, setInfo] = useState(null);
   const [address, setAddress] = useState("");
   const [check, setCheck] = useState(null);
@@ -76,17 +76,35 @@ export default function FunpayProxyCard() {
   const enabled = Boolean(info?.enabled);
 
   return (
-    <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-4 space-y-3">
+    <div
+      className={
+        embedded
+          ? "space-y-3"
+          : "bg-[#111114] border border-[#1F1F24] rounded-2xl p-4 space-y-3"
+      }
+    >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold text-white">
-            🌐 Прокси для FunPay
-            {enabled ? (
-              <span className="ml-2 text-[11px] text-[#22C55E]">● Включён</span>
-            ) : (
-              <span className="ml-2 text-[11px] text-zinc-500">○ Выключен</span>
-            )}
-          </h3>
+          {!embedded && (
+            <h3 className="text-sm font-semibold text-white">
+              🌐 Прокси для FunPay
+              {enabled ? (
+                <span className="ml-2 text-[11px] text-[#22C55E]">● Включён</span>
+              ) : (
+                <span className="ml-2 text-[11px] text-zinc-500">○ Выключен</span>
+              )}
+            </h3>
+          )}
+          {embedded && (
+            <div className="text-[11px] text-zinc-300 font-medium">
+              Активный прокси для FunPay{" "}
+              {enabled ? (
+                <span className="text-[#22C55E]">● включён</span>
+              ) : (
+                <span className="text-zinc-500">○ выключен</span>
+              )}
+            </div>
+          )}
           <p className="text-[11px] text-zinc-400 mt-0.5">
             Нужен, если FunPay блокирует IP вашего сервера. Через прокси пойдут заказы, чаты и
             отзывы. Выдача Robux (RBXCRATE) работает напрямую и не затрагивается.
@@ -132,40 +150,42 @@ export default function FunpayProxyCard() {
         </div>
       )}
 
-      <div className="flex flex-wrap gap-2">
-        <input
-          type="text"
-          value={address}
-          onChange={(e) => setAddress(e.target.value)}
-          placeholder="ip:port:login:password"
-          className="flex-1 min-w-[240px] bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2 text-xs text-white font-mono"
-        />
-        <button
-          type="button"
-          disabled={busy !== "" || !address.trim()}
-          onClick={handleTest}
-          className="px-3.5 py-2 rounded-xl bg-[#111114] border border-[#23232A] text-xs text-zinc-200 hover:bg-[#18181D] disabled:opacity-50"
-        >
-          {busy === "test" ? "Проверка..." : "Проверить"}
-        </button>
-        <button
-          type="button"
-          disabled={busy !== "" || !address.trim()}
-          onClick={handleSave}
-          className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-50"
-        >
-          {busy === "save" ? "Сохранение..." : "Сохранить"}
-        </button>
-        {enabled && (
+      <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-2.5">
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+            placeholder="ip:port:login:password"
+            className="flex-1 min-w-[240px] bg-[#09090B] border border-[#23232A] rounded-xl px-3.5 py-2 text-xs text-white font-mono"
+          />
           <button
             type="button"
-            disabled={busy !== ""}
-            onClick={handleDisable}
-            className="px-3.5 py-2 rounded-xl bg-[#111114] border border-rose-500/40 text-xs text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+            disabled={busy !== "" || !address.trim()}
+            onClick={handleTest}
+            className="px-3.5 py-2 rounded-xl bg-[#18181D] border border-[#23232A] text-xs text-zinc-200 hover:bg-[#202027] disabled:opacity-50"
           >
-            Отключить
+            {busy === "test" ? "Проверка..." : "Проверить"}
           </button>
-        )}
+          <button
+            type="button"
+            disabled={busy !== "" || !address.trim()}
+            onClick={handleSave}
+            className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-50"
+          >
+            {busy === "save" ? "Сохранение..." : "Сохранить"}
+          </button>
+          {enabled && (
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={handleDisable}
+              className="px-3.5 py-2 rounded-xl bg-[#18181D] border border-rose-500/40 text-xs text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+            >
+              Отключить
+            </button>
+          )}
+        </div>
       </div>
 
       {error && (

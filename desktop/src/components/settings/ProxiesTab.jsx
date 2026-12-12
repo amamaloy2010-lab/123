@@ -65,43 +65,48 @@ export default function ProxiesTab() {
 
   return (
     <div className="space-y-4">
-      <FunpayProxyCard />
+      {/* Единая карточка: активный прокси для FunPay + сохранённые прокси */}
+      <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-white">Прокси</h2>
+            <p className="text-xs text-zinc-400">
+              Маршрут для запросов к FunPay. Прокси Telegram-бота настраивается в разделе Telegram.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={checking || !items.length}
+              onClick={handleCheckAll}
+              className="px-3 py-1.5 rounded-xl bg-[#0C0C0E] border border-[#23232A] text-xs text-zinc-200 hover:bg-[#18181D] disabled:opacity-50"
+            >
+              {checking ? "Проверка..." : "↻ Проверить все"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowImport((v) => !v);
+                setShowAdd(false);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-[#0C0C0E] border border-[#23232A] text-xs text-zinc-200 hover:bg-[#18181D]"
+            >
+              ⬆ Импорт
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowAdd((v) => !v);
+                setShowImport(false);
+              }}
+              className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200"
+            >
+              + Добавить
+            </button>
+          </div>
+        </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-bold text-white">Прокси</h2>
-          <p className="text-xs text-zinc-400">Маршруты аккаунтов FunPay. Прокси Telegram-бота настраивается в разделе Telegram.</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={checking || !items.length}
-            onClick={handleCheckAll}
-            className="px-3 py-1.5 rounded-xl bg-[#111114] border border-[#23232A] text-xs text-zinc-200 hover:bg-[#18181D] disabled:opacity-50"
-          >
-            {checking ? "Проверка..." : "↻ Проверить все"}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowImport((v) => !v);
-              setShowAdd(false);
-            }}
-            className="px-3 py-1.5 rounded-xl bg-[#111114] border border-[#23232A] text-xs text-zinc-200 hover:bg-[#18181D]"
-          >
-            ⬆ Импорт
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowAdd((v) => !v);
-              setShowImport(false);
-            }}
-            className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200"
-          >
-            + Добавить прокси
-          </button>
-        </div>
+        <FunpayProxyCard embedded />
       </div>
 
       {/* 5 KPI Cards */}

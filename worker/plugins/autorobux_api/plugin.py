@@ -166,6 +166,7 @@ DEFAULT_TEMPLATES = {
 
 DEFAULT_CONFIG = {
     "enabled": False,
+    "user_stopped": False,
     "require_start_command": True,
     "api_key": "",
     "templates_version": 2,
@@ -344,6 +345,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
     async def on_start(self) -> None:
         self.config["enabled"] = True
+        self.config["user_stopped"] = False  # снимаем защиту при явном запуске
         self._save_json(CONFIG_PATH, self.config)
         self._add_log("Плагин запущен")
         wt = getattr(self, "_watch_task", None)
@@ -357,6 +359,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
 
     async def on_stop(self) -> None:
         self.config["enabled"] = False
+        self.config["user_stopped"] = True  # защита от авто-возобновления
         self._save_json(CONFIG_PATH, self.config)
         self._add_log("Плагин остановлен")
         if self._poll_task and not self._poll_task.done():
@@ -407,8 +410,17 @@ class AutoRobuxAPIPlugin(BasePlugin):
     async def _resume_loop(self) -> None:
         """Подхватывает «зависшие» заказы: приветствие не ушло, покупатель молчит и т.п."""
         await asyncio.sleep(8)
-        while self.config.get("enabled"):
+        while True:
             try:
+                # Самовосстановление: если воркер работает, а плагин «забыл», что включён —
+                # поднимаем флаг. Но только если пользователь НЕ остановил его вручную.
+                if not self.config.get("enabled") and not self.config.get("user_stopped"):
+                    self.config["enabled"] = True
+                    self._save_json(CONFIG_PATH, self.config)
+                    self._add_log("Плагин автоматически возобновлён (был выключен)", "WARN")
+                if self.config.get("user_stopped"):
+                    await asyncio.sleep(30)
+                    continue
                 await asyncio.sleep(max(15, int(self.config.get("poll_interval") or 20)))
                 if not self._account_auth.get("golden_key"):
                     continue
@@ -677,6 +689,12 @@ class AutoRobuxAPIPlugin(BasePlugin):
                 "has_resume": hasattr(self, "resume_stale_orders"),
                 "data_dir": str(DATA_DIR),
                 "seeded_orders": SEED_ORDERS_PATH.is_file(),
+                # Диагностика: почему плагин может не реагировать на заказы
+                "enabled": bool(self.config.get("enabled")),
+                "poll_loop_alive": bool(self._poll_task and not self._poll_task.done()),
+                "resume_loop_alive": bool(self._resume_task and not self._resume_task.done()),
+                "has_account_auth": bool(self._account_auth.get("golden_key")),
+                "templates_version": self.config.get("templates_version"),
             },
         }
 
@@ -2259,8 +2277,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
         return sent
 
     async def on_event(self, data: dict[str, Any]) -> None:
-        if not self.config.get("enabled"):
-            return
+        # Не блокируемся по config["enabled"]: включён ли плагин, решает
+        # PluginManager (running_plugins). Флаг в config мог остаться False
+        # после прошлой остановки — из-за этого оплаченные заказы игнорировались.
         acc = data.get("account") or {}
         if acc.get("golden_key"):
             self._account_auth = {"golden_key": acc["golden_key"], "user_agent": acc.get("user_agent", "")}

@@ -47,7 +47,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.27"
+WORKER_VERSION = "1.0.28"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -67,14 +67,22 @@ async def license_check_loop(fastapi_app: FastAPI) -> None:
                     params={"worker_key": settings.worker_key},
                 )
                 if resp.status_code == 200:
-                    active = bool(resp.json().get("active", True))
-                    plugin_manager.is_licensed = active
-                    fastapi_app.state.is_licensed = active
-                    if not active:
-                        logger.warning("Лицензия истекла")
+                    data = resp.json() if resp.content else {}
+                    # Блокируем плагины ТОЛЬКО когда сервер явно сказал active=false.
+                    # Если поля нет/ошибка формата — не отключаем (fail-open),
+                    # иначе оплаченные заказы игнорируются при сбое проверки.
+                    if isinstance(data, dict) and "active" in data:
+                        active = bool(data.get("active"))
+                        if plugin_manager.is_licensed != active:
+                            logger.warning(
+                                "Лицензия: %s", "активна" if active else "истекла"
+                            )
+                        plugin_manager.is_licensed = active
+                        fastapi_app.state.is_licensed = active
         except asyncio.CancelledError:
             break
         except Exception as exc:
+            # Недоступность сервера лицензий не должна выключать плагины
             logger.debug("License check skipped: %s", exc)
 
         await asyncio.sleep(LICENSE_CHECK_INTERVAL_SECONDS)
