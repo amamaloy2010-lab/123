@@ -74,8 +74,11 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
   return (
     <div className="space-y-4">
       {/* Top Hero Card */}
-      <div className="relative overflow-hidden rounded-2xl border border-[#1E2E24] bg-gradient-to-r from-[#0F1B14] via-[#0D1410] to-[#111114] p-5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="ft-hero relative overflow-hidden rounded-3xl p-6">
+        <div className="pointer-events-none absolute right-48 top-1/2 -translate-y-1/2 hidden lg:flex ft-hero-tile w-28 h-28 rounded-[28px] items-center justify-center text-white text-6xl font-black italic">
+          F
+        </div>
+        <div className="relative flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
               {workspaceMode === "funpay" && profile?.avatar_url ? (
@@ -85,10 +88,11 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
                   {workspaceMode === "funpay" ? "F" : "T"}
                 </div>
               )}
-              <h1 className="text-lg font-bold text-white">
-                {workspaceMode === "funpay"
-                  ? `Аккаунт ${profile?.funpay_username || "FunPay"}`
-                  : "Главная Target"}
+              <h1 className="text-2xl font-bold text-white">
+                {workspaceMode === "funpay" ? "Аккаунт " : "Добро пожаловать в "}
+                <span className="ft-grad-text">
+                  {workspaceMode === "funpay" ? profile?.funpay_username || "FunPay" : "FunPay Target"}
+                </span>
               </h1>
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#22C55E]/10 text-[#22C55E] border border-[#22C55E]/25">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />

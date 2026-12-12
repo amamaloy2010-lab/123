@@ -2,16 +2,45 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ================================================================
+   NEON GLASS THEME (только оформление — логика не затрагивается)
+   Палитра: глубокий navy + стекло + cyan/blue акцент + magenta свечение
+   ================================================================ */
+:root {
+  --bg-0: #060714;
+  --bg-1: #0a0c1f;
+  --glass: rgba(20, 22, 48, 0.62);
+  --glass-2: rgba(28, 30, 64, 0.7);
+  --glass-3: rgba(36, 38, 80, 0.75);
+  --line: rgba(129, 140, 248, 0.14);
+  --line-2: rgba(129, 140, 248, 0.24);
+  --cyan: #22d3ee;
+  --blue: #3b82f6;
+  --violet: #8b5cf6;
+  --pink: #ec4899;
+  --magenta: #d946ef;
+  --grad-accent: linear-gradient(135deg, #22d3ee 0%, #3b82f6 55%, #6366f1 100%);
+  --grad-pink: linear-gradient(135deg, #8b5cf6 0%, #d946ef 55%, #ec4899 100%);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @layer base {
   html,
   body,
   #root {
     height: 100%;
-    background-color: #09090b;
-    color: #fafafa;
+    background-color: var(--bg-0);
+    color: #eef0ff;
     font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
     user-select: none;
+  }
+
+  body {
+    background:
+      radial-gradient(1200px 600px at 85% -10%, rgba(217, 70, 239, 0.14), transparent 60%),
+      radial-gradient(900px 500px at 10% 110%, rgba(59, 130, 246, 0.12), transparent 60%),
+      var(--bg-0);
   }
 
   input,
@@ -20,20 +49,256 @@
   }
 }
 
+/* ---------- Плавность всего интерфейса ---------- */
+*,
+*::before,
+*::after {
+  transition-property: background-color, border-color, color, fill, stroke, opacity, box-shadow, transform, left, right,
+    width, filter;
+  transition-timing-function: var(--ease);
+  transition-duration: 260ms;
+}
+
+main > * {
+  animation: ft-page-in 420ms var(--ease) both;
+}
+
+@keyframes ft-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ft-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(34, 211, 238, 0);
+  }
+}
+
+@keyframes ft-float {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-8deg);
+  }
+  50% {
+    transform: translateY(-8px) rotate(-6deg);
+  }
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* ---------- Фоны: тёмные → стекло ---------- */
+.bg-\[\#09090B\] {
+  background-color: rgba(8, 9, 24, 0.75) !important;
+}
+.h-screen.bg-\[\#09090B\] {
+  background: transparent !important;
+}
+.bg-\[\#0B0B0D\],
+.bg-\[\#0C0C0E\],
+.bg-\[\#0D0D10\] {
+  background-color: rgba(12, 14, 34, 0.72) !important;
+}
+.bg-\[\#111114\],
+.bg-\[\#111114\]\/90 {
+  background: linear-gradient(160deg, rgba(26, 28, 60, 0.66), rgba(16, 18, 40, 0.62)) !important;
+  backdrop-filter: blur(14px);
+}
+.bg-\[\#18181B\],
+.bg-\[\#18181D\],
+.bg-\[\#141418\],
+.bg-\[\#16161B\],
+.bg-\[\#1C1C22\],
+.bg-\[\#1F1F24\],
+.bg-\[\#27272A\] {
+  background-color: var(--glass-2) !important;
+}
+.hover\:bg-\[\#18181D\]:hover,
+.hover\:bg-\[\#18181B\]:hover,
+.hover\:bg-\[\#141418\]:hover,
+.hover\:bg-\[\#16161B\]:hover,
+.hover\:bg-\[\#1C1C22\]:hover,
+.hover\:bg-\[\#222229\]:hover,
+.hover\:bg-\[\#22222A\]:hover,
+.hover\:bg-\[\#23232B\]:hover,
+.hover\:bg-\[\#18181B\]\/60:hover {
+  background-color: var(--glass-3) !important;
+}
+
+/* ---------- Рамки ---------- */
+.border-\[\#1F1F24\],
+.border-\[\#1A1A20\],
+.border-\[\#23232A\],
+.border-\[\#27272A\],
+.border-\[\#27272E\],
+.border-\[\#2A2A32\],
+.border-\[\#2E2E38\] {
+  border-color: var(--line) !important;
+}
+.hover\:border-\[\#2E2E38\]:hover {
+  border-color: var(--line-2) !important;
+}
+
+/* Карточки — мягкое свечение при наведении */
+.rounded-2xl.bg-\[\#111114\] {
+  box-shadow: 0 10px 30px -18px rgba(0, 0, 0, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+.rounded-2xl.bg-\[\#111114\]:hover {
+  border-color: var(--line-2) !important;
+  box-shadow: 0 14px 40px -20px rgba(99, 102, 241, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* ---------- Акцент: зелёный → cyan/blue ---------- */
+.text-\[\#22C55E\] {
+  color: var(--cyan) !important;
+}
+.bg-\[\#22C55E\],
+.bg-\[\#22C55E\]\/80 {
+  background: var(--grad-accent) !important;
+  box-shadow: 0 0 18px -4px rgba(34, 211, 238, 0.55);
+}
+.bg-\[\#22C55E\]\/15,
+.bg-\[\#22C55E\]\/10,
+.bg-\[\#13251B\],
+.bg-\[\#13251B\]\/50,
+.bg-\[\#13251B\]\/60,
+.bg-\[\#13251B\]\/80,
+.bg-\[\#121C15\],
+.bg-\[\#121A15\],
+.bg-\[\#16281D\],
+.bg-\[\#0F291E\]\/60 {
+  background-color: rgba(34, 211, 238, 0.1) !important;
+}
+.hover\:bg-\[\#193325\]:hover {
+  background-color: rgba(34, 211, 238, 0.18) !important;
+}
+.border-\[\#22C55E\],
+.border-\[\#22C55E\]\/25,
+.border-\[\#22C55E\]\/30,
+.border-\[\#22C55E\]\/35,
+.border-\[\#22C55E\]\/40,
+.border-\[\#22C55E\]\/50,
+.border-\[\#22C55E\]\/60,
+.border-\[\#1F3D2B\],
+.border-\[\#1C4532\],
+.border-\[\#1E2E24\] {
+  border-color: rgba(34, 211, 238, 0.35) !important;
+}
+.hover\:border-\[\#22C55E\]:hover,
+.hover\:border-\[\#22C55E\]\/40:hover,
+.hover\:border-\[\#22C55E\]\/50:hover,
+.hover\:border-\[\#22C55E\]\/60:hover {
+  border-color: rgba(34, 211, 238, 0.55) !important;
+}
+.focus\:border-\[\#22C55E\]:focus,
+.focus\:border-\[\#22C55E\]\/50:focus {
+  border-color: var(--cyan) !important;
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.15);
+}
+
+/* Белые основные кнопки → неоновый градиент */
+button.bg-white {
+  background: var(--grad-accent) !important;
+  color: #fff !important;
+  box-shadow: 0 8px 22px -10px rgba(59, 130, 246, 0.8);
+}
+button.bg-white:hover {
+  filter: brightness(1.12);
+  box-shadow: 0 10px 28px -8px rgba(34, 211, 238, 0.75);
+}
+
+/* ---------- Тумблеры (все самописные w-10/w-11 h-5/h-6 rounded-full) ---------- */
+button.rounded-full.h-5,
+button.rounded-full.h-6 {
+  transition-duration: 320ms;
+}
+button.rounded-full.h-5 > span,
+button.rounded-full.h-6 > span {
+  transition: left 320ms var(--ease), transform 320ms var(--ease), background-color 320ms var(--ease);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+}
+button.rounded-full.bg-zinc-700,
+button.rounded-full.bg-zinc-600,
+button.rounded-full.bg-slate-600 {
+  background-color: rgba(60, 64, 110, 0.55) !important;
+}
+button.bg-indigo-600 {
+  background: var(--grad-accent) !important;
+}
+
+/* ---------- Инпуты ---------- */
+input,
+textarea,
+select {
+  transition: border-color 220ms var(--ease), box-shadow 220ms var(--ease), background-color 220ms var(--ease);
+}
+
+/* ---------- Утилиты для новых декоративных блоков ---------- */
+.ft-grad-text {
+  background: linear-gradient(90deg, #22d3ee, #818cf8 45%, #ec4899);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.ft-logo-tile {
+  background: linear-gradient(145deg, rgba(34, 211, 238, 0.25), rgba(139, 92, 246, 0.35));
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  box-shadow: 0 0 22px -6px rgba(99, 102, 241, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+}
+.ft-nav-active {
+  background: linear-gradient(90deg, rgba(59, 130, 246, 0.28), rgba(99, 102, 241, 0.12)) !important;
+  border-color: rgba(96, 165, 250, 0.45) !important;
+  color: #fff !important;
+  box-shadow: 0 0 20px -8px rgba(59, 130, 246, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.ft-pro-card {
+  background:
+    radial-gradient(120% 120% at 100% 100%, rgba(236, 72, 153, 0.55), transparent 60%),
+    linear-gradient(140deg, rgba(139, 92, 246, 0.35), rgba(217, 70, 239, 0.22));
+  border: 1px solid rgba(236, 72, 153, 0.4);
+  box-shadow: 0 10px 30px -14px rgba(236, 72, 153, 0.7);
+}
+.ft-hero {
+  background:
+    radial-gradient(60% 120% at 85% 50%, rgba(217, 70, 239, 0.28), transparent 70%),
+    radial-gradient(40% 90% at 70% 100%, rgba(59, 130, 246, 0.25), transparent 70%),
+    linear-gradient(120deg, rgba(20, 22, 52, 0.85), rgba(14, 16, 38, 0.8)) !important;
+  border: 1px solid var(--line-2) !important;
+}
+.ft-hero-tile {
+  animation: ft-float 6s ease-in-out infinite;
+  background: linear-gradient(145deg, rgba(56, 189, 248, 0.35), rgba(168, 85, 247, 0.45));
+  border: 1px solid rgba(165, 180, 252, 0.55);
+  box-shadow: 0 0 60px -6px rgba(217, 70, 239, 0.75), 0 0 30px -10px rgba(34, 211, 238, 0.9),
+    inset 0 2px 0 rgba(255, 255, 255, 0.25);
+}
+.ft-live-dot {
+  animation: ft-glow 2s ease-in-out infinite;
+}
+
+/* ---------- Скроллбар ---------- */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
-
 ::-webkit-scrollbar-track {
-  background: #09090b;
+  background: transparent;
 }
-
 ::-webkit-scrollbar-thumb {
-  background: #27272a;
+  background: rgba(129, 140, 248, 0.25);
   border-radius: 9999px;
 }
-
 ::-webkit-scrollbar-thumb:hover {
-  background: #3f3f46;
+  background: rgba(129, 140, 248, 0.45);
 }

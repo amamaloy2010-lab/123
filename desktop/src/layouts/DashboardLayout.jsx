@@ -136,11 +136,10 @@ export default function DashboardLayout({
         type="button"
         onClick={() => onTabChange(id)}
         title={collapsed ? label : undefined}
-        style={active ? { color: accentHex, borderColor: `${accentHex}44` } : undefined}
-        className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition ${
+        className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium border ${
           active
-            ? "bg-[#13251B]/60 border"
-            : "border border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-[#141418]"
+            ? "ft-nav-active"
+            : "border-transparent text-zinc-400 hover:text-white hover:bg-white/[0.04] hover:translate-x-0.5"
         }`}
       >
         <span className="flex items-center gap-2.5 min-w-0">
@@ -148,7 +147,7 @@ export default function DashboardLayout({
           {!collapsed && <span className="truncate">{label}</span>}
         </span>
         {!collapsed && badge ? (
-          <span className="px-1.5 py-0.5 rounded-full bg-[#22C55E] text-[#09090B] text-[10px] font-bold">{badge}</span>
+          <span className="px-2 py-0.5 rounded-full bg-violet-500/25 border border-violet-400/40 text-violet-200 text-[10px] font-bold">{badge}</span>
         ) : null}
       </button>
     );
@@ -160,17 +159,20 @@ export default function DashboardLayout({
       <aside
         className={`${
           collapsed ? "w-16" : "w-56"
-        } shrink-0 bg-[#0B0B0D] border-r border-[#1F1F24] flex flex-col justify-between p-3 transition-all`}
+        } shrink-0 m-2 mr-0 rounded-2xl bg-[rgba(12,14,34,0.72)] backdrop-blur-xl border border-[rgba(129,140,248,0.14)] flex flex-col justify-between p-3 transition-all duration-300`}
       >
         <div className="space-y-5 overflow-y-auto">
           <div className="flex items-center gap-2.5 px-1.5 pt-1">
-            <div className="w-8 h-8 rounded-lg bg-[#13251B] border border-[#1F3D2B] flex items-center justify-center text-[#22C55E] font-bold shrink-0">
-              T
+            <div className="ft-logo-tile w-9 h-9 rounded-xl flex items-center justify-center text-white font-black italic text-lg shrink-0">
+              F
             </div>
             {!collapsed && (
               <div>
-                <div className="text-sm font-bold text-white leading-tight">Target</div>
-                <div className="text-[11px] text-zinc-500">FunPay</div>
+                <div className="text-sm font-bold text-white leading-tight">FunPay Target</div>
+                <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                  <span className={`w-1.5 h-1.5 rounded-full ${socketConnected ? "bg-cyan-400 ft-live-dot" : "bg-amber-400"}`} />
+                  {socketConnected ? "Онлайн" : "Подключение..."}
+                </div>
               </div>
             )}
           </div>
@@ -194,9 +196,10 @@ export default function DashboardLayout({
 
         <div className="space-y-1.5 pt-3 border-t border-[#1F1F24]">
           {!collapsed && (
-            <div className="bg-[#0F291E]/60 border border-[#1C4532] rounded-xl px-3 py-2 mb-2">
-              <div className="text-[11px] font-semibold text-[#22C55E]">Бесплатный план</div>
-              <div className="text-[10px] text-zinc-400">{isLocal ? "Локальный Worker" : "Worker на VPS"}</div>
+            <div className="ft-pro-card rounded-2xl px-3.5 py-3 mb-2 cursor-pointer hover:brightness-110" onClick={() => onTabChange("subscription")}>
+              <div className="text-base leading-none mb-1">👑</div>
+              <div className="text-sm font-bold text-white">Бесплатный план</div>
+              <div className="text-[10px] text-pink-100/80">{isLocal ? "Локальный Worker" : "Worker на VPS"}</div>
             </div>
           )}
 
@@ -222,7 +225,7 @@ export default function DashboardLayout({
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <header className="h-12 shrink-0 bg-[#0B0B0D] border-b border-[#1F1F24] px-5 flex items-center justify-between">
+        <header className="h-14 shrink-0 bg-transparent px-6 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -457,7 +460,7 @@ export default function DashboardLayout({
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto p-6">{children}</main>
+        <main key={activeTab} className="flex-1 overflow-y-auto px-6 pb-6 pt-1">{children}</main>
       </div>
 
       {/* Diagnostics Modal (Image 2) */}
