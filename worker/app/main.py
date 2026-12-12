@@ -48,7 +48,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.34"
+WORKER_VERSION = "1.0.35"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -935,7 +935,7 @@ app.include_router(autorobux_router)
 app.include_router(autoresponder_router)
 
 
-_UPDATE_JOB: dict[str, str] = {"state": "idle", "error": "", "target": ""}
+_UPDATE_JOB: dict[str, str] = {"state": "idle", "error": "", "target": "", "remote_version": ""}
 
 
 @app.get("/health")
@@ -984,24 +984,101 @@ async def system_update() -> dict[str, str]:
 
                 _UPDATE_JOB["state"] = "applying"
 
+                # Ключевые файлы, без которых обновление считаем неполным.
+                # GitHub может отдавать архив, пока загрузка ещё идёт — тогда часть
+                # файлов отсутствует, и воркер получил бы «рваную» версию.
+                REQUIRED_FILES = (
+                    "app/main.py",
+                    "app/routers/autorobux.py",
+                    "app/routers/autoresponder.py",
+                    "app/core/plugin_base.py",
+                    "plugins/autorobux_api/plugin.py",
+                    "plugins/autorobux_api/manifest.json",
+                    "plugins/auto_responder/plugin.py",
+                    "plugins/auto_responder/manifest.json",
+                    "requirements.txt",
+                )
+
+                def _verify_tar() -> str | None:
+                    """Проверяет полноту архива ДО применения (ничего не меняем на диске)."""
+                    with tarfile.open(tgz_path, "r:gz") as tar:
+                        names = set()
+                        for m in tar.getmembers():
+                            if m.isfile():
+                                names.add(m.name)
+                        has_worker = any(n.startswith("123-main/worker/") for n in names)
+                        if not has_worker:
+                            return (
+                                "Архив с GitHub не содержит папку worker/. "
+                                "Убедитесь, что на GitHub залито содержимое github_ready."
+                            )
+                        missing = [
+                            f for f in REQUIRED_FILES
+                            if f"123-main/worker/{f}" not in names
+                        ]
+                        if missing:
+                            return (
+                                "Архив с GitHub неполный — не хватает файлов: "
+                                + ", ".join(missing[:5])
+                                + ("…" if len(missing) > 5 else "")
+                                + ". Похоже, загрузка на GitHub ещё не завершилась. "
+                                "Подождите 1–2 минуты и нажмите «Обновить» снова."
+                            )
+                        # Сверяем версию из архива с ожидаемой
+                        try:
+                            ver_member = tar.extractfile("123-main/worker/app/main.py")
+                            if ver_member is not None:
+                                src = ver_member.read().decode("utf-8", "ignore")
+                                ver_m = re.search(r'WORKER_VERSION\s*=\s*"([^"]+)"', src)
+                                if ver_m:
+                                    _UPDATE_JOB["remote_version"] = ver_m.group(1)
+                        except Exception:
+                            pass
+                    return None
+
+                verify_err = await asyncio.to_thread(_verify_tar)
+                if verify_err:
+                    _UPDATE_JOB.update({"state": "error", "error": verify_err})
+                    await emit_log("error", verify_err, plugin="Worker", category="services")
+                    return
+
                 def _apply_tar() -> str | None:
                     with tarfile.open(tgz_path, "r:gz") as tar:
                         tar.extractall(tmpdir)
                     src_worker = Path(tmpdir) / "123-main" / "worker"
                     if not src_worker.is_dir():
                         return "В архиве GitHub не найдена папка worker/ (проверьте, что на GitHub залито содержимое github_ready, а не сама папка)"
-                    plugins_dst = worker_root / "plugins"
-                    plugins_src = src_worker / "plugins"
-                    if plugins_dst.is_dir() and plugins_src.is_dir():
-                        for d in plugins_dst.iterdir():
-                            if d.is_dir() and not (plugins_src / d.name).is_dir():
-                                shutil.rmtree(d, ignore_errors=True)
-                    for item in src_worker.iterdir():
-                        dst = worker_root / item.name
-                        if item.is_dir():
-                            shutil.copytree(item, dst, dirs_exist_ok=True)
-                        else:
-                            shutil.copy2(item, dst)
+
+                    # Полная синхронизация: удаляем то, чего больше нет в новой версии.
+                    # Иначе удалённые плагины/файлы оставались бы на VPS навсегда.
+                    KEEP_ALWAYS = {"data", ".venv", "dist", "__pycache__", ".env", "worker.db"}
+
+                    def _sync_dir(src: Path, dst: Path) -> None:
+                        dst.mkdir(parents=True, exist_ok=True)
+                        src_names = {p.name for p in src.iterdir()}
+                        # 1) удаляем лишнее в dst
+                        for existing in list(dst.iterdir()):
+                            if existing.name in KEEP_ALWAYS:
+                                continue
+                            if existing.name not in src_names:
+                                if existing.is_dir():
+                                    shutil.rmtree(existing, ignore_errors=True)
+                                else:
+                                    try:
+                                        existing.unlink()
+                                    except Exception:
+                                        pass
+                        # 2) копируем/обновляем из src
+                        for item in src.iterdir():
+                            target = dst / item.name
+                            if item.is_dir():
+                                if item.name == "__pycache__":
+                                    continue
+                                _sync_dir(item, target)
+                            else:
+                                shutil.copy2(item, target)
+
+                    _sync_dir(src_worker, worker_root)
                     return None
 
                 err = await asyncio.to_thread(_apply_tar)
