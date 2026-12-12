@@ -1,10 +1,36 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { usePulse } from "../context/PulseContext";
+import { getFunpayProxy } from "../api/workerApi";
 
 export default function HomePage({ onNavigate, workspaceMode = "target" }) {
   const { profile, chats, orders, lotsData, socketConnected, syncAll } = usePulse();
   const [daysRange, setDaysRange] = useState(7);
   const [workTab, setWorkTab] = useState("all");
+  // null = ещё не проверили, true = прокси подключён, false = нужен прокси
+  const [proxyConfigured, setProxyConfigured] = useState(null);
+  // Баннер можно скрыть вручную (запоминаем между перезапусками)
+  const [proxyBannerDismissed, setProxyBannerDismissed] = useState(
+    () => localStorage.getItem("ru_proxy_banner_dismissed") === "1"
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const data = await getFunpayProxy();
+        if (!cancelled) setProxyConfigured(Boolean(data?.enabled && data?.address));
+      } catch {
+        // воркер недоступен — не показываем баннер, чтобы не мешать
+        if (!cancelled) setProxyConfigured(true);
+      }
+    };
+    load();
+    const timer = setInterval(load, 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
 
   const unreadChats = chats.filter((c) => c.unread).length;
   const waitingOrders = orders.filter((o) =>
@@ -119,29 +145,47 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
         </div>
       </div>
 
-      {/* RU Proxy Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#1E2E24] bg-[#0D1310] px-4 py-3">
-        <div className="flex items-start gap-3">
-          <div className="w-7 h-7 rounded-full bg-[#22C55E]/10 border border-[#22C55E]/30 flex items-center justify-center text-[#22C55E] text-xs shrink-0 mt-0.5">
-            i
+      {/* RU Proxy Banner — показываем только если прокси НЕ подключён */}
+      {proxyConfigured === false && !proxyBannerDismissed && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#3A2E1E] bg-[#14110C] px-4 py-3">
+          <div className="flex items-start gap-3">
+            <div className="w-7 h-7 rounded-full bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 text-xs shrink-0 mt-0.5">
+              !
+            </div>
+            <div>
+              <div className="text-xs font-semibold text-white">
+                FunPay часто блокирует серверные IP — подключите RU-прокси
+              </div>
+              <div className="text-[11px] text-zinc-400 mt-0.5">
+                Для стабильной работы заказов и чатов добавьте индивидуальный российский IPv4-прокси в настройках.
+              </div>
+            </div>
           </div>
-          <div>
-            <div className="text-xs font-semibold text-white">
-              FunPay часто блокирует серверные IP — подключите RU-прокси
-            </div>
-            <div className="text-[11px] text-zinc-400 mt-0.5">
-              Для стабильной работы заказов и чатов добавьте индивидуальный российский IPv4-прокси в настройках.
-            </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setProxyBannerDismissed(true);
+                try {
+                  localStorage.setItem("ru_proxy_banner_dismissed", "1");
+                } catch {
+                  /* ignore */
+                }
+              }}
+              className="px-2.5 py-1.5 rounded-xl text-[11px] text-zinc-500 hover:text-zinc-300 transition"
+            >
+              Скрыть
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate("settings")}
+              className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs font-medium text-zinc-200 hover:border-[#22C55E]/50 transition"
+            >
+              Настроить RU-прокси
+            </button>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate("settings")}
-          className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs font-medium text-zinc-200 hover:border-[#22C55E]/50 transition"
-        >
-          Настроить RU-прокси
-        </button>
-      </div>
+      )}
 
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

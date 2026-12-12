@@ -250,9 +250,13 @@ async def get_funpay_proxy(db: AsyncSession = Depends(get_db)) -> dict:
     saved = await _get_setting_json(db, FUNPAY_PROXY_KEY, {})
     address = str((saved or {}).get("address") or "")
     active = get_funpay_proxies()
+    # Прокси может быть задан и в .env (FUNPAY_PROXY) — тогда в БД адреса нет,
+    # но прокси фактически работает. Считаем его настроенным в этом случае.
+    env_proxy_active = bool(active)
     return {
         "address": address,
-        "enabled": bool(address),
+        "enabled": bool(address) or env_proxy_active,
+        "source": "settings" if address else ("env" if env_proxy_active else "none"),
         "active_url": (active or {}).get("https", "") if active else "",
         "funpay_available": funpay_available(),
         "retry_in_sec": funpay_cooldown_left(),
