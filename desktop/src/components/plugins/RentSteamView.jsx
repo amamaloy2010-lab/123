@@ -118,80 +118,80 @@ const TEMPLATE_META = [
   {
     key: "delivered",
     title: "Выдача аккаунта после оплаты",
-    rows: 6,
-    vars: ["$order_id", "$group_name", "$login", "$password", "$expires_at", "$remaining", "$cmd_prefix", "$review_bonus_block", "$group_notes_block"],
+    rows: 7,
+    vars: ["{order_id}", "{group_name}", "{login}", "{password}", "{expires_at}", "{remaining}", "{review_bonus_block}", "{group_notes_block}"],
   },
   {
     key: "extended",
     title: "Продление аренды",
     rows: 3,
-    vars: ["$order_id", "$login", "$added_time", "$expires_at", "$remaining", "$cmd_prefix"],
+    vars: ["{order_id}", "{login}", "{added_time}", "{expires_at}", "{remaining}"],
   },
   {
     key: "multi_extend_prompt",
     title: "Выбор аккаунта для продления (если 2+ аренды)",
     rows: 4,
-    vars: ["$order_id", "$added_time", "$even_added_time", "$group_name", "$active_count", "$accounts_numbered", "$cmd_prefix"],
+    vars: ["{order_id}", "{added_time}", "{even_added_time}", "{group_name}", "{active_count}", "{accounts_numbered}"],
   },
   {
     key: "review_bonus",
     title: "Начисление бонуса за отзыв (+время)",
     rows: 3,
-    vars: ["$rating", "$order_id", "$added_time", "$login", "$expires_at", "$remaining"],
+    vars: ["{rating}", "{order_id}", "{added_time}", "{login}", "{expires_at}", "{remaining}"],
   },
   {
     key: "followup",
     title: "Follow-up просьба подтвердить и оставить отзыв",
     rows: 3,
-    vars: ["$username", "$login", "$order_id", "$review_bonus_hint", "$cmd_prefix"],
+    vars: ["{username}", "{login}", "{order_id}", "{review_bonus_hint}"],
   },
   {
     key: "guard_code",
     title: "Выдача кода Steam Guard (!код)",
     rows: 3,
-    vars: ["$login", "$guard_code", "$code_ttl", "$remaining"],
+    vars: ["{login}", "{guard_code}", "{code_ttl}", "{remaining}"],
   },
   {
     key: "multi_guard_prompt",
     title: "Выбор аккаунта при нескольких арендах",
     rows: 3,
-    vars: ["$active_count", "$accounts_numbered", "$cmd_prefix", "$example_login"],
+    vars: ["{active_count}", "{accounts_numbered}", "{example_login}"],
   },
   {
     key: "status_info",
     title: "Ответ на !время / !статус",
     rows: 3,
-    vars: ["$active_count", "$accounts_numbered", "$cmd_prefix"],
+    vars: ["{active_count}", "{accounts_numbered}"],
   },
   {
     key: "account_info",
     title: "Ответ на !аккаунты / !данные",
     rows: 3,
-    vars: ["$active_count", "$accounts_credentials", "$cmd_prefix"],
+    vars: ["{active_count}", "{accounts_credentials}"],
   },
   {
     key: "expiring_soon",
     title: "Предупреждение до окончания аренды",
     rows: 2,
-    vars: ["$login", "$remaining", "$expires_at"],
+    vars: ["{login}", "{remaining}", "{expires_at}"],
   },
   {
     key: "expired",
     title: "Уведомление об окончании срока",
     rows: 2,
-    vars: ["$login", "$order_id", "$group_name"],
+    vars: ["{login}", "{order_id}", "{group_name}"],
   },
   {
     key: "no_free_accounts",
     title: "Когда нет свободных аккаунтов",
     rows: 2,
-    vars: ["$order_id", "$group_name"],
+    vars: ["{order_id}", "{group_name}"],
   },
   {
     key: "blacklisted",
     title: "Отказ покупателю из ЧС",
     rows: 2,
-    vars: ["$order_id", "$username"],
+    vars: ["{order_id}", "{username}"],
   },
 ];
 
@@ -640,7 +640,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                             <span>
                               Осталось: <b className="text-[#22C55E] font-mono">{formatLeft(leftSec)}</b> {!r.paused && `(до ${formatTs(r.expires_at)})`}
                             </span>
-                            <span>Кодов: {r.codes_issued || 0}{r.max_codes ? ` / ${r.max_codes}` : ""}</span>
+                            <span>Кодов: {r.codes_issued || 0}</span>
                             {r.extended_count > 0 && <span>Продлений: {r.extended_count}</span>}
                             {r.chat_id && <span>Чат #{r.chat_id}</span>}
                           </div>
@@ -723,13 +723,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                           <button
                             type="button"
                             disabled={busy}
-                            title="Полное ручное управление: время, замена аккаунта, лимит кодов, сообщение в чат"
+                            title="Полное ручное управление: время, замена аккаунта, сообщение в чат"
                             onClick={() =>
                               setEditModal({
                                 rental: r,
                                 remaining_minutes: Math.max(1, Math.round(leftSec / 60)),
                                 add_minutes: 0,
-                                max_codes: r.max_codes ?? 0,
                                 buyer: r.buyer || "",
                                 chat_id: r.chat_id || "",
                                 account_id: r.account_id || "",
@@ -911,8 +910,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                           )}
                         </div>
                         <div className="text-[11px] text-zinc-400 mt-1">
-                          По умолч.: <b className="text-zinc-200">{g.rent_minutes} мин.</b> • Коды:{" "}
-                          <b className="text-zinc-200">{g.max_codes_per_rent || "∞"}</b> • Бонус (если нет #Review):{" "}
+                          По умолч.: <b className="text-zinc-200">{g.rent_minutes} мин.</b> • Бонус (если нет #Review):{" "}
                           <b className="text-amber-300">{bonusDesc}</b>
                         </div>
                       </div>
@@ -1436,8 +1434,15 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 <input type="number" min={0} value={cfg.warn_before_minutes ?? 10} onChange={(e) => setCfgField("warn_before_minutes", Number(e.target.value || 0))} className={`${inputCls} mt-1`} />
               </label>
               <label className="text-[11px] text-zinc-400">
-                Кулдаун на !код (сек)
-                <input type="number" min={0} value={cfg.guard_cooldown_sec ?? 8} onChange={(e) => setCfgField("guard_cooldown_sec", Number(e.target.value || 0))} className={`${inputCls} mt-1`} />
+                Кулдаун на !код для 1 аккаунта (сек, 180 = 3 мин.)
+                <div className="flex items-center gap-1.5 mt-1">
+                  <input type="number" min={0} value={cfg.guard_cooldown_sec ?? 180} onChange={(e) => setCfgField("guard_cooldown_sec", Number(e.target.value || 0))} className={inputCls} />
+                  {[60, 180, 300].map((s) => (
+                    <button key={s} type="button" onClick={() => setCfgField("guard_cooldown_sec", s)} className="px-2 py-2 rounded-xl bg-[#09090B] border border-[#23232A] hover:border-[#22C55E]/50 text-[10px] text-zinc-300 shrink-0">
+                      {s / 60}м
+                    </button>
+                  ))}
+                </div>
               </label>
             </div>
           </div>
@@ -1693,7 +1698,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
         <div className="rounded-2xl border border-[#22C55E]/30 bg-[#111114] p-5 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-white">🏷️ Разметка лотов на FunPay (#Hours / #Review / #Codes)</h3>
+            <h3 className="text-sm font-semibold text-white">🏷️ Разметка лотов на FunPay (#Hours и #Review)</h3>
             <span className="px-2 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-[10px]">
               Без ключевых слов в названии заказа
             </span>
@@ -1702,7 +1707,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             RentSteam определяет тариф не по ключевым словам, а по <b className="text-zinc-200">привязке лота к подгруппе</b> и
             тегам в подробном описании лота на FunPay. Время автоматически умножается на количество (<code className="text-white">шт.</code>) в заказе.
           </p>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
               <div className="text-white font-semibold">#Hours:&lt;часы&gt;</div>
               <div className="text-zinc-400">
@@ -1715,12 +1720,6 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               <div className="text-zinc-400">
                 Бонус часов за отзыв 5★ (настраивается отдельно для каждого лота):{" "}
                 <code className="text-amber-300">#Review:1</code> (+1 ч), <code className="text-amber-300">#Review:0</code> (без бонуса).
-              </div>
-            </div>
-            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
-              <div className="text-white font-semibold">#Codes:&lt;лимит&gt;</div>
-              <div className="text-zinc-400">
-                Опциональный лимит кодов Steam Guard на одну аренду (например <code className="text-cyan-300">#Codes:5</code>). По умолчанию берётся из подгруппы.
               </div>
             </div>
           </div>
@@ -1736,8 +1735,8 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             <h3 className="text-sm font-semibold text-white">💬 Команды покупателя и продление 2+ аккаунтов</h3>
             <ul className="space-y-1.5 text-zinc-400">
               <li>
-                • <code className="text-cyan-300">!код</code> / <code className="text-cyan-300">!код 1</code> /{" "}
-                <code className="text-cyan-300">!код логин</code> — выдать актуальный 2FA Steam Guard код для первого, нужного по номеру или по логину аккаунта.
+                • <code className="text-cyan-300">!код</code> / <code className="text-cyan-300">! код</code> /{" "}
+                <code className="text-cyan-300">!код 1</code> / <code className="text-cyan-300">!код логин</code> — выдать 2FA Steam Guard код без ограничения количества, но с кулдауном (по умолч. <b className="text-zinc-200">1 раз в 3 минуты</b> для каждого аккаунта отдельно). Пробел после <code className="text-white">!</code> допустим во всех командах.
               </li>
               <li>
                 • <code className="text-cyan-300">!аккаунты</code> — список всех активных аренд покупателя с номерами, логинами и остатком времени.
@@ -1770,10 +1769,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               </li>
               <li>
                 • <b className="text-zinc-200">Переменные шаблонов:</b>{" "}
-                <code className="text-emerald-300">{"{buyer_name}"}</code>, <code className="text-emerald-300">{"{login}"}</code>,{" "}
-                <code className="text-emerald-300">{"{password}"}</code>, <code className="text-emerald-300">{"{guard_code}"}</code>,{" "}
-                <code className="text-emerald-300">{"{hours}"}</code>, <code className="text-emerald-300">{"{remaining_text}"}</code>,{" "}
-                <code className="text-emerald-300">{"{expires_at}"}</code>, <code className="text-emerald-300">{"{bonus_hours}"}</code>.
+                <code className="text-emerald-300">{"{order_id}"}</code>, <code className="text-emerald-300">{"{group_name}"}</code>,{" "}
+                <code className="text-emerald-300">{"{login}"}</code>, <code className="text-emerald-300">{"{password}"}</code>,{" "}
+                <code className="text-emerald-300">{"{guard_code}"}</code>, <code className="text-emerald-300">{"{remaining}"}</code>,{" "}
+                <code className="text-emerald-300">{"{expires_at}"}</code>, <code className="text-emerald-300">{"{added_time}"}</code>,{" "}
+                <code className="text-emerald-300">{"{username}"}</code>, <code className="text-emerald-300">{"{review_bonus_block}"}</code>,{" "}
+                <code className="text-emerald-300">{"{group_notes_block}"}</code>.
               </li>
             </ul>
           </div>
@@ -1923,11 +1924,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 Бонус по умолч. (мин: 0=общий, если нет #Review:)
                 <input type="number" min={-1} value={grpModal.review_bonus_minutes ?? 0} onChange={(e) => setGrpModal({ ...grpModal, review_bonus_minutes: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
               </label>
-              <label className="text-[11px] text-zinc-400">
-                Лимит кодов Steam Guard (0 = ∞)
-                <input type="number" min={0} value={grpModal.max_codes_per_rent ?? 0} onChange={(e) => setGrpModal({ ...grpModal, max_codes_per_rent: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
-              </label>
-              <label className="text-[11px] text-zinc-400">
+              <label className="text-[11px] text-zinc-400 sm:col-span-2">
                 Макс. аккаунтов на 1 покупателя (0 = ∞)
                 <input type="number" min={0} value={grpModal.max_active_per_buyer ?? 0} onChange={(e) => setGrpModal({ ...grpModal, max_active_per_buyer: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
               </label>
@@ -1992,7 +1989,6 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 {[
                   { tok: "#Hours:1", desc: "часов аренды за 1 шт." },
                   { tok: "#Review:1", desc: "часов бонуса за отзыв 5★" },
-                  { tok: "#Codes:5", desc: "лимит кодов (необяз.)" },
                 ].map((t) => (
                   <button
                     key={t.tok}
@@ -2302,23 +2298,13 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
           </div>
 
           <div className="grid sm:grid-cols-2 gap-3">
-            <label className="text-[11px] text-zinc-400">
+            <label className="text-[11px] text-zinc-400 sm:col-span-2">
               Выставить оставшееся время (мин.)
               <input
                 type="number"
                 min={1}
                 value={editModal.remaining_minutes}
                 onChange={(e) => setEditModal({ ...editModal, remaining_minutes: Number(e.target.value || 1) })}
-                className={`${inputCls} mt-1`}
-              />
-            </label>
-            <label className="text-[11px] text-zinc-400">
-              Лимит кодов Steam Guard (0 = ∞)
-              <input
-                type="number"
-                min={0}
-                value={editModal.max_codes}
-                onChange={(e) => setEditModal({ ...editModal, max_codes: Number(e.target.value || 0) })}
                 className={`${inputCls} mt-1`}
               />
             </label>
@@ -2409,7 +2395,6 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 try {
                   const next = await editRentSteamRental(editModal.rental.id, {
                     remaining_minutes: editModal.remaining_minutes,
-                    max_codes: editModal.max_codes,
                     buyer: editModal.buyer,
                     chat_id: editModal.chat_id,
                     account_id: editModal.account_id,

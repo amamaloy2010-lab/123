@@ -17,6 +17,7 @@ from datetime import datetime
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,76 +45,76 @@ LOGS_PATH = DATA_DIR / "logs.json"
 
 DEFAULT_TEMPLATES: dict[str, str] = {
     "delivered": (
-        "✅ Заказ #$order_id оплачен — данные для входа готовы!\n\n"
-        "🎮 Группа: $group_name\n"
-        "👤 Логин: $login\n"
-        "🔑 Пароль: $password\n"
-        "⏳ Аренда до: $expires_at (осталось $remaining)\n\n"
-        "📌 Команды управления арендой в этом чате:\n"
-        "• $cmd_prefixкод — получить код Steam Guard (в любое время до конца срока)\n"
-        "• $cmd_prefixвремя — сколько времени осталось\n"
-        "• $cmd_prefixаккаунты — список активных аккаунтов и пароли\n"
-        "• $cmd_prefixправила — памятка по аккаунту"
-        "$review_bonus_block"
-        "$group_notes_block"
+        "✅ Заказ #{order_id} оплачен — данные для входа готовы!\n\n"
+        "🎮 Группа: {group_name}\n"
+        "👤 Логин: {login}\n"
+        "🔑 Пароль: {password}\n"
+        "⏳ Аренда до: {expires_at} (осталось {remaining})\n\n"
+        "📌 Управление арендой в этом чате:\n"
+        "• !код — получить код Steam Guard (в любое время до конца срока)\n"
+        "• !время — сколько времени осталось\n"
+        "• !аккаунты — список активных аккаунтов и пароли\n"
+        "• !правила — памятка по аккаунту"
+        "{review_bonus_block}"
+        "{group_notes_block}"
     ),
     "extended": (
-        "⏳ Аренда аккаунта $login продлена по заказу #$order_id!\n"
-        "➕ Добавлено: $added_time\n"
-        "🕒 Новый срок окончания: $expires_at (осталось $remaining)\n\n"
-        "Запросить код Steam Guard: $cmd_prefixкод"
+        "⏳ Аренда аккаунта {login} продлена по заказу #{order_id}!\n"
+        "➕ Добавлено: {added_time}\n"
+        "🕒 Новый срок окончания: {expires_at} (осталось {remaining})\n\n"
+        "Запросить код Steam Guard: !код"
     ),
     "multi_extend_prompt": (
-        "⏳ Заказ #$order_id оплачен (+$added_time продления в «$group_name»).\n\n"
-        "У вас сейчас несколько активных аккаунтов ($active_count):\n"
-        "$accounts_numbered\n\n"
-        "Напишите в ответ номер или логин аккаунта, который продлить на +$added_time (например: 1 или $cmd_prefixпродлить 1),\n"
-        "либо напишите «$cmd_prefixпродлить все» — тогда +$added_time распределятся поровну (+$even_added_time каждому)."
+        "⏳ Заказ #{order_id} оплачен (+{added_time} продления в «{group_name}»).\n\n"
+        "У вас сейчас несколько активных аккаунтов ({active_count}):\n"
+        "{accounts_numbered}\n\n"
+        "Напишите в ответ номер или логин аккаунта, который продлить на +{added_time} (например: 1 или !продлить 1),\n"
+        "либо напишите «!продлить все» — тогда +{added_time} распределятся поровну (+{even_added_time} каждому)."
     ),
     "guard_code": (
-        "🔐 Код Steam Guard для $login: $guard_code\n"
-        "⏱ Действует ~$code_ttl сек. • До конца аренды: $remaining"
+        "🔐 Код Steam Guard для {login}: {guard_code}\n"
+        "⏱ Действует ~{code_ttl} сек. • До конца аренды: {remaining}"
     ),
     "multi_guard_prompt": (
-        "📋 У вас сейчас несколько активных аккаунтов ($active_count):\n"
-        "$accounts_numbered\n\n"
+        "📋 У вас сейчас несколько активных аккаунтов ({active_count}):\n"
+        "{accounts_numbered}\n\n"
         "Чтобы получить код, укажите номер или логин:\n"
-        "например: $cmd_prefixкод 1  или  $cmd_prefixкод $example_login"
+        "например: !код 1  или  !код {example_login}"
     ),
     "status_info": (
-        "📊 Ваши активные аренды ($active_count):\n"
-        "$accounts_numbered\n\n"
-        "Для кода входа напишите $cmd_prefixкод (или $cmd_prefixкод <номер>)"
+        "📊 Ваши активные аренды ({active_count}):\n"
+        "{accounts_numbered}\n\n"
+        "Для кода входа напишите !код (или !код <номер>)"
     ),
     "account_info": (
-        "🔑 Данные ваших активных аренд ($active_count):\n"
-        "$accounts_credentials\n\n"
-        "Для получения кода Steam Guard напишите $cmd_prefixкод (или $cmd_prefixкод <номер>)"
+        "🔑 Данные ваших активных аренд ({active_count}):\n"
+        "{accounts_credentials}\n\n"
+        "Для получения кода Steam Guard напишите !код (или !код <номер>)"
     ),
     "review_bonus": (
-        "⭐ Спасибо за отзыв ($rating★) по заказу #$order_id!\n"
-        "🎁 Вам начислен бонус: +$added_time к аренде аккаунта $login.\n"
-        "🕒 Новый срок окончания: $expires_at (осталось $remaining)"
+        "⭐ Спасибо за отзыв ({rating}★) по заказу #{order_id}!\n"
+        "🎁 Вам начислен бонус: +{added_time} к аренде аккаунта {login}.\n"
+        "🕒 Новый срок окончания: {expires_at} (осталось {remaining})"
     ),
     "followup": (
-        "👋 $username, всё ли получилось со входом на $login?\n"
-        "Если уже зашли в игру — пожалуйста, подтвердите заказ #$order_id и оставьте отзыв$review_bonus_hint!\n"
-        "Напоминаем: новый код Steam Guard можно запросить в любой момент командой $cmd_prefixкод"
+        "👋 {username}, всё ли получилось со входом на {login}?\n"
+        "Если уже зашли в игру — пожалуйста, подтвердите заказ #{order_id} и оставьте отзыв{review_bonus_hint}!\n"
+        "Напоминаем: новый код Steam Guard можно запросить в любой момент командой !код"
     ),
     "expiring_soon": (
-        "⚠️ Напоминание: до конца аренды аккаунта $login осталось $remaining (до $expires_at).\n"
+        "⚠️ Напоминание: до конца аренды аккаунта {login} осталось {remaining} (до {expires_at}).\n"
         "При необходимости вы можете заранее продлить время повторной покупкой лота."
     ),
     "expired": (
-        "⌛ Срок аренды аккаунта $login по заказу #$order_id истёк.\n"
+        "⌛ Срок аренды аккаунта {login} по заказу #{order_id} истёк.\n"
         "Выдача кодов Steam Guard по этой аренде закрыта. Спасибо за заказ!"
     ),
     "no_free_accounts": (
-        "⏳ Заказ #$order_id ($group_name) принят!\n"
+        "⏳ Заказ #{order_id} ({group_name}) принят!\n"
         "Сейчас все аккаунты этой группы в аренде — продавец получил уведомление и выдаст доступ в ближайшее время."
     ),
     "blacklisted": (
-        "⛔ Автоматическая выдача по заказу #$order_id приостановлена.\n"
+        "⛔ Автоматическая выдача по заказу #{order_id} приостановлена.\n"
         "Обратитесь к продавцу в этом чате для уточнения деталей."
     ),
 }
@@ -129,7 +130,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "allow_multiple_accounts": True,
     "warn_before_minutes": 10,
     "auto_return_to_sale": False,
-    "guard_cooldown_sec": 8,
+    "guard_cooldown_sec": 180,
+    "guard_cooldown_v2": True,
+    "templates_v2": True,
     # --- Бонус времени за отзыв ---
     "review_bonus_enabled": True,
     "review_bonus_minutes": 60,
@@ -232,9 +235,9 @@ def generate_random_password(length: int = 14) -> str:
 
 
 def parse_lot_description_tags(text: str) -> dict[str, Any]:
-    """Извлекает #Hours:<N>, #Review:<N> и #Codes:<N> из подробного описания лота/заказа FunPay."""
+    """Извлекает #Hours:<N> и #Review:<N> из подробного описания лота/заказа FunPay."""
     raw = str(text or "")
-    out: dict[str, Any] = {"hours": None, "review_hours": None, "codes": None}
+    out: dict[str, Any] = {"hours": None, "review_hours": None}
     m_h = re.search(r"#hours\s*[:=]\s*(\d+(?:[.,]\d+)?)", raw, re.IGNORECASE)
     if m_h:
         try:
@@ -249,14 +252,6 @@ def parse_lot_description_tags(text: str) -> dict[str, Any]:
             val = float(m_r.group(1).replace(",", "."))
             if val >= 0:
                 out["review_hours"] = val
-        except ValueError:
-            pass
-    m_c = re.search(r"#codes\s*[:=]\s*(\d+)", raw, re.IGNORECASE)
-    if m_c:
-        try:
-            val = int(m_c.group(1))
-            if val >= 0:
-                out["codes"] = val
         except ValueError:
             pass
     return out
@@ -333,9 +328,27 @@ class SteamRentalPlugin(BasePlugin):
         cfg = dict(DEFAULT_CONFIG)
         if isinstance(raw_cfg, dict):
             cfg.update(raw_cfg)
+        if not (isinstance(raw_cfg, dict) and raw_cfg.get("guard_cooldown_v2")):
+            if int(cfg.get("guard_cooldown_sec") or 0) == 8:
+                cfg["guard_cooldown_sec"] = 180
+            cfg["guard_cooldown_v2"] = True
+            self._save_json(CONFIG_PATH, cfg)
         tpls = dict(DEFAULT_TEMPLATES)
         if isinstance(cfg.get("templates"), dict):
             tpls.update({str(k): str(v) for k, v in cfg["templates"].items() if isinstance(v, str)})
+        if not (isinstance(raw_cfg, dict) and raw_cfg.get("templates_v2")):
+            pref_val = str(cfg.get("command_prefix") or "!").strip() or "!"
+            for k, v in list(tpls.items()):
+                nv = v.replace("$cmd_prefix", pref_val)
+                nv = re.sub(
+                    r"\$(order_id|group_name|login|password|expires_at|remaining|added_time|even_added_time|rating|username|guard_code|code_ttl|active_count|accounts_numbered|accounts_credentials|example_login|review_bonus_hint|review_bonus_block|group_notes_block)\b",
+                    r"{\1}",
+                    nv,
+                )
+                tpls[k] = nv
+            cfg["templates"] = tpls
+            cfg["templates_v2"] = True
+            self._save_json(CONFIG_PATH, cfg)
         cfg["templates"] = tpls
         if not isinstance(cfg.get("processed_orders"), list):
             cfg["processed_orders"] = []
@@ -699,8 +712,6 @@ class SteamRentalPlugin(BasePlugin):
                     entry["hours"] = float(it["hours"])
                 if it.get("review_hours") is not None:
                     entry["review_hours"] = float(it["review_hours"])
-                if it.get("codes") is not None:
-                    entry["codes"] = int(it["codes"])
                 if it.get("tags_checked_at"):
                     entry["tags_checked_at"] = float(it["tags_checked_at"])
             else:
@@ -715,7 +726,7 @@ class SteamRentalPlugin(BasePlugin):
         return out
 
     async def inspect_group_lots_tags(self, group_id: str) -> dict[str, Any]:
-        """Проверяет теги #Hours / #Review / #Codes в подробном описании привязанных лотов на FunPay."""
+        """Проверяет теги #Hours и #Review в подробном описании привязанных лотов на FunPay."""
         grp = next((g for g in self.groups if g.get("id") == group_id), None)
         if not grp:
             raise ValueError("Подгруппа лотов не найдена")
@@ -734,7 +745,7 @@ class SteamRentalPlugin(BasePlugin):
                 tags = parse_lot_description_tags(desc_txt)
                 item["hours"] = tags["hours"]
                 item["review_hours"] = tags["review_hours"]
-                item["codes"] = tags["codes"]
+                item.pop("codes", None)
                 item["tags_checked_at"] = time.time()
                 checked += 1
             except Exception as exc:
@@ -973,6 +984,9 @@ class SteamRentalPlugin(BasePlugin):
 
     def _render_tpl(self, tpl_key: str, **fields: Any) -> str:
         tpl = str((self.config.get("templates") or {}).get(tpl_key) or DEFAULT_TEMPLATES.get(tpl_key) or "")
+        extra_fields = {k: v for k, v in fields.items() if k not in ("buyer", "username", "chat_id", "order_id")}
+        if "remaining" in extra_fields and "remaining_text" not in extra_fields:
+            extra_fields["remaining_text"] = extra_fields["remaining"]
         ctx = build_template_context(
             username=str(fields.get("buyer") or fields.get("username") or "Покупатель"),
             chat_id=fields.get("chat_id", ""),
@@ -980,7 +994,7 @@ class SteamRentalPlugin(BasePlugin):
             order_id=str(fields.get("order_id") or ""),
             order_title=str(fields.get("group_name") or ""),
             cmd_prefix=self._prefix(),
-            **{k: v for k, v in fields.items() if k not in ("buyer", "username", "chat_id", "order_id")},
+            **extra_fields,
         )
         return render_template(tpl, ctx)
 
@@ -1134,6 +1148,8 @@ class SteamRentalPlugin(BasePlugin):
             acc["last_rent_at"] = now
             acc["total_rents"] = int(acc.get("total_rents") or 0) + 1
             acc["updated_at"] = now
+            acc.pop("last_guard_code_at", None)
+            self._guard_cooldowns.pop(acc["id"], None)
             self.rentals.append(rental)
             self._persist_all()
 
@@ -1329,13 +1345,7 @@ class SteamRentalPlugin(BasePlugin):
         elif matched_lot and matched_lot.get("review_hours") is not None:
             review_override = max(0, round(float(matched_lot["review_hours"]) * 60))
 
-        # Определяем лимит кодов (#Codes:X -> кэш лота -> подгруппа)
-        if order_tags.get("codes") is not None:
-            max_codes_val = int(order_tags["codes"])
-        elif matched_lot and matched_lot.get("codes") is not None:
-            max_codes_val = int(matched_lot["codes"])
-        else:
-            max_codes_val = int(grp.get("max_codes_per_rent") or 0)
+        max_codes_val = 0
 
         action_kind = ""
         rental: dict[str, Any] | None = None
@@ -1486,6 +1496,8 @@ class SteamRentalPlugin(BasePlugin):
                     acc["last_rent_at"] = now
                     acc["total_rents"] = int(acc.get("total_rents") or 0) + 1
                     acc["updated_at"] = now
+                    acc.pop("last_guard_code_at", None)
+                    self._guard_cooldowns.pop(acc["id"], None)
                     self.rentals.append(rental)
                     action_kind = "delivered"
 
@@ -2013,6 +2025,8 @@ class SteamRentalPlugin(BasePlugin):
             acc["last_rent_at"] = now
             acc["total_rents"] = int(acc.get("total_rents") or 0) + 1
             acc["updated_at"] = now
+            acc.pop("last_guard_code_at", None)
+            self._guard_cooldowns.pop(acc["id"], None)
             grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
             self._persist_all()
         if notify_chat and r.get("chat_id"):
@@ -2054,21 +2068,37 @@ class SteamRentalPlugin(BasePlugin):
         return {"removed": removed}
 
     # --------------------------------------------------------------- Chat Commands
-    @staticmethod
-    def _parse_buyer_command(text: str, prefix: str) -> tuple[str, str]:
+    _KNOWN_CMD_HEADS: set[str] = {
+        "код", "code", "guard", "g", "steam", "стим", "гвард",
+        "время", "time", "статус", "status", "осталось",
+        "аккаунт", "аккаунты", "account", "accounts", "данные", "логин",
+        "бонус", "bonus", "отзыв",
+        "продлить", "extend",
+        "правила", "инструкция", "rules",
+        "позвать", "админ", "менеджер",
+        "аренда", "rent", "помощь", "help", "команды",
+    }
+
+    @classmethod
+    def _parse_buyer_command(cls, text: str, prefix: str) -> tuple[str, str]:
+        """Распознаёт команды вида !код, ! код, / код, а также ! код внутри фразы."""
         raw = (text or "").strip()
         if not raw:
             return "", ""
-        norm = re.sub(r"^([!/]+)\s+", r"\1", raw)
-        if not norm.startswith(("!", "/", prefix)):
-            return "", ""
-        body = norm[len(prefix) if norm.startswith(prefix) else 1 :].strip()
-        if not body:
-            return "", ""
-        parts = body.split(None, 1)
-        head = parts[0].strip(".,!?:;").lower()
-        args = parts[1].strip() if len(parts) > 1 else ""
-        return head, args
+        prefs = sorted({p for p in ("!", "/", (prefix or "!").strip()) if p}, key=len, reverse=True)
+        pref_alt = "|".join(re.escape(p) + "+" for p in prefs)
+        # 1) Команда в начале сообщения: '!код', '! код', '!  код 1', '/ время'
+        m_start = re.match(rf"^(?:{pref_alt})\s*([^\s.,!?:;]+)(?:\s+(.*))?$", raw, re.DOTALL)
+        if m_start:
+            head = m_start.group(1).strip(".,!?:;").lower()
+            args = (m_start.group(2) or "").strip()
+            return head, args
+        # 2) Команда внутри короткого сообщения: 'привет, ! код 1'
+        for m_any in re.finditer(rf"(?:^|[\s,.;:(\[])(?:{pref_alt})\s*([a-zа-яё0-9_-]+)(?:\s+([^\n!?]+))?", raw, re.IGNORECASE):
+            cand = m_any.group(1).strip(".,!?:;").lower()
+            if cand in cls._KNOWN_CMD_HEADS:
+                return cand, (m_any.group(2) or "").strip()
+        return "", ""
 
     def _resolve_buyer_command(
         self,
@@ -2239,24 +2269,30 @@ class SteamRentalPlugin(BasePlugin):
                 ),
             }
 
-        cd_sec = max(0.0, float(self.config.get("guard_cooldown_sec") or 0))
-        if not dry_run and cd_sec > 0:
-            last = self._guard_cooldowns.get(chosen["id"], 0.0)
-            if (time.time() - last) < cd_sec:
-                wait_left = max(1, int(cd_sec - (time.time() - last)))
-                return {"kind": "cooldown", "reply": f"⏱ Подождите {wait_left} сек. перед следующим запросом кода для {chosen['login']}."}
-
-        max_c = int(chosen.get("max_codes") or 0)
-        if max_c > 0 and int(chosen.get("codes_issued") or 0) >= max_c:
-            return {"kind": "limit", "reply": f"⚠️ Достигнут лимит выдачи кодов ({max_c}) для аккаунта {chosen['login']}."}
-
         acc = next((a for a in self.accounts if a.get("id") == chosen.get("account_id")), None)
         if not acc or not acc.get("shared_secret"):
             return {"kind": "no_secret", "reply": f"⚠️ Для аккаунта {chosen['login']} не настроен Steam Guard (обратитесь к продавцу)."}
 
+        cd_sec = max(0.0, float(self.config.get("guard_cooldown_sec") or 0))
+        cd_key = str(chosen.get("account_id") or chosen["id"])
+        if not dry_run and cd_sec > 0:
+            last = max(self._guard_cooldowns.get(cd_key, 0.0), float(acc.get("last_guard_code_at") or 0.0))
+            if (time.time() - last) < cd_sec:
+                wait_left = max(1, math.ceil(cd_sec - (time.time() - last)))
+                wm, ws = divmod(wait_left, 60)
+                wait_str = (f"{wm} мин. {ws} сек." if ws else f"{wm} мин.") if wm > 0 else f"{wait_left} сек."
+                cm, cs = divmod(int(cd_sec), 60)
+                cd_str = (f"{cm} мин. {cs} сек." if cs else f"{cm} мин.") if cm > 0 else f"{int(cd_sec)} сек."
+                return {
+                    "kind": "cooldown",
+                    "reply": f"⏱ Код для аккаунта {chosen['login']} можно запрашивать раз в {cd_str}. Подождите {wait_str}.",
+                }
+
         code, ttl = generate_steam_guard_code(str(acc["shared_secret"]))
         if not dry_run:
-            self._guard_cooldowns[chosen["id"]] = time.time()
+            now_cd = time.time()
+            self._guard_cooldowns[cd_key] = now_cd
+            acc["last_guard_code_at"] = now_cd
             chosen["codes_issued"] = int(chosen.get("codes_issued") or 0) + 1
             self._persist_all()
 
