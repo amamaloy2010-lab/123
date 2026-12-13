@@ -53,12 +53,13 @@ function Modal({ onClose, maxWidth = "max-w-xl", children }) {
 }
 
 const TABS = [
-  { id: "rentals", label: "Аренды", icon: "⏱" },
-  { id: "groups", label: "Группы лотов", icon: "📦" },
-  { id: "accounts", label: "Steam-аккаунты", icon: "🎮" },
-  { id: "autopilot", label: "Бонусы, автопилот и ЧС", icon: "⭐" },
-  { id: "templates", label: "Шаблоны и тест", icon: "💬" },
-  { id: "logs", label: "Логи и справка", icon: "📜" },
+  { id: "rentals", label: "⏱ Аренды" },
+  { id: "groups", label: "📦 Подгруппы лотов" },
+  { id: "accounts", label: "🎮 Аккаунты" },
+  { id: "autopilot", label: "⚙️ Настройки и ЧС" },
+  { id: "templates", label: "💬 Шаблоны" },
+  { id: "logs", label: "Логи" },
+  { id: "guide", label: "📖 Инструкция" },
 ];
 
 const inputCls =
@@ -1605,46 +1606,188 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
       );
     }
 
-    // logs + docs
-    const logs = state?.logs || [];
-    return (
-      <div className="space-y-4">
-        <div className={`${cardCls} space-y-3 text-xs text-zinc-300 leading-relaxed`}>
-          <h3 className="text-sm font-bold text-white">📖 Краткая инструкция по RentSteam</h3>
-          <div className="grid sm:grid-cols-2 gap-3">
-            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1">
-              <div className="font-semibold text-white">1. Подгруппы лотов, аккаунты и теги #Hours / #Review</div>
-              <p className="text-[11px] text-zinc-400">
-                Создайте подгруппу (напр. «CS 2»), привяжите лоты FunPay и Steam-аккаунты. Внизу подробного описания каждого лота на FunPay добавьте{" "}
-                <code className="text-emerald-300">#Hours:1</code> (часов за 1 шт.) и{" "}
-                <code className="text-amber-300">#Review:1</code> (бонус часов за отзыв 5★).
+    if (tab === "logs") {
+      const logs = state?.logs || [];
+      return (
+        <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Логи RentSteam ({logs.length})</h3>
+              <p className="text-xs text-zinc-400">
+                События выдачи аккаунтов, генерации Steam Guard, автопродлений, бонусов за отзывы и проверок.
               </p>
             </div>
-            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1">
-              <div className="font-semibold text-white">2. Команды покупателя и +время за отзыв</div>
-              <p className="text-[11px] text-zinc-400">
-                Покупателю доступны: <code className="text-cyan-300">!код</code> (`!код 1`, `!код login`), <code className="text-cyan-300">!время</code>, <code className="text-cyan-300">!аккаунты</code>, <code className="text-cyan-300">!бонус</code>, <code className="text-cyan-300">!правила</code>, <code className="text-cyan-300">!позвать</code>. При отзыве время добавляется само!
-              </p>
-            </div>
+            <button
+              type="button"
+              onClick={() => load(false)}
+              className="px-3 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-xs text-zinc-300 hover:text-white"
+            >
+              🔄 Обновить
+            </button>
           </div>
-        </div>
-
-        <div className={`${cardCls} space-y-2`}>
-          <h3 className="text-sm font-semibold text-white">Логи RentSteam ({logs.length})</h3>
           {logs.length === 0 ? (
-            <div className="text-xs text-zinc-500">Пока пусто</div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-4 text-xs text-zinc-500">
+              Логов пока нет. После оплаты заказа или команды покупателя события появятся здесь.
+            </div>
           ) : (
-            <div className="max-h-96 overflow-y-auto divide-y divide-[#1A1A20]">
+            <div className="max-h-[460px] overflow-y-auto divide-y divide-[#1A1A20] rounded-xl border border-[#1F1F24] bg-[#09090B] px-3">
               {logs.map((l, i) => (
-                <div key={i} className="py-1.5 flex gap-2 text-[11px]">
-                  <span className="text-zinc-500 shrink-0">{l.ts}</span>
-                  <span className={l.level === "ERROR" ? "text-rose-400" : l.level === "WARN" ? "text-amber-300" : "text-zinc-300"}>
+                <div key={i} className="py-2 flex gap-2.5 text-[11px]">
+                  <span className="text-zinc-500 font-mono shrink-0">{l.ts}</span>
+                  <span
+                    className={
+                      l.level === "ERROR"
+                        ? "text-rose-400"
+                        : l.level === "WARN"
+                        ? "text-amber-300"
+                        : "text-zinc-300"
+                    }
+                  >
                     {l.message}
                   </span>
                 </div>
               ))}
             </div>
           )}
+        </div>
+      );
+    }
+
+    // guide tab (по единому шаблону плагинов, как в AutoRobux API)
+    return (
+      <div className="space-y-4">
+        <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-white">🚀 Быстрый старт (4 шага)</h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+              <div className="text-[#22C55E] font-semibold">Шаг 1 · Подгруппы лотов</div>
+              <div className="text-zinc-400">
+                Во вкладке «Подгруппы лотов» создайте тарифы по играм (напр. <code className="text-white">CS 2</code>,{" "}
+                <code className="text-white">Rust</code>) и отметьте галочками ваши лоты FunPay.
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+              <div className="text-[#22C55E] font-semibold">Шаг 2 · Теги в описании лота</div>
+              <div className="text-zinc-400">
+                Внизу подробного описания каждого лота на FunPay добавьте{" "}
+                <code className="text-emerald-300">#Hours:1</code> и <code className="text-amber-300">#Review:1</code> — проверьте
+                кнопкой <span className="text-zinc-200">🔍 Теги</span>.
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+              <div className="text-[#22C55E] font-semibold">Шаг 3 · Steam-аккаунты</div>
+              <div className="text-zinc-400">
+                Добавьте аккаунты с логином, паролем и <code className="text-white">.maFile</code> (или{" "}
+                <code className="text-white">shared_secret</code>) и привяжите их к нужной подгруппе.
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+              <div className="text-[#22C55E] font-semibold">Шаг 4 · Запуск и автовыдача</div>
+              <div className="text-zinc-400">
+                Нажмите <span className="text-zinc-200">▶ Запустить</span>. Бот сам выдаст свободный аккаунт после оплаты, а по{" "}
+                <code className="text-cyan-300">!код</code> пришлёт 2FA Steam Guard.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-[#22C55E]/30 bg-[#111114] p-5 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">🏷️ Разметка лотов на FunPay (#Hours / #Review / #Codes)</h3>
+            <span className="px-2 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-[10px]">
+              Без ключевых слов в названии заказа
+            </span>
+          </div>
+          <p className="text-zinc-400">
+            RentSteam определяет тариф не по ключевым словам, а по <b className="text-zinc-200">привязке лота к подгруппе</b> и
+            тегам в подробном описании лота на FunPay. Время автоматически умножается на количество (<code className="text-white">шт.</code>) в заказе.
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+              <div className="text-white font-semibold">#Hours:&lt;часы&gt;</div>
+              <div className="text-zinc-400">
+                Сколько часов аренды даёт 1 шт. лота: <code className="text-emerald-300">#Hours:1</code> (1 ч),{" "}
+                <code className="text-emerald-300">#Hours:0.5</code> (30 мин), <code className="text-emerald-300">#Hours:24</code> (сутки).
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+              <div className="text-white font-semibold">#Review:&lt;часы&gt;</div>
+              <div className="text-zinc-400">
+                Бонус часов за отзыв 5★ (настраивается отдельно для каждого лота):{" "}
+                <code className="text-amber-300">#Review:1</code> (+1 ч), <code className="text-amber-300">#Review:0</code> (без бонуса).
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+              <div className="text-white font-semibold">#Codes:&lt;лимит&gt;</div>
+              <div className="text-zinc-400">
+                Опциональный лимит кодов Steam Guard на одну аренду (например <code className="text-cyan-300">#Codes:5</code>). По умолчанию берётся из подгруппы.
+              </div>
+            </div>
+          </div>
+          <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 text-[11px] text-zinc-400">
+            <span className="text-white font-medium">Пример:</span> лот CS2 с <code className="text-emerald-300">#Hours:2</code> и{" "}
+            <code className="text-amber-300">#Review:1</code>. Покупатель оплачивает <b className="text-zinc-200">3 шт.</b> — бот
+            выдаёт свободный аккаунт сразу на <b className="text-[#22C55E]">6 часов</b>, а после отзыва добавляет ещё <b className="text-amber-300">+1 час</b>.
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+            <h3 className="text-sm font-semibold text-white">💬 Команды покупателя и продление 2+ аккаунтов</h3>
+            <ul className="space-y-1.5 text-zinc-400">
+              <li>
+                • <code className="text-cyan-300">!код</code> / <code className="text-cyan-300">!код 1</code> /{" "}
+                <code className="text-cyan-300">!код логин</code> — выдать актуальный 2FA Steam Guard код для первого, нужного по номеру или по логину аккаунта.
+              </li>
+              <li>
+                • <code className="text-cyan-300">!аккаунты</code> — список всех активных аренд покупателя с номерами, логинами и остатком времени.
+              </li>
+              <li>
+                • <code className="text-cyan-300">!время</code> — точный остаток времени и информация о бонусе за отзыв.
+              </li>
+              <li>
+                • <code className="text-cyan-300">!продлить all</code> / <code className="text-cyan-300">!продлить все</code> /{" "}
+                <code className="text-cyan-300">!продлить 1</code> — если у покупателя 2+ активных аккаунта одной группы и он докупил время (например 1 шт.), бот спросит, разделить ли время поровну или продлить конкретный аккаунт.
+              </li>
+              <li>
+                • <code className="text-cyan-300">!бонус</code> · <code className="text-cyan-300">!правила</code> ·{" "}
+                <code className="text-cyan-300">!позвать</code> — памятка по бонусу, правила группы и вызов продавца.
+              </li>
+            </ul>
+          </div>
+
+          <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+            <h3 className="text-sm font-semibold text-white">🛡️ Защита аккаунтов и ручное управление</h3>
+            <ul className="space-y-1.5 text-zinc-400">
+              <li>
+                • <b className="text-zinc-200">1 аккаунт = 1 арендатор:</b> выданный аккаунт блокируется на весь срок аренды и не попадёт другому покупателю.
+              </li>
+              <li>
+                • <b className="text-zinc-200">Ожидание и автоскрытие:</b> если свободных аккаунтов нет, заказ становится в очередь (<i>ожидание</i>), а привязанные лоты можно автоматически скрывать на FunPay до освобождения.
+              </li>
+              <li>
+                • <b className="text-zinc-200">Полный контроль в «Арендах»:</b> выдача вручную, замена аккаунта «на лету», пауза/снятие с паузы, добавление/убавление минут, отправка кода, произвольное сообщение и сброс аренды.
+              </li>
+              <li>
+                • <b className="text-zinc-200">Переменные шаблонов:</b>{" "}
+                <code className="text-emerald-300">{"{buyer_name}"}</code>, <code className="text-emerald-300">{"{login}"}</code>,{" "}
+                <code className="text-emerald-300">{"{password}"}</code>, <code className="text-emerald-300">{"{guard_code}"}</code>,{" "}
+                <code className="text-emerald-300">{"{hours}"}</code>, <code className="text-emerald-300">{"{remaining_text}"}</code>,{" "}
+                <code className="text-emerald-300">{"{expires_at}"}</code>, <code className="text-emerald-300">{"{bonus_hours}"}</code>.
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2 text-xs text-zinc-400">
+          <h3 className="text-sm font-semibold text-white">⚙️ Как проходит полный цикл аренды и возврат в продажу</h3>
+          <ol className="list-decimal list-inside space-y-1">
+            <li>Покупатель оплачивает привязанный лот — плагин сверяет теги <code className="text-emerald-300">#Hours</code>/<code className="text-amber-300">#Review</code>, проверяет лимит на 1 покупателя и ЧС.</li>
+            <li>Если у покупателя нет активного аккаунта в этой группе — выдаётся свободный аккаунт и запускается таймер (или заказ встаёт в очередь).</li>
+            <li>Если активный аккаунт 1 — время автоматически продлевается; если 2+ — бот просит выбрать аккаунт (<code className="text-cyan-300">!продлить 1</code> или <code className="text-cyan-300">!продлить все</code>).</li>
+            <li>За 15 минут до конца (настраивается) бот отправляет напоминание о продлении, а при 5★ отзыве — начисляет бонус <code className="text-amber-300">#Review</code> даже при включённом автоответе на отзывы.</li>
+            <li>По истечении срока аккаунт переходит в статус «На проверке» (чтобы вы сменили пароль при необходимости) или сразу возвращается в продажу в 1 клик.</li>
+          </ol>
         </div>
       </div>
     );
@@ -1660,32 +1803,33 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-sky-500/20 to-indigo-500/25 border border-sky-400/35 flex items-center justify-center text-lg shadow-[0_0_18px_-6px_rgba(56,189,248,0.65)]">
+          <div className="w-11 h-11 rounded-2xl bg-[#22C55E]/15 border border-[#22C55E]/30 flex items-center justify-center text-xl">
             🔑
           </div>
           <div>
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
-              RentSteam
+            <div className="flex items-center gap-2">
+              <h2 className="text-lg font-bold text-white">RentSteam</h2>
               <span
                 className={`text-[10px] px-2 py-0.5 rounded-full border ${
                   enabled
-                    ? "text-[#22C55E] border-[#22C55E]/40 bg-[#22C55E]/10"
-                    : "text-zinc-400 border-[#23232A]"
+                    ? "bg-[#22C55E]/15 text-[#22C55E] border-[#22C55E]/40"
+                    : "bg-zinc-800/80 text-zinc-400 border-zinc-700"
                 }`}
               >
-                {enabled ? "Запущен" : "Остановлен"}
+                {enabled ? "• Запущен" : "• Остановлен"}
               </span>
-            </h2>
-            <p className="text-[11px] text-zinc-400">
-              Аренда Steam: группы лотов, .maFile, +время за отзыв, напоминания и возврат в продажу
+            </div>
+            <p className="text-xs text-zinc-400">
+              Автовыдача Steam-аккаунтов в аренду: подгруппы лотов, Steam Guard 2FA, +время за отзыв и возврат в продажу
             </p>
           </div>
         </div>
+
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => load(false)}
-            className="px-3 py-1.5 rounded-xl bg-[#111114] border border-[#23232A] text-xs text-zinc-300 hover:text-white"
+            className="px-3 py-1.5 rounded-xl bg-[#111114] border border-[#23232A] hover:border-zinc-500 text-xs text-zinc-200 transition"
           >
             🔄 Обновить
           </button>
@@ -1693,17 +1837,21 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             type="button"
             disabled={busy}
             onClick={() => saveConfig({ enabled: !enabled }, !enabled ? "RentSteam запущен" : "RentSteam остановлен")}
-            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-50 ${
-              enabled ? "bg-[#111114] border border-rose-500/40 text-rose-400" : "bg-white text-[#09090B]"
+            className={`px-4 py-1.5 rounded-xl text-xs font-semibold transition disabled:opacity-50 ${
+              enabled
+                ? "bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/25"
+                : "bg-[#22C55E] text-[#09090B] hover:bg-[#16A34A]"
             }`}
           >
-            {enabled ? "⏹ Остановить" : "▶ Запустить"}
+            {enabled ? "⏸ Остановить" : "▶ Запустить"}
           </button>
         </div>
       </div>
 
       {notice && (
-        <div className="text-xs px-3 py-2 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] text-zinc-200">{notice}</div>
+        <div className="rounded-xl border border-[#22C55E]/35 bg-[#22C55E]/10 px-3.5 py-2 text-xs text-[#22C55E]">
+          {notice}
+        </div>
       )}
 
       {/* Сводка KPI */}
@@ -1722,20 +1870,19 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
         ))}
       </div>
 
-      {/* Навигация */}
-      <div className="flex flex-wrap gap-1 bg-[#111114] border border-[#1F1F24] rounded-2xl p-1.5">
+      {/* Навигация по единому шаблону плагинов */}
+      <div className="flex flex-wrap items-center gap-1 border-b border-[#1F1F24] pb-2">
         {TABS.map((t) => (
           <button
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`px-3 py-2 rounded-xl text-xs font-medium transition flex items-center gap-1.5 ${
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-medium transition ${
               tab === t.id
-                ? "bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30"
-                : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                ? "bg-[#18181B] text-white border border-[#22C55E]/50"
+                : "text-zinc-400 hover:text-white"
             }`}
           >
-            <span>{t.icon}</span>
             {t.label}
           </button>
         ))}
