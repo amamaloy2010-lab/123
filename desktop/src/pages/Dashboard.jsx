@@ -71,8 +71,15 @@ export default function Dashboard() {
         // Отдельно запоминаем «эту версию уже видел», чтобы не спамить бесконечно
         const dismissedFor = localStorage.getItem("update_dismissed_for");
         if ((uiNeeds || workerNeeds) && dismissedFor !== pkg.version) {
+          const latestRel = Array.isArray(pkg?.releases) ? pkg.releases[0] : null;
+          const notes =
+            Array.isArray(latestRel?.changelog) && latestRel.changelog.length
+              ? latestRel.changelog
+              : Array.isArray(pkg?.changelog)
+              ? pkg.changelog
+              : [];
           setUpdateVersion(pkg.version);
-          setUpdateNotes(Array.isArray(pkg.changelog) ? pkg.changelog : []);
+          setUpdateNotes(notes);
         } else if (!uiNeeds && !workerNeeds) {
           setUpdateVersion("");
         }

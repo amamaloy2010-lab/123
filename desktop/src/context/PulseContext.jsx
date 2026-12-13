@@ -58,6 +58,11 @@ export function PulseProvider({ children }) {
       notifyEnabled: true,
       notifyMessages: true,
       notifyOrders: true,
+      notifyReviews: true,
+      notifyOrderConfirmed: false,
+      notifyOrderRefund: false,
+      notifyLotsRaised: false,
+      notifyErrors: false,
       notifySound: "system",
       notifyPrivacy: "event_only",
       notifyQuietEnabled: false,
@@ -92,13 +97,23 @@ export function PulseProvider({ children }) {
         notifyEnabled: true,
         notifyMessages: true,
         notifyOrders: true,
+        notifyReviews: true,
+        notifyOrderConfirmed: false,
+        notifyOrderRefund: false,
+        notifyLotsRaised: false,
+        notifyErrors: false,
         notifyQuietEnabled: false,
         notifyQuietFrom: "23",
         notifyQuietTo: "08",
       });
       if (!p.notifyEnabled) return false;
-      if (kind === "message" && !p.notifyMessages) return false;
-      if (kind === "order" && !p.notifyOrders) return false;
+      if (kind === "message" && p.notifyMessages === false) return false;
+      if (kind === "order" && p.notifyOrders === false) return false;
+      if (kind === "review" && p.notifyReviews === false) return false;
+      if (kind === "order_confirmed" && !p.notifyOrderConfirmed) return false;
+      if (kind === "refund" && !p.notifyOrderRefund) return false;
+      if (kind === "raise" && !p.notifyLotsRaised) return false;
+      if (kind === "error" && !p.notifyErrors) return false;
       if (p.notifyQuietEnabled) {
         const h = new Date().getHours();
         const f = Number(p.notifyQuietFrom || 23);
@@ -388,6 +403,50 @@ export function PulseProvider({ children }) {
         }
       });
 
+      socket.on("new_review", (rev) => {
+        if (rev?.order_id && canSendDesktopNotify("review")) {
+          const p = readJson("target_app_prefs", { notifyPrivacy: "event_only", notifySound: "system" });
+          window.electronAPI?.notify?.({
+            title: p.notifyPrivacy === "event_only" ? "Оставлен отзыв" : `Отзыв ${rev.rating || 5}★ по заказу #${rev.order_id}`,
+            body: p.notifyPrivacy === "event_only" ? "Покупатель оставил отзыв" : `${rev.buyer || "Покупатель"}: ${rev.order_title || ""}`,
+            silent: p.notifySound === "mute",
+          });
+        }
+      });
+
+      socket.on("order_confirmed", (ev) => {
+        if (ev?.order_id && canSendDesktopNotify("order_confirmed")) {
+          const p = readJson("target_app_prefs", { notifyPrivacy: "event_only", notifySound: "system" });
+          window.electronAPI?.notify?.({
+            title: p.notifyPrivacy === "event_only" ? "Заказ подтверждён" : `Заказ #${ev.order_id} подтверждён`,
+            body: p.notifyPrivacy === "event_only" ? "Покупатель подтвердил выполнение" : `Покупатель: ${ev.buyer || "Покупатель"}`,
+            silent: p.notifySound === "mute",
+          });
+        }
+      });
+
+      socket.on("order_refunded", (ev) => {
+        if (ev?.order_id && canSendDesktopNotify("refund")) {
+          const p = readJson("target_app_prefs", { notifyPrivacy: "event_only", notifySound: "system" });
+          window.electronAPI?.notify?.({
+            title: p.notifyPrivacy === "event_only" ? "Возврат средств" : `Возврат по заказу #${ev.order_id}`,
+            body: p.notifyPrivacy === "event_only" ? "Средства возвращены покупателю" : `${ev.description || ""} • ${ev.price || 0} ₽`,
+            silent: p.notifySound === "mute",
+          });
+        }
+      });
+
+      socket.on("lots_raised", (ev) => {
+        if (Array.isArray(ev?.raised) && ev.raised.length && canSendDesktopNotify("raise")) {
+          const p = readJson("target_app_prefs", { notifyPrivacy: "event_only", notifySound: "system" });
+          window.electronAPI?.notify?.({
+            title: "Поднятие лотов",
+            body: p.notifyPrivacy === "event_only" ? `Поднято категорий: ${ev.raised.length}` : ev.raised.join(", "),
+            silent: p.notifySound === "mute",
+          });
+        }
+      });
+
       socket.on("stats_update", (data) => {
         if (data) {
           setStats(data);
@@ -411,6 +470,14 @@ export function PulseProvider({ children }) {
           if (prev.some((x) => x.id === item.id)) return prev;
           return [...prev.slice(-399), item];
         });
+        if (item.level === "error" && canSendDesktopNotify("error")) {
+          const p = readJson("target_app_prefs", { notifySound: "system" });
+          window.electronAPI?.notify?.({
+            title: `Ошибка • ${item.plugin}`,
+            body: String(item.message || "").slice(0, 140),
+            silent: p.notifySound === "mute",
+          });
+        }
       };
 
       socket.on("log", onLog);

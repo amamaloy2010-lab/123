@@ -28,6 +28,11 @@ export default function SettingsPage() {
     notifyEnabled: appPrefs.notifyEnabled ?? true,
     notifyMessages: appPrefs.notifyMessages ?? true,
     notifyOrders: appPrefs.notifyOrders ?? true,
+    notifyReviews: appPrefs.notifyReviews ?? true,
+    notifyOrderConfirmed: appPrefs.notifyOrderConfirmed ?? false,
+    notifyOrderRefund: appPrefs.notifyOrderRefund ?? false,
+    notifyLotsRaised: appPrefs.notifyLotsRaised ?? false,
+    notifyErrors: appPrefs.notifyErrors ?? false,
     notifySound: appPrefs.notifySound || "system",
     notifyPrivacy: appPrefs.notifyPrivacy || "event_only",
     notifyQuietEnabled: appPrefs.notifyQuietEnabled ?? false,
@@ -85,13 +90,22 @@ export default function SettingsPage() {
     setTimeout(() => setServerMsg(""), 2500);
   };
 
-  const ToggleSwitch = ({ checked, onChange }) => (
+  const ToggleSwitch = ({ checked, onChange, disabled = false }) => (
     <button
       type="button"
-      onClick={() => onChange(!checked)}
-      className={`w-10 h-5 rounded-full transition relative shrink-0 ${checked ? "bg-[#22C55E]" : "bg-zinc-700"}`}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
+      className={`w-10 h-5 rounded-full transition relative shrink-0 ${
+        checked && !disabled ? "bg-[#22C55E]" : "bg-zinc-700"
+      } ${disabled ? "opacity-40 cursor-not-allowed" : ""}`}
     >
-      <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${checked ? "left-5" : "left-0.5"}`} />
+      <span
+        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+          checked && !disabled ? "left-5" : "left-0.5"
+        }`}
+      />
     </button>
   );
 
@@ -341,28 +355,7 @@ export default function SettingsPage() {
             <div className="space-y-4">
               <div>
                 <h2 className="text-base font-bold text-white">Уведомления приложения</h2>
-                <p className="text-xs text-zinc-400">Новые сообщения и оплаченные заказы на этом устройстве.</p>
-              </div>
-
-              <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-xs font-semibold text-white">Очистка VPS</div>
-                    <div className="text-[11px] text-zinc-400">
-                      Системный журнал и кэш. Данные плагинов и аккаунтов сохраняются.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setServerMsg("✓ Системный кэш и журналы очищены");
-                      setTimeout(() => setServerMsg(""), 3000);
-                    }}
-                    className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
-                  >
-                    🗑 Очистить VPS
-                  </button>
-                </div>
+                <p className="text-xs text-zinc-400">Системные уведомления Windows о заказах, сообщениях, отзывах и событиях.</p>
               </div>
 
               <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-4 flex items-center justify-between">
@@ -390,33 +383,58 @@ export default function SettingsPage() {
                 <div className="flex items-center justify-between py-2 border-t border-[#1A1A20]">
                   <div>
                     <div className="text-xs font-medium text-white">Показывать уведомления</div>
-                    <div className="text-[11px] text-zinc-400">Пока Target открыт, в том числе когда окно свёрнуто.</div>
+                    <div className="text-[11px] text-zinc-400">
+                      Главный переключатель. Если выключен — остальные уведомления автоматически отключаются.
+                    </div>
                   </div>
                   <ToggleSwitch
                     checked={localNotify.notifyEnabled}
-                    onChange={(v) => setLocalNotify((s) => ({ ...s, notifyEnabled: v }))}
+                    onChange={(v) =>
+                      setLocalNotify((s) =>
+                        v
+                          ? { ...s, notifyEnabled: true }
+                          : {
+                              ...s,
+                              notifyEnabled: false,
+                              notifyMessages: false,
+                              notifyOrders: false,
+                              notifyReviews: false,
+                              notifyOrderConfirmed: false,
+                              notifyOrderRefund: false,
+                              notifyLotsRaised: false,
+                              notifyErrors: false,
+                              notifyQuietEnabled: false,
+                            }
+                      )
+                    }
                   />
                 </div>
-                <div className="flex items-center justify-between py-2 border-t border-[#1A1A20]">
-                  <div>
-                    <div className="text-xs font-medium text-white">Сообщения покупателей</div>
-                    <div className="text-[11px] text-zinc-400">Новые входящие сообщения из всех активных чатов.</div>
+                {[
+                  ["notifyMessages", "Новое сообщение", "Новые входящие сообщения покупателей из активных чатов."],
+                  ["notifyOrders", "Новый заказ", "Когда покупатель оплатил новый заказ."],
+                  ["notifyReviews", "Оставлен отзыв", "Когда покупатель оставил или изменил отзыв по заказу."],
+                  ["notifyOrderConfirmed", "Заказ подтверждён", "Когда покупатель подтвердил успешное выполнение заказа."],
+                  ["notifyOrderRefund", "Возврат средств", "Когда заказ отменён или оформлен возврат."],
+                  ["notifyLotsRaised", "Поднятие лотов", "Когда сработало автоподнятие лотов FunPay."],
+                  ["notifyErrors", "Ошибки аккаунта и плагинов", "Сбои Golden Key, прокси или ошибки автовыдачи."],
+                ].map(([k, title, sub]) => (
+                  <div
+                    key={k}
+                    className={`flex items-center justify-between py-2 border-t border-[#1A1A20] ${
+                      !localNotify.notifyEnabled ? "opacity-55" : ""
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-medium text-white">{title}</div>
+                      <div className="text-[11px] text-zinc-400">{sub}</div>
+                    </div>
+                    <ToggleSwitch
+                      disabled={!localNotify.notifyEnabled}
+                      checked={Boolean(localNotify.notifyEnabled && localNotify[k])}
+                      onChange={(v) => setLocalNotify((s) => ({ ...s, [k]: v }))}
+                    />
                   </div>
-                  <ToggleSwitch
-                    checked={localNotify.notifyMessages}
-                    onChange={(v) => setLocalNotify((s) => ({ ...s, notifyMessages: v }))}
-                  />
-                </div>
-                <div className="flex items-center justify-between py-2 border-t border-[#1A1A20]">
-                  <div>
-                    <div className="text-xs font-medium text-white">Оплаченные заказы</div>
-                    <div className="text-[11px] text-zinc-400">Когда покупатель оплатил заказ.</div>
-                  </div>
-                  <ToggleSwitch
-                    checked={localNotify.notifyOrders}
-                    onChange={(v) => setLocalNotify((s) => ({ ...s, notifyOrders: v }))}
-                  />
-                </div>
+                ))}
               </div>
 
               <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-5 space-y-3">
@@ -454,11 +472,12 @@ export default function SettingsPage() {
                     <div className="text-[11px] text-zinc-400">Не беспокоить по расписанию</div>
                   </div>
                   <ToggleSwitch
-                    checked={localNotify.notifyQuietEnabled}
+                    disabled={!localNotify.notifyEnabled}
+                    checked={Boolean(localNotify.notifyEnabled && localNotify.notifyQuietEnabled)}
                     onChange={(v) => setLocalNotify((s) => ({ ...s, notifyQuietEnabled: v }))}
                   />
                 </div>
-                {localNotify.notifyQuietEnabled && (
+                {localNotify.notifyEnabled && localNotify.notifyQuietEnabled && (
                   <div className="grid grid-cols-2 gap-3 pt-2">
                     <NumberInput
                       min={0}

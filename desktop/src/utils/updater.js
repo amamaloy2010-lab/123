@@ -200,7 +200,13 @@ export async function checkAllVersions(workerUrl, fallbackUiVer = "1.0.0") {
 
   const pkg = await fetchRemotePackageJson();
   const remoteVer = pkg?.version || "";
-  const changelog = Array.isArray(pkg?.changelog) ? pkg.changelog : [];
+  const latestRel = Array.isArray(pkg?.releases) ? pkg.releases[0] : null;
+  const changelog =
+    Array.isArray(latestRel?.changelog) && latestRel.changelog.length
+      ? latestRel.changelog
+      : Array.isArray(pkg?.changelog)
+      ? pkg.changelog
+      : [];
 
   return {
     uiVer,

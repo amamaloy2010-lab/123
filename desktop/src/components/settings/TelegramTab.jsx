@@ -91,13 +91,22 @@ export default function TelegramTab({ onStatusChange }) {
     }
   };
 
-  const Switch = ({ checked, onChange }) => (
+  const Switch = ({ checked, onChange, disabled = false }) => (
     <button
       type="button"
-      onClick={() => onChange(!checked)}
-      className={`w-10 h-5 rounded-full transition relative shrink-0 ${checked ? "bg-[#22C55E]" : "bg-zinc-700"}`}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
+      className={`w-10 h-5 rounded-full transition relative shrink-0 ${
+        checked && !disabled ? "bg-[#22C55E]" : "bg-zinc-700"
+      } ${disabled ? "opacity-40 cursor-not-allowed" : ""}`}
     >
-      <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${checked ? "left-5" : "left-0.5"}`} />
+      <span
+        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+          checked && !disabled ? "left-5" : "left-0.5"
+        }`}
+      />
     </button>
   );
 
@@ -110,7 +119,28 @@ export default function TelegramTab({ onStatusChange }) {
         </div>
         <div className="flex items-center gap-2.5 bg-[#111114] border border-[#1F1F24] rounded-xl px-3 py-1.5">
           <span className="text-xs text-zinc-300">Telegram бот</span>
-          <Switch checked={cfg.enabled} onChange={(v) => patchCfg({ enabled: v })} />
+          <Switch
+            checked={cfg.enabled}
+            onChange={(v) =>
+              patchCfg(
+                v
+                  ? { enabled: true }
+                  : {
+                      enabled: false,
+                      notify_general: false,
+                      notify_messages: false,
+                      notify_orders: false,
+                      notify_order_status: false,
+                      notify_reviews: false,
+                      notify_key_errors: false,
+                      call_seller_enabled: false,
+                      quiet_enabled: false,
+                      smart_filter: false,
+                      bad_reviews_always: false,
+                    }
+              )
+            }
+          />
         </div>
       </div>
 
@@ -169,12 +199,21 @@ export default function TelegramTab({ onStatusChange }) {
               ["notify_reviews", "Новые отзывы", "Отзыв или его изменение."],
               ["notify_key_errors", "Ошибки Golden Key", "Сообщить, когда FunPay больше не принимает ключ аккаунта."],
             ].map(([k, title, sub]) => (
-              <div key={k} className="flex items-center justify-between py-2 border-t border-[#1A1A20]">
+              <div
+                key={k}
+                className={`flex items-center justify-between py-2 border-t border-[#1A1A20] ${
+                  !cfg.enabled ? "opacity-55" : ""
+                }`}
+              >
                 <div>
                   <div className="text-xs font-medium text-white">{title}</div>
                   <div className="text-[11px] text-zinc-400">{sub}</div>
                 </div>
-                <Switch checked={Boolean(cfg[k])} onChange={(v) => patchCfg({ [k]: v })} />
+                <Switch
+                  disabled={!cfg.enabled}
+                  checked={Boolean(cfg.enabled && cfg[k])}
+                  onChange={(v) => patchCfg({ [k]: v })}
+                />
               </div>
             ))}
           </div>
@@ -185,7 +224,11 @@ export default function TelegramTab({ onStatusChange }) {
                 <div className="text-xs font-semibold text-white">💬 Вызов продавца</div>
                 <div className="text-[11px] text-zinc-400">Покупатель пишет !позвать или !зов в чат FunPay.</div>
               </div>
-              <Switch checked={cfg.call_seller_enabled} onChange={(v) => patchCfg({ call_seller_enabled: v })} />
+              <Switch
+                disabled={!cfg.enabled}
+                checked={Boolean(cfg.enabled && cfg.call_seller_enabled)}
+                onChange={(v) => patchCfg({ call_seller_enabled: v })}
+              />
             </div>
             <textarea
               rows={2}
@@ -201,7 +244,13 @@ export default function TelegramTab({ onStatusChange }) {
                 <div className="text-xs font-semibold text-white">🌙 Тихие часы</div>
                 <div className="text-[11px] text-zinc-400">Ночью некритичные уведомления не присылаются.</div>
               </div>
-              <Switch checked={cfg.quiet_enabled} onChange={(v) => patchCfg({ quiet_enabled: v })} />
+              <Switch
+                disabled={!cfg.enabled}
+                checked={Boolean(cfg.enabled && cfg.quiet_enabled)}
+                onChange={(v) =>
+                  patchCfg(v ? { quiet_enabled: true } : { quiet_enabled: false, bad_reviews_always: false })
+                }
+              />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
@@ -227,19 +276,27 @@ export default function TelegramTab({ onStatusChange }) {
                 />
               </div>
             </div>
-            <div className="flex items-center justify-between py-2 border-t border-[#1A1A20]">
+            <div className={`flex items-center justify-between py-2 border-t border-[#1A1A20] ${!cfg.enabled ? "opacity-55" : ""}`}>
               <div>
                 <div className="text-xs font-medium text-white">Умная фильтрация</div>
                 <div className="text-[11px] text-zinc-400">Отсеивает повторы и служебный шум.</div>
               </div>
-              <Switch checked={cfg.smart_filter} onChange={(v) => patchCfg({ smart_filter: v })} />
+              <Switch
+                disabled={!cfg.enabled}
+                checked={Boolean(cfg.enabled && cfg.smart_filter)}
+                onChange={(v) => patchCfg({ smart_filter: v })}
+              />
             </div>
-            <div className="flex items-center justify-between py-2 border-t border-[#1A1A20]">
+            <div className={`flex items-center justify-between py-2 border-t border-[#1A1A20] ${!cfg.enabled || !cfg.quiet_enabled ? "opacity-55" : ""}`}>
               <div>
                 <div className="text-xs font-medium text-white">Плохие отзывы — всегда</div>
                 <div className="text-[11px] text-zinc-400">Отзывы на 1–2 звезды приходят даже в тихие часы.</div>
               </div>
-              <Switch checked={cfg.bad_reviews_always} onChange={(v) => patchCfg({ bad_reviews_always: v })} />
+              <Switch
+                disabled={!cfg.enabled || !cfg.quiet_enabled}
+                checked={Boolean(cfg.enabled && cfg.quiet_enabled && cfg.bad_reviews_always)}
+                onChange={(v) => patchCfg({ bad_reviews_always: v })}
+              />
             </div>
           </div>
 

@@ -209,20 +209,33 @@ export default function UpdatesTab() {
           <span className="text-xs text-zinc-200">Автоматически устанавливать обновления</span>
           <button
             type="button"
-            onClick={() => setAutoUpdate((v) => !v)}
+            onClick={() => {
+              const next = !autoUpdate;
+              setAutoUpdate(next);
+              if (!next) setScheduledOnly(false);
+            }}
             className={`w-10 h-5 rounded-full transition relative ${autoUpdate ? "bg-[#22C55E]" : "bg-zinc-700"}`}
           >
             <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${autoUpdate ? "left-5" : "left-0.5"}`} />
           </button>
         </div>
-        <div className="flex items-center justify-between py-2 border-t border-[#1A1A20]">
+        <div className={`flex items-center justify-between py-2 border-t border-[#1A1A20] ${!autoUpdate ? "opacity-55" : ""}`}>
           <span className="text-xs text-zinc-200">Только в ночное время (02:00 – 05:00 UTC)</span>
           <button
             type="button"
-            onClick={() => setScheduledOnly((v) => !v)}
-            className={`w-10 h-5 rounded-full transition relative ${scheduledOnly ? "bg-[#22C55E]" : "bg-zinc-700"}`}
+            disabled={!autoUpdate}
+            onClick={() => {
+              if (autoUpdate) setScheduledOnly((v) => !v);
+            }}
+            className={`w-10 h-5 rounded-full transition relative ${
+              autoUpdate && scheduledOnly ? "bg-[#22C55E]" : "bg-zinc-700"
+            } ${!autoUpdate ? "opacity-40 cursor-not-allowed" : ""}`}
           >
-            <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${scheduledOnly ? "left-5" : "left-0.5"}`} />
+            <span
+              className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+                autoUpdate && scheduledOnly ? "left-5" : "left-0.5"
+              }`}
+            />
           </button>
         </div>
         <div className="flex items-center justify-end pt-2">

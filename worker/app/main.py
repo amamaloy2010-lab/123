@@ -48,7 +48,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.46"
+WORKER_VERSION = "1.0.50"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -266,8 +266,8 @@ async def _process_cardinal_features(
     import re as _re  # noqa: PLC0415
     import time as _time  # noqa: PLC0415
 
-    if not cfg:
-        return
+    if cfg is None:
+        cfg = {}
     greeted_map = state_map.setdefault("greeted", {})
     confirmed_set = set(state_map.setdefault("confirmed_orders", []))
     reviewed_set = set(state_map.setdefault("reviewed_orders", []))
@@ -290,14 +290,20 @@ async def _process_cardinal_features(
         or "возвращён" in low
     )
 
-    # 1. Ответ на подтверждение заказа (строго 1 раз на заказ)
-    if cfg.get("confirm_enabled") and "подтвердил успешное выполнение заказа" in low:
+    # 1. Ответ на подтверждение заказа (строго 1 раз на заказ) + событие в Desktop
+    if "подтвердил успешное выполнение заказа" in low:
         m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
         oid = m_ord.group(1) if m_ord else ""
         if oid and oid in confirmed_set:
             return
         m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
         uname = m_user.group(1) if m_user else sender_name
+        await sio.emit("order_confirmed", {"order_id": oid, "buyer": uname, "chat_id": cid})
+        if not cfg.get("confirm_enabled"):
+            if oid:
+                state_map["confirmed_orders"] = list(confirmed_set | {oid})[-500:]
+                _save_state()
+            return
         tpl = str(cfg.get("confirm_text") or "").strip()
         if tpl:
             reply = tpl.replace("$username", uname).replace("$order_id", oid)
@@ -308,9 +314,9 @@ async def _process_cardinal_features(
             await emit_log("info", f"Cardinal: ответ на подтверждение заказа #{oid}", plugin="Cardinal")
         return
 
-    # 2. Ответ на отзывы 1★–5★ (строго 1 раз на заказ)
+    # 2. Ответ на отзывы 1★–5★ (строго 1 раз на заказ) + событие в Desktop
     reviews_cfg = cfg.get("reviews") or {}
-    if isinstance(reviews_cfg, dict) and ("написал отзыв к заказу" in low or "изменил отзыв к заказу" in low):
+    if "написал отзыв к заказу" in low or "изменил отзыв к заказу" in low:
         m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
         oid = m_ord.group(1) if m_ord else ""
         if oid and oid in reviewed_set and "изменил отзыв" not in low:
@@ -325,7 +331,15 @@ async def _process_cardinal_features(
                 )
             except Exception:
                 pass
-        rcfg = reviews_cfg.get(str(stars)) or reviews_cfg.get(stars) or {}
+        await sio.emit("new_review", {
+            "order_id": oid,
+            "rating": int(stars),
+            "buyer": uname,
+            "text": msg_text,
+            "order_title": order_title,
+            "edited": "изменил отзыв" in low,
+        })
+        rcfg = (reviews_cfg.get(str(stars)) or reviews_cfg.get(stars) or {}) if isinstance(reviews_cfg, dict) else {}
         cardinal_will_reply = bool(rcfg.get("enabled") and str(rcfg.get("text") or "").strip())
 
         # Событие для плагинов (AutoResponder и др.) отправляем ТОЛЬКО если Cardinal
@@ -673,6 +687,10 @@ async def lots_sync_loop() -> None:
                         )
                         if raise_res.get("raised"):
                             names_str = ", ".join(x["name"] for x in raise_res["raised"])
+                            await sio.emit("lots_raised", {
+                                "raised": [x["name"] for x in raise_res["raised"]],
+                                "account": acc.funpay_username,
+                            })
                             await emit_log(
                                 "info",
                                 f"Автоподнятие лотов: {names_str}",
@@ -747,13 +765,6 @@ async def orders_sync_loop() -> None:
                             )
                             db.add(rec)
                             await db.commit()
-                        else:
-                            rec_dt = rec.updated_at if rec.updated_at.tzinfo else rec.updated_at.replace(tzinfo=timezone.utc)
-                            need_fix_dt = bool(o.get("date_iso")) and abs((rec_dt - order_dt).total_seconds()) > 60
-                            if rec.status != o["status"] or need_fix_dt:
-                                rec.status = o["status"]
-                                rec.updated_at = order_dt
-                                await db.commit()
                             if not is_initial_seed:
                                 await sio.emit("new_order", o)
                                 await sio.emit("stats_update", await compute_stats_summary(db, "week"))
@@ -794,6 +805,17 @@ async def orders_sync_loop() -> None:
                                         "user_agent": acc.user_agent,
                                     },
                                 })
+                        else:
+                            old_st = (rec.status or "").upper()
+                            new_st = (o["status"] or "").upper()
+                            rec_dt = rec.updated_at if rec.updated_at.tzinfo else rec.updated_at.replace(tzinfo=timezone.utc)
+                            need_fix_dt = bool(o.get("date_iso")) and abs((rec_dt - order_dt).total_seconds()) > 60
+                            if rec.status != o["status"] or need_fix_dt:
+                                rec.status = o["status"]
+                                rec.updated_at = order_dt
+                                await db.commit()
+                                if not is_initial_seed and "REFUND" in new_st and "REFUND" not in old_st:
+                                    await sio.emit("order_refunded", o)
 
                         if not is_initial_seed and not rec.delivered and "PAID" in o["status"].upper():
                             desc_lower = o["description"].lower()

@@ -916,19 +916,32 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 </button>
                 <button
                   type="button"
-                  onClick={() => saveCardinalCfg({ ...cardinalCfg, greeting_enabled: !cardinalCfg.greeting_enabled })}
+                  onClick={() => {
+                    const next = !cardinalCfg.greeting_enabled;
+                    saveCardinalCfg(
+                      next
+                        ? { ...cardinalCfg, greeting_enabled: true }
+                        : {
+                            ...cardinalCfg,
+                            greeting_enabled: false,
+                            greeting_ignore_system: false,
+                            greeting_only_new: false,
+                          }
+                    );
+                  }}
                   className={`w-10 h-5 rounded-full transition relative ${cardinalCfg.greeting_enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
                 >
                   <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${cardinalCfg.greeting_enabled ? "left-5" : "left-0.5"}`} />
                 </button>
               </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+            <div className={`grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] ${!cardinalCfg.greeting_enabled ? "opacity-55" : ""}`}>
               <label className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 cursor-pointer">
                 <span className="text-zinc-300">Игнорировать системные сообщения</span>
                 <input
                   type="checkbox"
-                  checked={!!cardinalCfg.greeting_ignore_system}
+                  disabled={!cardinalCfg.greeting_enabled}
+                  checked={Boolean(cardinalCfg.greeting_enabled && cardinalCfg.greeting_ignore_system)}
                   onChange={(e) => saveCardinalCfg({ ...cardinalCfg, greeting_ignore_system: e.target.checked })}
                 />
               </label>
@@ -936,7 +949,8 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 <span className="text-zinc-300">Только в новых диалогах</span>
                 <input
                   type="checkbox"
-                  checked={!!cardinalCfg.greeting_only_new}
+                  disabled={!cardinalCfg.greeting_enabled}
+                  checked={Boolean(cardinalCfg.greeting_enabled && cardinalCfg.greeting_only_new)}
                   onChange={(e) => saveCardinalCfg({ ...cardinalCfg, greeting_only_new: e.target.checked })}
                 />
               </label>
@@ -996,45 +1010,39 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 </button>
                 <button
                   type="button"
-                  onClick={() => saveCardinalCfg({ ...cardinalCfg, confirm_enabled: !cardinalCfg.confirm_enabled })}
+                  onClick={() => {
+                    const next = !cardinalCfg.confirm_enabled;
+                    saveCardinalCfg(
+                      next ? { ...cardinalCfg, confirm_enabled: true } : { ...cardinalCfg, confirm_enabled: false, confirm_watermark: false }
+                    );
+                  }}
                   className={`w-10 h-5 rounded-full transition relative ${cardinalCfg.confirm_enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
                 >
                   <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${cardinalCfg.confirm_enabled ? "left-5" : "left-0.5"}`} />
                 </button>
               </div>
             </div>
-            <label className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-[11px] cursor-pointer">
+            <label className={`flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-[11px] cursor-pointer ${!cardinalCfg.confirm_enabled ? "opacity-55" : ""}`}>
               <span className="text-zinc-300">Вотермарка сообщений</span>
               <input
                 type="checkbox"
-                checked={!!cardinalCfg.confirm_watermark}
+                disabled={!cardinalCfg.confirm_enabled}
+                checked={Boolean(cardinalCfg.confirm_enabled && cardinalCfg.confirm_watermark)}
                 onChange={(e) => saveCardinalCfg({ ...cardinalCfg, confirm_watermark: e.target.checked })}
               />
             </label>
-            <div className="space-y-1">
-              <div className="text-[11px] text-zinc-400">
-                Триггеры приветствия (через запятую, например: <code className="text-zinc-300">привет, тут, здравствуй</code> — пусто = на любое первое сообщение)
-              </div>
-              <input
-                type="text"
-                value={cardinalCfg.greeting_triggers || ""}
-                onChange={(e) => setCardinalCfg({ ...cardinalCfg, greeting_triggers: e.target.value })}
-                placeholder="привет, тут, здравствуй, ку (или оставьте пустым)"
-                className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white"
-              />
-            </div>
             <textarea
               rows={2}
-              disabled={!cardinalCfg.confirm_watermark}
+              disabled={!cardinalCfg.confirm_enabled}
               value={cardinalCfg.confirm_text}
               onChange={(e) => setCardinalCfg({ ...cardinalCfg, confirm_text: e.target.value })}
               className={`w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white ${
-                !cardinalCfg.confirm_watermark ? "opacity-50 cursor-not-allowed" : ""
+                !cardinalCfg.confirm_enabled ? "opacity-50 cursor-not-allowed" : ""
               }`}
             />
             <button
               type="button"
-              disabled={!cardinalCfg.confirm_watermark}
+              disabled={!cardinalCfg.confirm_enabled}
               onClick={() => saveCardinalCfg(cardinalCfg)}
               className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50 disabled:opacity-50 disabled:cursor-not-allowed"
             >

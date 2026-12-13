@@ -18,6 +18,7 @@ const PLUGIN_META = {
     cat: "chat",
     icon: "💬",
     badge: "Чаты и команды",
+    shortDesc: "Команды, ключевые слова и приветствия в чате",
     subtitle: "Умный автоответчик для чатов FunPay по документации Pulse",
     description:
       "Автоматические приветствия новых покупателей, триггеры по ключевым словам (4 режима поиска), пользовательские команды с префиксом (!help, !команды и свои) с аргументами, антиспам-кулдауны и шаблоны ответов на отзывы.",
@@ -32,6 +33,7 @@ const PLUGIN_META = {
     cat: "delivery",
     icon: "🎮",
     badge: "Автовыдача",
+    shortDesc: "Автовыдача Robux через GamePass и RBXCRATE",
     subtitle: "Автоматическая выдача Robux через RBXCRATE (GamePass)",
     description:
       "Принимает оплаченные заказы на робуксы, проверяет ник и Place ID/GamePass, подбирает минимальный курс по мульти-мерчантам и контролирует выдачу.",
@@ -44,6 +46,7 @@ const PLUGIN_META = {
     cat: "rent",
     icon: "🔑",
     badge: "Аренда",
+    shortDesc: "Автоответы в чатах по аренде Steam",
     subtitle: "Базовый модуль автоответа для аренды Steam",
     description: "Реагирует на запросы аренды в чатах FunPay и отправляет ссылку покупателю.",
     features: [],
@@ -54,12 +57,14 @@ function getPluginMeta(p) {
   const m = PLUGIN_META[p?.name] || {};
   const rawCat = String(p?.category || m.cat || "delivery").toLowerCase();
   const cat = rawCat === "messaging" ? "chat" : rawCat;
+  const fullDesc = p?.description || m.description || "Модуль автоматизации FunPay Target";
   return {
     cat,
     icon: m.icon || "🔌",
     badge: m.badge || "",
+    shortDesc: m.shortDesc || (fullDesc.length > 64 ? `${fullDesc.slice(0, 61)}…` : fullDesc),
     subtitle: m.subtitle || p?.description || "Модуль автоматизации FunPay Target",
-    description: p?.description || m.description || "Модуль автоматизации FunPay Target",
+    description: fullDesc,
     features: m.features || [],
   };
 }
@@ -118,12 +123,9 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     return filtered.find((p) => p.name === selectedName) || filtered[0];
   }, [filtered, selectedName]);
 
-  // Плагины, у которых есть собственный экран настроек
-  if (
-    (workspaceMode === "target" && targetConfigPlugin?.name === "AutoResponder") ||
-    (workspaceMode === "funpay" && openedPlugin?.name === "AutoResponder")
-  ) {
-    const p = targetConfigPlugin || openedPlugin;
+  // Плагины, у которых есть собственный экран настроек (только внутри вкладки аккаунта FunPay)
+  if (workspaceMode === "funpay" && openedPlugin?.name === "AutoResponder") {
+    const p = openedPlugin;
     return (
       <AutoResponderView
         plugin={p}
@@ -471,7 +473,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
               Плагины не найдены. Подключите или загрузите модули в папку воркера.
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-3">
               {filtered.map((p) => {
                 const active = Boolean(p.running || p.enabled || p.status === "running");
                 const isSelected = selected?.name === p.name;
@@ -480,7 +482,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                   <div
                     key={p.name}
                     onClick={() => setSelectedName(p.name)}
-                    className={`cursor-pointer rounded-2xl border p-4 flex flex-col justify-between gap-4 transition bg-[#111114] ${
+                    className={`cursor-pointer rounded-2xl border p-4 h-full flex flex-col justify-between gap-3 transition bg-[#111114] ${
                       isSelected ? "border-[#22C55E]/60 bg-[#121A15]" : "border-[#1F1F24] hover:border-[#2E2E38]"
                     }`}
                   >
@@ -531,18 +533,19 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                           </button>
                         )}
                       </div>
-                      <p className="text-[11px] text-zinc-400 line-clamp-3 leading-relaxed">
-                        {meta.description}
+                      <p className="text-[11px] text-zinc-400 line-clamp-2 leading-relaxed min-h-[34px]">
+                        {meta.shortDesc}
                       </p>
                     </div>
 
-                    <div className="flex items-center justify-between pt-2 border-t border-[#1A1A20]">
-                      <div className="flex items-center gap-1.5 text-[11px]">
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#22C55E]/10 text-[#22C55E] border border-[#22C55E]/25">
+                    <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#1A1A20]">
+                      <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#22C55E]/10 text-[#22C55E] border border-[#22C55E]/25 shrink-0 whitespace-nowrap">
                           {p.access || "Бесплатно"}
                         </span>
-                        <span className={active ? "text-[#22C55E]" : "text-zinc-400"}>
-                          • {active ? "Подключён" : "Выключен"}
+                        <span className={`inline-flex items-center gap-1 whitespace-nowrap truncate ${active ? "text-[#22C55E]" : "text-zinc-400"}`}>
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${active ? "bg-[#22C55E]" : "bg-zinc-500"}`} />
+                          {active ? "Вкл" : "Выкл"}
                         </span>
                       </div>
                       <button
@@ -559,7 +562,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                             setSelectedName(p.name);
                           }
                         }}
-                        className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] font-medium text-white hover:border-[#22C55E]/50 transition"
+                        className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] font-medium text-white hover:border-[#22C55E]/50 transition shrink-0 whitespace-nowrap"
                       >
                         Настроить
                       </button>

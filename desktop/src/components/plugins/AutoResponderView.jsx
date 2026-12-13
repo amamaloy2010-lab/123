@@ -170,7 +170,11 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-2 text-xs text-zinc-300">
                 <span>Активно</span>
-                <Switch checked={cfg.commands_enabled !== false} onChange={(v) => setField("commands_enabled", v)} />
+                <Switch
+                  disabled={!enabled}
+                  checked={Boolean(enabled && cfg.commands_enabled !== false)}
+                  onChange={(v) => setField("commands_enabled", v)}
+                />
               </div>
               <input
                 value={cfg.command_prefix ?? "!"}
@@ -290,7 +294,11 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-2 text-xs text-zinc-300">
                 <span>Активно</span>
-                <Switch checked={cfg.keywords_enabled !== false} onChange={(v) => setField("keywords_enabled", v)} />
+                <Switch
+                  disabled={!enabled}
+                  checked={Boolean(enabled && cfg.keywords_enabled !== false)}
+                  onChange={(v) => setField("keywords_enabled", v)}
+                />
               </div>
               <button
                 type="button"
@@ -376,7 +384,11 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
             </div>
             <div className="flex items-center gap-2 text-xs text-zinc-300">
               <span>Включено</span>
-              <Switch checked={Boolean(cfg.greeting_enabled)} onChange={(v) => setField("greeting_enabled", v)} />
+              <Switch
+                disabled={!enabled}
+                checked={Boolean(enabled && cfg.greeting_enabled)}
+                onChange={(v) => setDraft((p) => ({ ...(p || {}), greeting_enabled: v, ...(v ? {} : { greeting_only_new: false }) }))}
+              />
             </div>
           </div>
 
@@ -401,8 +413,12 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
                 className={`${inputCls} mt-1`}
               />
             </label>
-            <div className="flex items-end gap-2.5 pb-1.5 text-xs text-zinc-300">
-              <Switch checked={cfg.greeting_only_new !== false} onChange={(v) => setField("greeting_only_new", v)} />
+            <div className={`flex items-end gap-2.5 pb-1.5 text-xs text-zinc-300 ${!enabled || !cfg.greeting_enabled ? "opacity-55" : ""}`}>
+              <Switch
+                disabled={!enabled || !cfg.greeting_enabled}
+                checked={Boolean(enabled && cfg.greeting_enabled && cfg.greeting_only_new !== false)}
+                onChange={(v) => setField("greeting_only_new", v)}
+              />
               <span>Только новым покупателям</span>
             </div>
           </div>
@@ -439,7 +455,11 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
             </div>
             <div className="flex items-center gap-2 text-xs text-zinc-300">
               <span>Включено</span>
-              <Switch checked={Boolean(cfg.reviews_enabled)} onChange={(v) => setField("reviews_enabled", v)} />
+              <Switch
+                disabled={!enabled}
+                checked={Boolean(enabled && cfg.reviews_enabled)}
+                onChange={(v) => setDraft((p) => ({ ...(p || {}), reviews_enabled: v, ...(v ? {} : { review_skip_empty: false }) }))}
+              />
             </div>
           </div>
 
@@ -454,8 +474,12 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
                 className={`${inputCls} mt-1`}
               />
             </label>
-            <div className="flex items-end gap-2.5 pb-1.5 text-xs text-zinc-300">
-              <Switch checked={cfg.review_skip_empty !== false} onChange={(v) => setField("review_skip_empty", v)} />
+            <div className={`flex items-end gap-2.5 pb-1.5 text-xs text-zinc-300 ${!enabled || !cfg.reviews_enabled ? "opacity-55" : ""}`}>
+              <Switch
+                disabled={!enabled || !cfg.reviews_enabled}
+                checked={Boolean(enabled && cfg.reviews_enabled && cfg.review_skip_empty !== false)}
+                onChange={(v) => setField("review_skip_empty", v)}
+              />
               <span>Пропускать пустые отзывы без текста</span>
             </div>
           </div>
