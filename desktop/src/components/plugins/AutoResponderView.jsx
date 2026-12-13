@@ -172,7 +172,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
                 <span>Активно</span>
                 <Switch
                   disabled={!enabled}
-                  checked={Boolean(enabled && cfg.commands_enabled !== false)}
+                  checked={cfg.commands_enabled !== false}
                   onChange={(v) => setField("commands_enabled", v)}
                 />
               </div>
@@ -296,7 +296,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
                 <span>Активно</span>
                 <Switch
                   disabled={!enabled}
-                  checked={Boolean(enabled && cfg.keywords_enabled !== false)}
+                  checked={cfg.keywords_enabled !== false}
                   onChange={(v) => setField("keywords_enabled", v)}
                 />
               </div>
@@ -386,7 +386,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
               <span>Включено</span>
               <Switch
                 disabled={!enabled}
-                checked={Boolean(enabled && cfg.greeting_enabled)}
+                checked={Boolean(cfg.greeting_enabled)}
                 onChange={(v) => setField("greeting_enabled", v)}
               />
             </div>
@@ -416,7 +416,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
             <div className={`flex items-end gap-2.5 pb-1.5 text-xs text-zinc-300 ${!enabled || !cfg.greeting_enabled ? "opacity-55" : ""}`}>
               <Switch
                 disabled={!enabled || !cfg.greeting_enabled}
-                checked={Boolean(enabled && cfg.greeting_enabled && cfg.greeting_only_new !== false)}
+                checked={cfg.greeting_only_new !== false}
                 onChange={(v) => setField("greeting_only_new", v)}
               />
               <span>Только новым покупателям</span>
@@ -443,21 +443,24 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
 
     if (tab === "reviews") {
       const rTpl = cfg.review_templates || {};
+      const rStars = cfg.review_enabled_stars || { "1": true, "2": true, "3": true, "4": true, "5": true };
       const setRev = (stars, val) => setField("review_templates", { ...rTpl, [String(stars)]: val });
+      const setStarOn = (stars, val) => setField("review_enabled_stars", { ...rStars, [String(stars)]: val });
+      const revMaster = Boolean(enabled && cfg.reviews_enabled);
       return (
         <div className={`${cardCls} space-y-4`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-white">Автоответы на отзывы (1★–5★)</h3>
               <p className="text-[11px] text-zinc-400">
-                Срабатывает, если в настройках аккаунта FunPay (Cardinal) для этой оценки не задан собственный автоответ
+                Синхронизировано с разделом «Ответ на отзывы» в настройках аккаунта FunPay
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs text-zinc-300">
               <span>Включено</span>
               <Switch
                 disabled={!enabled}
-                checked={Boolean(enabled && cfg.reviews_enabled)}
+                checked={Boolean(cfg.reviews_enabled)}
                 onChange={(v) => setField("reviews_enabled", v)}
               />
             </div>
@@ -474,10 +477,10 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
                 className={`${inputCls} mt-1`}
               />
             </label>
-            <div className={`flex items-end gap-2.5 pb-1.5 text-xs text-zinc-300 ${!enabled || !cfg.reviews_enabled ? "opacity-55" : ""}`}>
+            <div className={`flex items-end gap-2.5 pb-1.5 text-xs text-zinc-300 ${!revMaster ? "opacity-55" : ""}`}>
               <Switch
-                disabled={!enabled || !cfg.reviews_enabled}
-                checked={Boolean(enabled && cfg.reviews_enabled && cfg.review_skip_empty !== false)}
+                disabled={!revMaster}
+                checked={cfg.review_skip_empty !== false}
                 onChange={(v) => setField("review_skip_empty", v)}
               />
               <span>Пропускать пустые отзывы без текста</span>
@@ -485,18 +488,37 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
           </div>
 
           <div className="space-y-2.5">
-            {[5, 4, 3, 2, 1].map((stars) => (
-              <div key={stars} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
-                <div className="text-xs font-medium text-amber-300">{"★".repeat(stars)}{"☆".repeat(5 - stars)} ({stars}★)</div>
-                <textarea
-                  rows={2}
-                  value={rTpl[String(stars)] ?? ""}
-                  onChange={(e) => setRev(stars, e.target.value)}
-                  placeholder="Текст ответа (оставьте пустым, чтобы не отвечать на эту оценку)"
-                  className={`${inputCls} font-mono`}
-                />
-              </div>
-            ))}
+            {[5, 4, 3, 2, 1].map((stars) => {
+              const starOn = rStars[String(stars)] !== false;
+              return (
+                <div
+                  key={stars}
+                  className={`bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-2 ${
+                    !revMaster ? "opacity-60" : ""
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-amber-300">
+                      {"★".repeat(stars)}
+                      {"☆".repeat(5 - stars)} ({stars}★)
+                    </div>
+                    <Switch
+                      disabled={!revMaster}
+                      checked={starOn}
+                      onChange={(v) => setStarOn(stars, v)}
+                    />
+                  </div>
+                  <textarea
+                    rows={2}
+                    disabled={!revMaster || !starOn}
+                    value={rTpl[String(stars)] ?? ""}
+                    onChange={(e) => setRev(stars, e.target.value)}
+                    placeholder="Текст ответа (оставьте пустым, чтобы не отвечать на эту оценку)"
+                    className={`${inputCls} font-mono disabled:opacity-50`}
+                  />
+                </div>
+              );
+            })}
           </div>
           <div className="text-[11px] text-zinc-500">
             Переменные: <code className="text-zinc-300">{"{buyer_name}"}</code>{" "}

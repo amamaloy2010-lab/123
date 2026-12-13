@@ -224,12 +224,12 @@ export default function UpdatesTab() {
               if (autoUpdate) setScheduledOnly((v) => !v);
             }}
             className={`w-10 h-5 rounded-full transition relative ${
-              autoUpdate && scheduledOnly ? "bg-[#22C55E]" : "bg-zinc-700"
+              scheduledOnly ? "bg-[#22C55E]" : "bg-zinc-700"
             } ${!autoUpdate ? "opacity-40 cursor-not-allowed" : ""}`}
           >
             <span
               className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
-                autoUpdate && scheduledOnly ? "left-5" : "left-0.5"
+                scheduledOnly ? "left-5" : "left-0.5"
               }`}
             />
           </button>

@@ -55,7 +55,7 @@ async def autoresponder_update_config(req: ConfigPatchReq, request: Request) -> 
             await mgr.stop_plugin("AutoResponder")
     state = p.update_config(req.patch)
 
-    if "review_templates" in req.patch or "reviews_enabled" in req.patch:
+    if "review_templates" in req.patch or "reviews_enabled" in req.patch or "review_enabled_stars" in req.patch:
         try:
             import json  # noqa: PLC0415
             from app.database import async_session_factory  # noqa: PLC0415
@@ -67,13 +67,16 @@ async def autoresponder_update_config(req: ConfigPatchReq, request: Request) -> 
                 if not isinstance(cfg, dict):
                     cfg = {}
                 revs = cfg.get("reviews") if isinstance(cfg.get("reviews"), dict) else {}
-                rt = (state.get("config") or {}).get("review_templates") or {}
-                rev_on = bool((state.get("config") or {}).get("reviews_enabled"))
+                pl_cfg = state.get("config") or {}
+                rt = pl_cfg.get("review_templates") or {}
+                rs = pl_cfg.get("review_enabled_stars") or {}
+                rev_on = bool(pl_cfg.get("reviews_enabled"))
                 for s in ("1", "2", "3", "4", "5"):
                     cur_item = revs.get(s) if isinstance(revs.get(s), dict) else {}
                     txt = str(rt.get(s) if s in rt else cur_item.get("text") or "")
+                    star_en = bool(rs.get(s, True))
                     revs[s] = {
-                        "enabled": bool(rev_on and txt.strip()) if "reviews_enabled" in req.patch else bool(cur_item.get("enabled", False)),
+                        "enabled": bool(rev_on and star_en),
                         "text": txt,
                     }
                 cfg["reviews"] = revs

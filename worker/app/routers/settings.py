@@ -65,15 +65,18 @@ async def save_setting(
             pl = get_autoresponder_plugin()
             if pl is not None and isinstance(revs, dict):
                 tpls: dict[str, str] = {}
+                stars_on: dict[str, bool] = {}
                 any_on = False
                 for s in ("1", "2", "3", "4", "5"):
                     item = revs.get(s) or {}
                     if isinstance(item, dict):
                         if "text" in item:
                             tpls[s] = str(item.get("text") or "")
-                        if item.get("enabled"):
+                        en = bool(item.get("enabled"))
+                        stars_on[s] = en
+                        if en:
                             any_on = True
-                patch: dict = {"reviews_enabled": any_on}
+                patch: dict = {"reviews_enabled": any_on, "review_enabled_stars": stars_on}
                 if tpls:
                     patch["review_templates"] = tpls
                 pl.update_config(patch)

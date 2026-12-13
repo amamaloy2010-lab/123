@@ -65,6 +65,7 @@ DEFAULT_CONFIG = {
     "reviews_enabled": False,
     "review_delay_sec": 5,
     "review_skip_empty": True,
+    "review_enabled_stars": {"1": True, "2": True, "3": True, "4": True, "5": True},
     "review_templates": {
         "1": DEFAULT_TEMPLATES["review_1"],
         "2": DEFAULT_TEMPLATES["review_2"],
@@ -129,6 +130,10 @@ class AutoResponderPlugin(BasePlugin):
         if isinstance(cfg.get("review_templates"), dict):
             rt.update({k: v for k, v in cfg["review_templates"].items() if isinstance(v, str)})
         cfg["review_templates"] = rt
+        rs = dict(DEFAULT_CONFIG["review_enabled_stars"])
+        if isinstance(cfg.get("review_enabled_stars"), dict):
+            rs.update({str(k): bool(v) for k, v in cfg["review_enabled_stars"].items()})
+        cfg["review_enabled_stars"] = rs
         if not isinstance(cfg.get("keyword_rules"), list):
             cfg["keyword_rules"] = []
         if not isinstance(cfg.get("command_rules"), list):
@@ -274,6 +279,11 @@ class AutoResponderPlugin(BasePlugin):
             if k == "review_templates" and isinstance(v, dict):
                 self.config["review_templates"].update(
                     {str(a): b for a, b in v.items() if isinstance(b, str)}
+                )
+                continue
+            if k == "review_enabled_stars" and isinstance(v, dict):
+                self.config.setdefault("review_enabled_stars", dict(DEFAULT_CONFIG["review_enabled_stars"])).update(
+                    {str(a): bool(b) for a, b in v.items()}
                 )
                 continue
             if k in DEFAULT_CONFIG:
@@ -546,6 +556,8 @@ class AutoResponderPlugin(BasePlugin):
         order_id = str(rev.get("order_id") or "")
 
         if not (1 <= rating <= 5):
+            return
+        if not (self.config.get("review_enabled_stars") or {}).get(str(rating), True):
             return
         if self.config.get("review_skip_empty", True) and not review_text:
             return

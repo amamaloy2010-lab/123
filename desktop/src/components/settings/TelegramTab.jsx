@@ -99,12 +99,12 @@ export default function TelegramTab({ onStatusChange }) {
         if (!disabled) onChange(!checked);
       }}
       className={`w-10 h-5 rounded-full transition relative shrink-0 ${
-        checked && !disabled ? "bg-[#22C55E]" : "bg-zinc-700"
+        checked ? "bg-[#22C55E]" : "bg-zinc-700"
       } ${disabled ? "opacity-40 cursor-not-allowed" : ""}`}
     >
       <span
         className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
-          checked && !disabled ? "left-5" : "left-0.5"
+          checked ? "left-5" : "left-0.5"
         }`}
       />
     </button>
@@ -190,7 +190,7 @@ export default function TelegramTab({ onStatusChange }) {
                 </div>
                 <Switch
                   disabled={!cfg.enabled}
-                  checked={Boolean(cfg.enabled && cfg[k])}
+                  checked={Boolean(cfg[k])}
                   onChange={(v) => patchCfg({ [k]: v })}
                 />
               </div>
@@ -205,7 +205,7 @@ export default function TelegramTab({ onStatusChange }) {
               </div>
               <Switch
                 disabled={!cfg.enabled}
-                checked={Boolean(cfg.enabled && cfg.call_seller_enabled)}
+                checked={Boolean(cfg.call_seller_enabled)}
                 onChange={(v) => patchCfg({ call_seller_enabled: v })}
               />
             </div>
@@ -225,7 +225,7 @@ export default function TelegramTab({ onStatusChange }) {
               </div>
               <Switch
                 disabled={!cfg.enabled}
-                checked={Boolean(cfg.enabled && cfg.quiet_enabled)}
+                checked={Boolean(cfg.quiet_enabled)}
                 onChange={(v) => patchCfg({ quiet_enabled: v })}
               />
             </div>
@@ -260,7 +260,7 @@ export default function TelegramTab({ onStatusChange }) {
               </div>
               <Switch
                 disabled={!cfg.enabled}
-                checked={Boolean(cfg.enabled && cfg.smart_filter)}
+                checked={Boolean(cfg.smart_filter)}
                 onChange={(v) => patchCfg({ smart_filter: v })}
               />
             </div>
@@ -271,7 +271,7 @@ export default function TelegramTab({ onStatusChange }) {
               </div>
               <Switch
                 disabled={!cfg.enabled || !cfg.quiet_enabled}
-                checked={Boolean(cfg.enabled && cfg.quiet_enabled && cfg.bad_reviews_always)}
+                checked={Boolean(cfg.bad_reviews_always)}
                 onChange={(v) => patchCfg({ bad_reviews_always: v })}
               />
             </div>

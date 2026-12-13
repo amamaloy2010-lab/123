@@ -98,12 +98,12 @@ export default function SettingsPage() {
         if (!disabled) onChange(!checked);
       }}
       className={`w-10 h-5 rounded-full transition relative shrink-0 ${
-        checked && !disabled ? "bg-[#22C55E]" : "bg-zinc-700"
+        checked ? "bg-[#22C55E]" : "bg-zinc-700"
       } ${disabled ? "opacity-40 cursor-not-allowed" : ""}`}
     >
       <span
         className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
-          checked && !disabled ? "left-5" : "left-0.5"
+          checked ? "left-5" : "left-0.5"
         }`}
       />
     </button>
@@ -413,7 +413,7 @@ export default function SettingsPage() {
                     </div>
                     <ToggleSwitch
                       disabled={!localNotify.notifyEnabled}
-                      checked={Boolean(localNotify.notifyEnabled && localNotify[k])}
+                      checked={Boolean(localNotify[k])}
                       onChange={(v) => setLocalNotify((s) => ({ ...s, [k]: v }))}
                     />
                   </div>
@@ -456,7 +456,7 @@ export default function SettingsPage() {
                   </div>
                   <ToggleSwitch
                     disabled={!localNotify.notifyEnabled}
-                    checked={Boolean(localNotify.notifyEnabled && localNotify.notifyQuietEnabled)}
+                    checked={Boolean(localNotify.notifyQuietEnabled)}
                     onChange={(v) => setLocalNotify((s) => ({ ...s, notifyQuietEnabled: v }))}
                   />
                 </div>
