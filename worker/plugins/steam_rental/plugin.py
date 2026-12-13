@@ -1,11 +1,12 @@
-"""FunPay Target Worker Plugin: RentSteam.
+"""FunPay Target Worker Plugin: RentSteam v2.1.0.
 
-Автоматическая сдача собственных Steam-аккаунтов в аренду:
-- группы лотов (срок аренды, лимит кодов, привязка лотов FunPay, авто-скрытие при 0 свободных)
-- база Steam-аккаунтов с импортом .maFile и генерацией кодов Steam Guard (HMAC-SHA1)
-- автовыдача реквизитов при оплате, продление активных аренд, поддержка нескольких аккаунтов у одного покупателя
-- команды покупателя в чате (!код, !код <N/логин>, !время, !аккаунты, !помощь)
-- контроль истечения срока, напоминания, обработка возвратов и возврат аккаунта в продажу после проверки.
+Полноценная автоматизация сдачи собственных Steam-аккаунтов в аренду:
+- группы лотов (срок аренды, лимит кодов, бонус за отзыв, макс. на покупателя, привязка лотов, авто-скрытие)
+- база Steam-аккаунтов: импорт одиночных/множественных .maFile, пакетный импорт строками, живые коды Steam Guard (HMAC-SHA1)
+- автовыдача после оплаты, масштабирование на кол-во шт., продление повторным заказом
+- бонус времени за отзыв (+N мин при 4★–5★), follow-up напоминание подтвердить заказ/оставить отзыв
+- чёрный список покупателей, команды покупателя в чате (!код, !время, !аккаунты, !бонус, !правила, !позвать)
+- контроль истечения срока, возврат в продажу после проверки доступа, обработка возвратов.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ CONFIG_PATH = DATA_DIR / "config.json"
 GROUPS_PATH = DATA_DIR / "groups.json"
 ACCOUNTS_PATH = DATA_DIR / "accounts.json"
 RENTALS_PATH = DATA_DIR / "rentals.json"
+BLACKLIST_PATH = DATA_DIR / "blacklist.json"
 LOGS_PATH = DATA_DIR / "logs.json"
 
 DEFAULT_TEMPLATES: dict[str, str] = {
@@ -47,10 +49,12 @@ DEFAULT_TEMPLATES: dict[str, str] = {
         "👤 Логин: $login\n"
         "🔑 Пароль: $password\n"
         "⏳ Аренда до: $expires_at (осталось $remaining)\n\n"
-        "📌 Управление арендой в этом чате:\n"
+        "📌 Команды управления арендой в этом чате:\n"
         "• $cmd_prefixкод — получить код Steam Guard (в любое время до конца срока)\n"
         "• $cmd_prefixвремя — сколько времени осталось\n"
-        "• $cmd_prefixаккаунты — список активных аккаунтов и пароли"
+        "• $cmd_prefixаккаунты — список активных аккаунтов и пароли\n"
+        "• $cmd_prefixправила — памятка по аккаунту"
+        "$review_bonus_block"
         "$group_notes_block"
     ),
     "extended": (
@@ -79,6 +83,16 @@ DEFAULT_TEMPLATES: dict[str, str] = {
         "$accounts_credentials\n\n"
         "Для получения кода Steam Guard напишите $cmd_prefixкод (или $cmd_prefixкод <номер>)"
     ),
+    "review_bonus": (
+        "⭐ Спасибо за отзыв ($rating★) по заказу #$order_id!\n"
+        "🎁 Вам начислен бонус: +$added_time к аренде аккаунта $login.\n"
+        "🕒 Новый срок окончания: $expires_at (осталось $remaining)"
+    ),
+    "followup": (
+        "👋 $username, всё ли получилось со входом на $login?\n"
+        "Если уже зашли в игру — пожалуйста, подтвердите заказ #$order_id и оставьте отзыв$review_bonus_hint!\n"
+        "Напоминаем: новый код Steam Guard можно запросить в любой момент командой $cmd_prefixкод"
+    ),
     "expiring_soon": (
         "⚠️ Напоминание: до конца аренды аккаунта $login осталось $remaining (до $expires_at).\n"
         "При необходимости вы можете заранее продлить время повторной покупкой лота."
@@ -90,6 +104,10 @@ DEFAULT_TEMPLATES: dict[str, str] = {
     "no_free_accounts": (
         "⏳ Заказ #$order_id ($group_name) принят!\n"
         "Сейчас все аккаунты этой группы в аренде — продавец получил уведомление и выдаст доступ в ближайшее время."
+    ),
+    "blacklisted": (
+        "⛔ Автоматическая выдача по заказу #$order_id приостановлена.\n"
+        "Обратитесь к продавцу в этом чате для уточнения деталей."
     ),
 }
 
@@ -104,17 +122,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warn_before_minutes": 10,
     "auto_return_to_sale": False,
     "guard_cooldown_sec": 8,
+    # --- Бонус времени за отзыв ---
+    "review_bonus_enabled": True,
+    "review_bonus_minutes": 60,
+    "review_bonus_min_stars": 5,
+    "review_bonus_once_per_order": True,
+    # --- Follow-up напоминание ---
+    "followup_enabled": False,
+    "followup_delay_minutes": 10,
+    # --- Безопасность / ЧС ---
+    "blacklist_silent": False,
     "templates": dict(DEFAULT_TEMPLATES),
     "processed_orders": [],
 }
 
 
 def generate_steam_guard_code(shared_secret: str, timestamp: float | None = None) -> tuple[str, int]:
-    """Generates a 5-char Steam Guard TOTP code and remaining validity seconds (0..30)."""
+    """Generates a 5-char Steam Guard TOTP code and remaining validity seconds (1..30)."""
     raw_secret = (shared_secret or "").strip().replace(" ", "")
     if not raw_secret:
         raise ValueError("Не указан shared_secret")
-    # Pad base64 if missing '='
     pad = (-len(raw_secret)) % 4
     try:
         key = base64.b64decode(raw_secret + ("=" * pad), validate=True)
@@ -146,7 +173,6 @@ def parse_mafile_payload(raw: str | dict[str, Any]) -> dict[str, str]:
         if not text:
             raise ValueError("Пустой .maFile")
         if not text.startswith("{"):
-            # Allow direct base64 shared_secret paste
             generate_steam_guard_code(text)
             return {"login": "", "shared_secret": text, "identity_secret": "", "steam_id": ""}
         try:
@@ -216,9 +242,11 @@ class SteamRentalPlugin(BasePlugin):
         self.groups: list[dict[str, Any]] = []
         self.accounts: list[dict[str, Any]] = []
         self.rentals: list[dict[str, Any]] = []
+        self.blacklist: list[dict[str, Any]] = []
         self.logs: list[dict[str, Any]] = []
         self._account_auth: dict[str, str] = {}
         self._guard_cooldowns: dict[str, float] = {}
+        self._call_cooldowns: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._watcher_task: asyncio.Task | None = None
         self._seeded_paid_orders: set[str] = set()
@@ -264,6 +292,9 @@ class SteamRentalPlugin(BasePlugin):
         rentals = self._read_json(RENTALS_PATH, [])
         self.rentals = rentals if isinstance(rentals, list) else []
 
+        bl = self._read_json(BLACKLIST_PATH, [])
+        self.blacklist = bl if isinstance(bl, list) else []
+
         logs = self._read_json(LOGS_PATH, [])
         self.logs = logs if isinstance(logs, list) else []
 
@@ -272,6 +303,7 @@ class SteamRentalPlugin(BasePlugin):
         self._save_json(GROUPS_PATH, self.groups)
         self._save_json(ACCOUNTS_PATH, self.accounts)
         self._save_json(RENTALS_PATH, self.rentals[-1000:])
+        self._save_json(BLACKLIST_PATH, self.blacklist)
 
     def _add_log(self, message: str, level: str = "INFO") -> None:
         self.logs.insert(
@@ -474,6 +506,8 @@ class SteamRentalPlugin(BasePlugin):
             "rentals_active": len(active_rentals),
             "rentals_total": len(self.rentals),
             "codes_issued_total": sum(int(r.get("codes_issued") or 0) for r in self.rentals),
+            "review_bonuses_total": sum(1 for r in self.rentals if r.get("review_bonus_granted")),
+            "blacklist_count": len(self.blacklist),
         }
 
         return {
@@ -481,6 +515,7 @@ class SteamRentalPlugin(BasePlugin):
             "groups": groups_out,
             "accounts": accounts_out,
             "rentals": rentals_sorted[:300],
+            "blacklist": list(self.blacklist),
             "logs": self.logs[:200],
             "stats": stats,
             "available_lots": available_lots,
@@ -505,6 +540,12 @@ class SteamRentalPlugin(BasePlugin):
         self._add_log("Настройки RentSteam обновлены")
         return self.get_state()
 
+    def reset_templates(self) -> dict[str, Any]:
+        self.config["templates"] = dict(DEFAULT_TEMPLATES)
+        self._save_json(CONFIG_PATH, self.config)
+        self._add_log("Шаблоны RentSteam сброшены к стандартным")
+        return self.get_state()
+
     def create_group(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = str(payload.get("name") or "").strip()
         if not name:
@@ -512,8 +553,11 @@ class SteamRentalPlugin(BasePlugin):
         grp = {
             "id": _uid("grp"),
             "name": name,
+            "game_name": str(payload.get("game_name") or "").strip(),
             "rent_minutes": max(1, int(payload.get("rent_minutes") or 60)),
+            "review_bonus_minutes": int(payload.get("review_bonus_minutes") or 0),  # 0=глобально, -1=выкл, >0=свой
             "max_codes_per_rent": max(0, int(payload.get("max_codes_per_rent") or 0)),
+            "max_active_per_buyer": max(0, int(payload.get("max_active_per_buyer") or 0)),
             "lot_ids": self._normalize_lot_items(payload.get("lot_ids") or []),
             "lot_keywords": str(payload.get("lot_keywords") or "").strip(),
             "auto_hide_empty": bool(payload.get("auto_hide_empty", False)),
@@ -531,10 +575,16 @@ class SteamRentalPlugin(BasePlugin):
             raise ValueError("Группа лотов не найдена")
         if "name" in payload and str(payload["name"]).strip():
             grp["name"] = str(payload["name"]).strip()
+        if "game_name" in payload:
+            grp["game_name"] = str(payload["game_name"] or "").strip()
         if "rent_minutes" in payload:
             grp["rent_minutes"] = max(1, int(payload["rent_minutes"] or 60))
+        if "review_bonus_minutes" in payload:
+            grp["review_bonus_minutes"] = int(payload["review_bonus_minutes"] or 0)
         if "max_codes_per_rent" in payload:
             grp["max_codes_per_rent"] = max(0, int(payload["max_codes_per_rent"] or 0))
+        if "max_active_per_buyer" in payload:
+            grp["max_active_per_buyer"] = max(0, int(payload["max_active_per_buyer"] or 0))
         if "lot_ids" in payload:
             grp["lot_ids"] = self._normalize_lot_items(payload["lot_ids"] or [])
         if "lot_keywords" in payload:
@@ -607,6 +657,8 @@ class SteamRentalPlugin(BasePlugin):
             "steam_id": str(payload.get("steam_id") or parsed.get("steam_id") or "").strip(),
             "status": str(payload.get("status") or "free") if str(payload.get("status") or "free") in ("free", "disabled") else "free",
             "current_rent_id": "",
+            "last_buyer": "",
+            "last_rent_at": 0,
             "total_rents": 0,
             "created_at": time.time(),
             "updated_at": time.time(),
@@ -615,6 +667,61 @@ class SteamRentalPlugin(BasePlugin):
         self._persist_all()
         self._add_log(f"Добавлен Steam-аккаунт {login}")
         return acc
+
+    def bulk_import_accounts(
+        self,
+        *,
+        group_id: str = "",
+        lines_text: str = "",
+        mafiles: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Массово добавляет аккаунты из строк (login:pass[:secret]) и/или списка .maFile."""
+        if group_id and not any(g.get("id") == group_id for g in self.groups):
+            raise ValueError("Выбранная группа лотов не найдена")
+        added = 0
+        errors: list[str] = []
+
+        for mf in mafiles or []:
+            try:
+                raw = str(mf.get("raw") or "")
+                pwd = str(mf.get("password") or "").strip() or "CHANGE_ME"
+                parsed = parse_mafile_payload(raw)
+                login = parsed.get("login") or str(mf.get("login") or "").strip()
+                if not login:
+                    errors.append("Пропущен .maFile без account_name")
+                    continue
+                self.create_account({
+                    "group_id": group_id,
+                    "label": login,
+                    "login": login,
+                    "password": pwd,
+                    "mafile_json": raw,
+                })
+                added += 1
+            except Exception as exc:
+                errors.append(f".maFile: {exc}")
+
+        for idx, line in enumerate((lines_text or "").splitlines(), 1):
+            clean = line.strip()
+            if not clean or clean.startswith("#"):
+                continue
+            parts = [p.strip() for p in clean.split(":")]
+            if len(parts) < 2 or not parts[0] or not parts[1]:
+                errors.append(f"Строка {idx}: ожидается login:password[:shared_secret]")
+                continue
+            try:
+                self.create_account({
+                    "group_id": group_id,
+                    "label": parts[0],
+                    "login": parts[0],
+                    "password": parts[1],
+                    "shared_secret": parts[2] if len(parts) >= 3 else "",
+                })
+                added += 1
+            except Exception as exc:
+                errors.append(f"Строка {idx} ({parts[0]}): {exc}")
+
+        return {"added": added, "errors": errors}
 
     def update_account(self, account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         acc = next((a for a in self.accounts if a.get("id") == account_id), None)
@@ -666,7 +773,6 @@ class SteamRentalPlugin(BasePlugin):
             acc["status"] = "free"
             acc["current_rent_id"] = ""
             acc["updated_at"] = time.time()
-            # Mark any leftover active/expired rental for this account as finished
             for r in self.rentals:
                 if r.get("account_id") == account_id and r.get("status") in ("active", "expired"):
                     r["status"] = "finished"
@@ -677,9 +783,71 @@ class SteamRentalPlugin(BasePlugin):
             await self._sync_group_lots_visibility(grp)
         return acc
 
+    # --- Blacklist CRUD ---
+    def add_blacklist_entry(self, buyer: str, chat_id: str = "", reason: str = "") -> dict[str, Any]:
+        b = str(buyer or "").strip()
+        c = str(chat_id or "").strip()
+        if not b and not c:
+            raise ValueError("Укажите ник покупателя или chat_id")
+        for item in self.blacklist:
+            if (b and str(item.get("buyer") or "").lower() == b.lower()) or (c and str(item.get("chat_id") or "") == c):
+                item["reason"] = str(reason or item.get("reason") or "")
+                self._persist_all()
+                return item
+        entry = {
+            "id": _uid("bl"),
+            "buyer": b,
+            "chat_id": c,
+            "reason": str(reason or "Заблокирован продавцом").strip(),
+            "created_at": time.time(),
+        }
+        self.blacklist.insert(0, entry)
+        self._persist_all()
+        self._add_log(f"Покупатель {b or c} добавлен в чёрный список RentSteam", "WARN")
+        return entry
+
+    def remove_blacklist_entry(self, entry_id: str) -> None:
+        self.blacklist = [x for x in self.blacklist if x.get("id") != entry_id]
+        self._persist_all()
+        self._add_log("Покупатель удалён из чёрного списка RentSteam")
+
+    def _is_blacklisted(self, buyer: str, chat_id: int | str) -> dict[str, Any] | None:
+        b_low = str(buyer or "").strip().lower()
+        c_str = str(chat_id or "").strip()
+        for item in self.blacklist:
+            ib = str(item.get("buyer") or "").strip().lower()
+            ic = str(item.get("chat_id") or "").strip()
+            if (b_low and ib and b_low == ib) or (c_str and ic and c_str == ic):
+                return item
+        return None
+
     # --------------------------------------------------------------- formatting & matching
     def _prefix(self) -> str:
         return str(self.config.get("command_prefix") or "!").strip() or "!"
+
+    def _get_review_bonus_minutes_for_group(self, group_id: str) -> int:
+        if not self.config.get("review_bonus_enabled"):
+            return 0
+        grp = next((g for g in self.groups if g.get("id") == group_id), None)
+        if grp:
+            override = int(grp.get("review_bonus_minutes") or 0)
+            if override < 0:
+                return 0
+            if override > 0:
+                return override
+        return max(0, int(self.config.get("review_bonus_minutes") or 0))
+
+    def _review_bonus_blocks(self, group_id: str) -> tuple[str, str]:
+        """Возвращает (блок для delivered, подсказку для followup) если включён бонус за отзыв."""
+        mins = self._get_review_bonus_minutes_for_group(group_id)
+        if mins <= 0:
+            return "", ""
+        min_stars = max(1, min(5, int(self.config.get("review_bonus_min_stars") or 5)))
+        dur = format_duration_ru(mins * 60)
+        stars_txt = "5★" if min_stars == 5 else f"{min_stars}–5★"
+        block = f"\n\n🎁 Бонус: оставьте отзыв ({stars_txt}) и получите +{dur} аренды автоматически!"
+        hint = f" (подарим +{dur} времени за отзыв {stars_txt})"
+        return block, hint
 
     def _render_tpl(self, tpl_key: str, **fields: Any) -> str:
         tpl = str((self.config.get("templates") or {}).get(tpl_key) or DEFAULT_TEMPLATES.get(tpl_key) or "")
@@ -762,19 +930,20 @@ class SteamRentalPlugin(BasePlugin):
         for idx, r in enumerate(rentals, 1):
             rem = format_duration_ru(float(r.get("expires_at") or 0) - now)
             exp_dt = datetime.fromtimestamp(float(r.get("expires_at") or 0)).strftime("%d.%m %H:%M")
+            bonus_tag = " ⭐" if r.get("review_bonus_granted") else ""
             if with_passwords:
                 acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
                 pwd = str((acc or {}).get("password") or "—")
                 lines.append(
-                    f"{idx}) Логин: {r.get('login')} | Пароль: {pwd} | до {exp_dt} (осталось {rem})"
+                    f"{idx}) Логин: {r.get('login')} | Пароль: {pwd} | до {exp_dt} (осталось {rem}){bonus_tag}"
                 )
             else:
                 lines.append(
-                    f"{idx}) {r.get('login')} ({r.get('group_name')}) — осталось {rem} (до {exp_dt})"
+                    f"{idx}) {r.get('login')} ({r.get('group_name')}) — осталось {rem} (до {exp_dt}){bonus_tag}"
                 )
         return "\n".join(lines)
 
-    # --------------------------------------------------------------- Order & Rental Execution
+    # --------------------------------------------------------------- Order, Bonus & Rental Execution
     async def issue_rental_manual(
         self,
         *,
@@ -820,12 +989,18 @@ class SteamRentalPlugin(BasePlugin):
                 "codes_issued": 0,
                 "max_codes": int(grp.get("max_codes_per_rent") or 0),
                 "extended_count": 0,
+                "review_bonus_granted": False,
+                "review_bonus_minutes": 0,
+                "review_bonus_stars": 0,
+                "followup_sent": False,
                 "status": "active",
                 "warned_expiring": False,
                 "delivered_at": now,
             }
             acc["status"] = "rented"
             acc["current_rent_id"] = rental["id"]
+            acc["last_buyer"] = rental["buyer"]
+            acc["last_rent_at"] = now
             acc["total_rents"] = int(acc.get("total_rents") or 0) + 1
             acc["updated_at"] = now
             self.rentals.append(rental)
@@ -835,6 +1010,7 @@ class SteamRentalPlugin(BasePlugin):
         rem_str = format_duration_ru(rental["expires_at"] - time.time())
         notes = str(grp.get("notes") or "").strip()
         notes_block = f"\n\n📝 Примечание: {notes}" if notes else ""
+        bonus_block, _ = self._review_bonus_blocks(grp["id"])
         if notify_chat and chat_id:
             msg = self._render_tpl(
                 "delivered",
@@ -846,11 +1022,91 @@ class SteamRentalPlugin(BasePlugin):
                 password=acc["password"],
                 expires_at=exp_str,
                 remaining=rem_str,
+                review_bonus_block=bonus_block,
                 group_notes_block=notes_block,
             )
             await self._send_fp_chat(chat_id, msg)
         self._add_log(f"Выдан аккаунт {acc['login']} покупателю {rental['buyer']} по заказу #{oid} на {dur_min} мин.")
         await self._sync_group_lots_visibility(grp)
+        return rental
+
+    async def grant_review_bonus(
+        self,
+        *,
+        order_id: str = "",
+        chat_id: int | str = "",
+        buyer: str = "",
+        rating: int = 5,
+        add_minutes: int | None = None,
+        rental_id: str = "",
+        notify_chat: bool = True,
+    ) -> dict[str, Any] | None:
+        """Начисляет бонусное время за отзыв к заказу / активной аренде."""
+        oid = str(order_id or "").lstrip("#").strip()
+        rental: dict[str, Any] | None = None
+        added_min = 0
+
+        async with self._lock:
+            candidates = list(reversed(self.rentals))
+            if rental_id:
+                rental = next((r for r in candidates if r.get("id") == rental_id), None)
+            elif oid:
+                rental = next((r for r in candidates if r.get("order_id") == oid and r.get("status") == "active"), None)
+                if rental is None:
+                    rental = next((r for r in candidates if r.get("order_id") == oid), None)
+            if rental is None and (chat_id or buyer):
+                active = self._find_active_rentals_for_buyer(chat_id, buyer)
+                if active:
+                    rental = active[-1]
+            if rental is None:
+                return None
+
+            if self.config.get("review_bonus_once_per_order", True) and rental.get("review_bonus_granted") and not rental_id:
+                return None
+
+            added_min = int(
+                add_minutes
+                if add_minutes is not None
+                else self._get_review_bonus_minutes_for_group(str(rental.get("group_id") or ""))
+            )
+            if added_min <= 0:
+                return None
+
+            now = time.time()
+            base = max(now, float(rental.get("expires_at") or now))
+            rental["expires_at"] = base + added_min * 60
+            rental["status"] = "active"
+            rental["warned_expiring"] = False
+            rental["review_bonus_granted"] = True
+            rental["review_bonus_minutes"] = int(rental.get("review_bonus_minutes") or 0) + added_min
+            rental["review_bonus_stars"] = int(rating or 5)
+            acc = next((a for a in self.accounts if a.get("id") == rental.get("account_id")), None)
+            if acc and acc.get("status") != "disabled":
+                acc["status"] = "rented"
+                acc["current_rent_id"] = rental["id"]
+                acc["updated_at"] = now
+            self._persist_all()
+
+        target_cid = chat_id or rental.get("chat_id") or ""
+        if notify_chat and target_cid:
+            exp_str = datetime.fromtimestamp(float(rental["expires_at"])).strftime("%d.%m %H:%M")
+            rem_str = format_duration_ru(float(rental["expires_at"]) - time.time())
+            msg = self._render_tpl(
+                "review_bonus",
+                buyer=rental.get("buyer") or buyer,
+                chat_id=target_cid,
+                order_id=oid or rental.get("order_id"),
+                group_name=rental.get("group_name"),
+                login=rental.get("login"),
+                rating=int(rating or 5),
+                added_time=format_duration_ru(added_min * 60),
+                expires_at=exp_str,
+                remaining=rem_str,
+            )
+            await self._send_fp_chat(target_cid, msg)
+        self._add_log(
+            f"⭐ Начислен бонус за отзыв ({rating}★): +{added_min} мин. к {rental.get('login')} ({rental.get('buyer')})"
+        )
         return rental
 
     async def _handle_paid_order(self, order: dict[str, Any]) -> None:
@@ -878,6 +1134,24 @@ class SteamRentalPlugin(BasePlugin):
             except Exception:
                 pass
 
+        # Проверка чёрного списка
+        bl_hit = self._is_blacklisted(buyer, chat_id)
+        if bl_hit is not None:
+            async with self._lock:
+                processed = set(self.config.get("processed_orders") or [])
+                processed.add(oid)
+                self.config["processed_orders"] = list(processed)[-2000:]
+                self._persist_all()
+            self._add_log(
+                f"⛔ Заказ #{oid} от {buyer} заблокирован чёрным списком ({bl_hit.get('reason')})",
+                "WARN",
+            )
+            await self._notify_tg(f"⛔ RentSteam: заказ #{oid} от {buyer} отклонён (покупатель в ЧС).")
+            if not self.config.get("blacklist_silent") and chat_id:
+                msg = self._render_tpl("blacklisted", buyer=buyer, chat_id=chat_id, order_id=oid, group_name=grp["name"])
+                await self._send_fp_chat(chat_id, msg)
+            return
+
         dur_per_unit = max(1, int(grp.get("rent_minutes") or 60))
         add_minutes = dur_per_unit * amount if self.config.get("scale_by_amount", True) else dur_per_unit
 
@@ -893,22 +1167,29 @@ class SteamRentalPlugin(BasePlugin):
             self.config["processed_orders"] = list(processed)[-2000:]
 
             now = time.time()
-            # Проверяем продление активной аренды этой же группы у этого покупателя
-            if self.config.get("extension_mode") == "extend_active":
-                active_same = [
-                    r
-                    for r in self._find_active_rentals_for_buyer(chat_id, buyer)
-                    if r.get("group_id") == grp.get("id")
-                ]
-                if active_same:
-                    rental = active_same[-1]
-                    rental["expires_at"] = float(rental.get("expires_at") or now) + add_minutes * 60
-                    rental["extended_count"] = int(rental.get("extended_count") or 0) + 1
-                    rental["warned_expiring"] = False
-                    acc = next((a for a in self.accounts if a.get("id") == rental.get("account_id")), None)
-                    action_kind = "extended"
+            active_in_group = [
+                r
+                for r in self._find_active_rentals_for_buyer(chat_id, buyer)
+                if r.get("group_id") == grp.get("id")
+            ]
+            max_per_buyer = int(grp.get("max_active_per_buyer") or 0)
 
-            if not action_kind:
+            if self.config.get("extension_mode") == "extend_active" and active_in_group:
+                rental = active_in_group[-1]
+                rental["expires_at"] = float(rental.get("expires_at") or now) + add_minutes * 60
+                rental["extended_count"] = int(rental.get("extended_count") or 0) + 1
+                rental["warned_expiring"] = False
+                acc = next((a for a in self.accounts if a.get("id") == rental.get("account_id")), None)
+                action_kind = "extended"
+            elif max_per_buyer > 0 and len(active_in_group) >= max_per_buyer:
+                # Лимит одновременных аккаунтов на одного покупателя достигнут -> продлеваем последний
+                rental = active_in_group[-1]
+                rental["expires_at"] = float(rental.get("expires_at") or now) + add_minutes * 60
+                rental["extended_count"] = int(rental.get("extended_count") or 0) + 1
+                rental["warned_expiring"] = False
+                acc = next((a for a in self.accounts if a.get("id") == rental.get("account_id")), None)
+                action_kind = "extended"
+            else:
                 acc = next(
                     (a for a in self.accounts if a.get("group_id") == grp.get("id") and a.get("status") == "free"),
                     None,
@@ -933,12 +1214,18 @@ class SteamRentalPlugin(BasePlugin):
                         "codes_issued": 0,
                         "max_codes": int(grp.get("max_codes_per_rent") or 0),
                         "extended_count": 0,
+                        "review_bonus_granted": False,
+                        "review_bonus_minutes": 0,
+                        "review_bonus_stars": 0,
+                        "followup_sent": False,
                         "status": "active",
                         "warned_expiring": False,
                         "delivered_at": now,
                     }
                     acc["status"] = "rented"
                     acc["current_rent_id"] = rental["id"]
+                    acc["last_buyer"] = buyer
+                    acc["last_rent_at"] = now
                     acc["total_rents"] = int(acc.get("total_rents") or 0) + 1
                     acc["updated_at"] = now
                     self.rentals.append(rental)
@@ -977,6 +1264,7 @@ class SteamRentalPlugin(BasePlugin):
         assert acc is not None
         notes = str(grp.get("notes") or "").strip()
         notes_block = f"\n\n📝 Примечание: {notes}" if notes else ""
+        bonus_block, _ = self._review_bonus_blocks(grp["id"])
         if chat_id:
             msg = self._render_tpl(
                 "delivered",
@@ -988,6 +1276,7 @@ class SteamRentalPlugin(BasePlugin):
                 password=acc["password"],
                 expires_at=exp_str,
                 remaining=rem_str,
+                review_bonus_block=bonus_block,
                 group_notes_block=notes_block,
             )
             await self._send_fp_chat(chat_id, msg)
@@ -1139,15 +1428,17 @@ class SteamRentalPlugin(BasePlugin):
         is_guard_cmd = head in ("код", "code", "guard", "g", "steam", "стим", "гвард")
         is_time_cmd = head in ("время", "time", "статус", "status", "осталось")
         is_acc_cmd = head in ("аккаунт", "аккаунты", "account", "accounts", "данные", "логин")
+        is_bonus_cmd = head in ("бонус", "bonus", "отзыв", "продлить")
+        is_rules_cmd = head in ("правила", "инструкция", "rules")
+        is_call_cmd = head in ("позвать", "админ", "менеджер")
         is_help_cmd = head in ("аренда", "rent", "помощь", "help", "команды")
-        if not (is_guard_cmd or is_time_cmd or is_acc_cmd or is_help_cmd):
+        if not (is_guard_cmd or is_time_cmd or is_acc_cmd or is_bonus_cmd or is_rules_cmd or is_call_cmd or is_help_cmd):
             return None
 
         active = self._find_active_rentals_for_buyer(chat_id, buyer)
         if not active:
             if is_help_cmd and head not in ("аренда", "rent"):
-                return None  # Не мешаем AutoResponder !help в обычных чатах без аренды
-            # Проверяем, была ли у этого покупателя недавно истёкшая аренда
+                return None
             had_recent = any(
                 (str(r.get("chat_id") or "") == str(chat_id or "") or (buyer and str(r.get("buyer") or "").lower() == buyer.lower()))
                 and r.get("status") == "expired"
@@ -1159,6 +1450,44 @@ class SteamRentalPlugin(BasePlugin):
                     "reply": "⌛ Срок вашей аренды уже истёк — доступ к Steam Guard и данным закрыт. Оформите новый заказ для продолжения.",
                 }
             return None
+
+        if is_bonus_cmd:
+            gid = str(active[-1].get("group_id") or "")
+            mins = self._get_review_bonus_minutes_for_group(gid)
+            if mins <= 0:
+                return {"kind": "bonus_info", "reply": "Сейчас бонус времени за отзыв отключён для этого тарифа."}
+            min_stars = max(1, min(5, int(self.config.get("review_bonus_min_stars") or 5)))
+            stars_txt = "5★" if min_stars == 5 else f"{min_stars}–5★"
+            dur = format_duration_ru(mins * 60)
+            return {
+                "kind": "bonus_info",
+                "reply": (
+                    f"🎁 Подтвердите заказ и оставьте отзыв от {stars_txt} — "
+                    f"система автоматически добавит +{dur} к вашей активной аренде!"
+                ),
+            }
+
+        if is_rules_cmd:
+            lines = ["📌 Памятка по аренде:"]
+            for idx, r in enumerate(active, 1):
+                g = next((x for x in self.groups if x.get("id") == r.get("group_id")), None)
+                note = str((g or {}).get("notes") or "").strip() or "Не меняйте пароль, почту и не используйте запрещённый софт."
+                lines.append(f"{idx}) {r.get('login')} ({r.get('group_name')}): {note}")
+            p = self._prefix()
+            lines.append(f"\nКоманды: {p}код • {p}время • {p}аккаунты • {p}бонус • {p}позвать")
+            return {"kind": "rules_info", "reply": "\n".join(lines)}
+
+        if is_call_cmd:
+            if not dry_run:
+                last_call = self._call_cooldowns.get(str(chat_id), 0.0)
+                if (time.time() - last_call) < 60:
+                    return {"kind": "call_cooldown", "reply": "📣 Продавец уже получил уведомление — пожалуйста, ожидайте ответа."}
+                self._call_cooldowns[str(chat_id)] = time.time()
+            return {
+                "kind": "call_seller",
+                "notify_tg": f"📣 RentSteam: покупатель {buyer} (чат #{chat_id}, {active[-1].get('login')}) позвал продавца!",
+                "reply": "📣 Передали сообщение продавцу в Telegram — скоро подключится в чат.",
+            }
 
         if is_time_cmd or (is_help_cmd and active):
             return {
@@ -1266,6 +1595,10 @@ class SteamRentalPlugin(BasePlugin):
                     continue
                 now = time.time()
                 warn_sec = max(0, int(self.config.get("warn_before_minutes") or 0)) * 60
+                followup_on = bool(self.config.get("followup_enabled"))
+                followup_sec = max(1, int(self.config.get("followup_delay_minutes") or 10)) * 60
+
+                to_followup: list[dict[str, Any]] = []
                 to_warn: list[dict[str, Any]] = []
                 to_expire: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
 
@@ -1275,6 +1608,7 @@ class SteamRentalPlugin(BasePlugin):
                         if r.get("status") != "active":
                             continue
                         exp = float(r.get("expires_at") or 0)
+                        started = float(r.get("started_at") or now)
                         if now >= exp:
                             r["status"] = "expired"
                             acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
@@ -1286,12 +1620,31 @@ class SteamRentalPlugin(BasePlugin):
                                 grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
                             to_expire.append((dict(r), grp))
                             changed = True
-                        elif warn_sec > 0 and not r.get("warned_expiring") and (exp - now) <= warn_sec:
-                            r["warned_expiring"] = True
-                            to_warn.append(dict(r))
-                            changed = True
+                        else:
+                            if followup_on and not r.get("followup_sent") and (now - started) >= followup_sec:
+                                r["followup_sent"] = True
+                                to_followup.append(dict(r))
+                                changed = True
+                            if warn_sec > 0 and not r.get("warned_expiring") and (exp - now) <= warn_sec:
+                                r["warned_expiring"] = True
+                                to_warn.append(dict(r))
+                                changed = True
                     if changed:
                         self._persist_all()
+
+                for r in to_followup:
+                    if r.get("chat_id"):
+                        _, hint = self._review_bonus_blocks(str(r.get("group_id") or ""))
+                        msg = self._render_tpl(
+                            "followup",
+                            buyer=r.get("buyer"),
+                            chat_id=r.get("chat_id"),
+                            order_id=r.get("order_id"),
+                            group_name=r.get("group_name"),
+                            login=r.get("login"),
+                            review_bonus_hint=hint,
+                        )
+                        await self._send_fp_chat(r["chat_id"], msg)
 
                 for r in to_warn:
                     if r.get("chat_id"):
@@ -1382,6 +1735,20 @@ class SteamRentalPlugin(BasePlugin):
             await self._handle_refund_order(str(order.get("order_id") or ""))
             return
 
+        if etype == "new_review" and self.config.get("review_bonus_enabled"):
+            rev = data.get("review") or {}
+            rating = int(rev.get("rating") or 0)
+            min_stars = max(1, min(5, int(self.config.get("review_bonus_min_stars") or 5)))
+            if rating >= min_stars:
+                await self.grant_review_bonus(
+                    order_id=str(rev.get("order_id") or ""),
+                    chat_id=rev.get("chat_id") or "",
+                    buyer=str(rev.get("buyer_name") or ""),
+                    rating=rating,
+                    notify_chat=True,
+                )
+            return
+
         if etype == "new_message":
             ch = data.get("chat") or {}
             cid = int(ch.get("chat_id") or 0)
@@ -1393,6 +1760,8 @@ class SteamRentalPlugin(BasePlugin):
             if "funpay" in low_author or low_author in ("система", "support"):
                 return
             res = self._resolve_buyer_command(text, cid, author, dry_run=False)
-            if res and res.get("reply"):
-                if await self._send_fp_chat(cid, res["reply"]):
+            if res:
+                if res.get("notify_tg"):
+                    await self._notify_tg(str(res["notify_tg"]))
+                if res.get("reply") and await self._send_fp_chat(cid, res["reply"]):
                     self._add_log(f"Команда ({res.get('kind')}) от {author} → чат #{cid}")

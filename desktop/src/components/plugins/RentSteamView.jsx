@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  addRentSteamBlacklist,
+  bulkImportRentSteamAccounts,
   createRentSteamAccount,
   createRentSteamGroup,
   deleteRentSteamAccount,
@@ -7,9 +9,12 @@ import {
   extendRentSteamRental,
   fetchRentSteamState,
   finishRentSteamRental,
+  grantRentSteamReviewBonus,
   issueManualRentSteam,
   parseRentSteamMaFile,
   releaseRentSteamAccount,
+  removeRentSteamBlacklist,
+  resetRentSteamTemplates,
   sendRentSteamRentalCode,
   simulateRentSteamCommand,
   updateRentSteamAccount,
@@ -22,9 +27,9 @@ const TABS = [
   { id: "rentals", label: "Аренды", icon: "⏱" },
   { id: "groups", label: "Группы лотов", icon: "📦" },
   { id: "accounts", label: "Steam-аккаунты", icon: "🎮" },
-  { id: "settings", label: "Настройки и шаблоны", icon: "⚙" },
-  { id: "logs", label: "Логи и тест", icon: "📜" },
-  { id: "docs", label: "Инструкция", icon: "📖" },
+  { id: "autopilot", label: "Бонусы, автопилот и ЧС", icon: "⭐" },
+  { id: "templates", label: "Шаблоны и тест", icon: "💬" },
+  { id: "logs", label: "Логи и справка", icon: "📜" },
 ];
 
 const inputCls =
@@ -79,16 +84,79 @@ function formatTs(ts) {
   }
 }
 
-const TEMPLATE_LABELS = [
-  { key: "delivered", title: "Выдача аккаунта после оплаты", vars: "$order_id, $group_name, $login, $password, $expires_at, $remaining, $cmd_prefix" },
-  { key: "extended", title: "Продление аренды", vars: "$order_id, $login, $added_time, $expires_at, $remaining, $cmd_prefix" },
-  { key: "guard_code", title: "Выдача кода Steam Guard (!код)", vars: "$login, $guard_code, $code_ttl, $remaining" },
-  { key: "multi_guard_prompt", title: "Выбор аккаунта при нескольких арендах", vars: "$active_count, $accounts_numbered, $cmd_prefix, $example_login" },
-  { key: "status_info", title: "Ответ на !время / !статус", vars: "$active_count, $accounts_numbered, $cmd_prefix" },
-  { key: "account_info", title: "Ответ на !аккаунты / !данные", vars: "$active_count, $accounts_credentials, $cmd_prefix" },
-  { key: "expiring_soon", title: "Предупреждение до окончания аренды", vars: "$login, $remaining, $expires_at" },
-  { key: "expired", title: "Уведомление об окончании срока", vars: "$login, $order_id, $group_name" },
-  { key: "no_free_accounts", title: "Когда нет свободных аккаунтов", vars: "$order_id, $group_name" },
+const TEMPLATE_META = [
+  {
+    key: "delivered",
+    title: "Выдача аккаунта после оплаты",
+    rows: 6,
+    vars: ["$order_id", "$group_name", "$login", "$password", "$expires_at", "$remaining", "$cmd_prefix", "$review_bonus_block", "$group_notes_block"],
+  },
+  {
+    key: "extended",
+    title: "Продление аренды",
+    rows: 3,
+    vars: ["$order_id", "$login", "$added_time", "$expires_at", "$remaining", "$cmd_prefix"],
+  },
+  {
+    key: "review_bonus",
+    title: "Начисление бонуса за отзыв (+время)",
+    rows: 3,
+    vars: ["$rating", "$order_id", "$added_time", "$login", "$expires_at", "$remaining"],
+  },
+  {
+    key: "followup",
+    title: "Follow-up просьба подтвердить и оставить отзыв",
+    rows: 3,
+    vars: ["$username", "$login", "$order_id", "$review_bonus_hint", "$cmd_prefix"],
+  },
+  {
+    key: "guard_code",
+    title: "Выдача кода Steam Guard (!код)",
+    rows: 3,
+    vars: ["$login", "$guard_code", "$code_ttl", "$remaining"],
+  },
+  {
+    key: "multi_guard_prompt",
+    title: "Выбор аккаунта при нескольких арендах",
+    rows: 3,
+    vars: ["$active_count", "$accounts_numbered", "$cmd_prefix", "$example_login"],
+  },
+  {
+    key: "status_info",
+    title: "Ответ на !время / !статус",
+    rows: 3,
+    vars: ["$active_count", "$accounts_numbered", "$cmd_prefix"],
+  },
+  {
+    key: "account_info",
+    title: "Ответ на !аккаунты / !данные",
+    rows: 3,
+    vars: ["$active_count", "$accounts_credentials", "$cmd_prefix"],
+  },
+  {
+    key: "expiring_soon",
+    title: "Предупреждение до окончания аренды",
+    rows: 2,
+    vars: ["$login", "$remaining", "$expires_at"],
+  },
+  {
+    key: "expired",
+    title: "Уведомление об окончании срока",
+    rows: 2,
+    vars: ["$login", "$order_id", "$group_name"],
+  },
+  {
+    key: "no_free_accounts",
+    title: "Когда нет свободных аккаунтов",
+    rows: 2,
+    vars: ["$order_id", "$group_name"],
+  },
+  {
+    key: "blacklisted",
+    title: "Отказ покупателю из ЧС",
+    rows: 2,
+    vars: ["$order_id", "$username"],
+  },
 ];
 
 export default function RentSteamView({ onBack, onPluginToggled } = {}) {
@@ -101,16 +169,21 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   // Группы
-  const [grpModal, setGrpModal] = useState(null); // null | {id?, name, rent_minutes, ...}
+  const [grpModal, setGrpModal] = useState(null);
   const [lotSearch, setLotSearch] = useState("");
 
-  // Аккаунты
+  // Аккаунты + массовый импорт
   const [accFilterGroup, setAccFilterGroup] = useState("all");
   const [accFilterStatus, setAccFilterStatus] = useState("all");
   const [accModal, setAccModal] = useState(null);
+  const [bulkModal, setBulkModal] = useState(null); // {group_id, lines_text, mafiles: [{name,raw,password,login}]}
   const [showPwdMap, setShowPwdMap] = useState({});
-  const [releaseModal, setReleaseModal] = useState(null); // {account, newPassword, generatePassword}
+  const [releaseModal, setReleaseModal] = useState(null);
   const maFileInputRef = useRef(null);
+  const bulkMaInputRef = useRef(null);
+
+  // ЧС форма
+  const [blForm, setBlForm] = useState({ buyer: "", chat_id: "", reason: "" });
 
   // Ручная выдача
   const [manualModal, setManualModal] = useState(false);
@@ -124,7 +197,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     notify_chat: true,
   });
 
-  // Симулятор команд
+  // Симулятор
   const [simText, setSimText] = useState("!код");
   const [simBuyer, setSimBuyer] = useState("");
   const [simChatId, setSimChatId] = useState("");
@@ -159,6 +232,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
   const groups = state?.groups || [];
   const accounts = state?.accounts || [];
   const rentals = state?.rentals || [];
+  const blacklist = state?.blacklist || [];
   const availableLots = state?.available_lots || [];
   const stats = state?.stats || {};
 
@@ -186,7 +260,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     }
   };
 
-  const handleMaFileUpload = async (e) => {
+  const handleSingleMaFile = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !accModal) return;
@@ -208,6 +282,24 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     }
   };
 
+  const handleBulkMaFiles = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length || !bulkModal) return;
+    const loaded = [];
+    for (const f of files) {
+      try {
+        const raw = await f.text();
+        const parsed = await parseRentSteamMaFile(raw);
+        loaded.push({ name: f.name, raw, login: parsed.login || f.name, password: "" });
+      } catch {
+        // skip bad file
+      }
+    }
+    setBulkModal((prev) => ({ ...prev, mafiles: [...(prev.mafiles || []), ...loaded] }));
+    setNotice(`Распознано ${loaded.length} .maFile файлов`);
+  };
+
   const activeRentals = useMemo(
     () => rentals.filter((r) => r.status === "active" && Number(r.expires_at || 0) > nowSec),
     [rentals, nowSec]
@@ -216,7 +308,6 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     () => rentals.filter((r) => r.status !== "active" || Number(r.expires_at || 0) <= nowSec),
     [rentals, nowSec]
   );
-
   const filteredAccounts = useMemo(() => {
     return accounts.filter((a) => {
       if (accFilterGroup !== "all" && a.group_id !== accFilterGroup) return false;
@@ -226,6 +317,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
   }, [accounts, accFilterGroup, accFilterStatus]);
 
   const groupMap = useMemo(() => Object.fromEntries(groups.map((g) => [g.id, g])), [groups]);
+  const setCfgField = (k, v) => setDraftCfg((prev) => ({ ...(prev || cfg), [k]: v }));
+  const setTplField = (k, v) =>
+    setDraftCfg((prev) => ({
+      ...(prev || cfg),
+      templates: { ...((prev || cfg).templates || {}), [k]: v },
+    }));
 
   const renderTab = () => {
     if (tab === "rentals") {
@@ -236,7 +333,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               <div>
                 <h3 className="text-sm font-semibold text-white">Активные аренды ({activeRentals.length})</h3>
                 <p className="text-[11px] text-zinc-400">
-                  Обратный отсчёт в реальном времени. Покупатель может запрашивать код через <code className="text-emerald-300">{cfg.command_prefix || "!"}код</code> в чате заказа.
+                  Обратный отсчёт в реальном времени. Покупатель получает коды командой <code className="text-emerald-300">{cfg.command_prefix || "!"}код</code> и бонус за отзыв автоматически.
                 </p>
               </div>
               <button
@@ -267,82 +364,147 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             ) : (
               <div className="space-y-2.5">
                 {activeRentals.map((r) => {
-                  const leftSec = Math.max(0, Number(r.expires_at || 0) - nowSec);
+                  const startTs = Number(r.started_at || nowSec);
+                  const expTs = Number(r.expires_at || nowSec);
+                  const totalSpan = Math.max(60, expTs - startTs);
+                  const leftSec = Math.max(0, expTs - nowSec);
+                  const pct = Math.max(2, Math.min(100, Math.round((leftSec / totalSpan) * 100)));
+                  const barColor =
+                    leftSec < 300 ? "bg-rose-500" : leftSec < 900 ? "bg-amber-400" : "bg-[#22C55E]";
                   return (
-                    <div key={r.id} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-bold text-white">{r.login}</span>
-                          <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                            {r.group_name}
-                          </span>
-                          <span className="text-[11px] text-zinc-400">
-                            Покупатель: <b className="text-zinc-200">{r.buyer}</b> • #{r.order_id}
-                          </span>
+                    <div key={r.id} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-white">{r.login}</span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                              {r.group_name}
+                            </span>
+                            {r.review_bonus_granted && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                ⭐ +{r.review_bonus_minutes}м за отзыв
+                              </span>
+                            )}
+                            <span className="text-[11px] text-zinc-400">
+                              Покупатель: <b className="text-zinc-200">{r.buyer}</b> • #{r.order_id}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
+                            <span>
+                              Осталось: <b className="text-[#22C55E] font-mono">{formatLeft(leftSec)}</b> (до {formatTs(r.expires_at)})
+                            </span>
+                            <span>Кодов: {r.codes_issued || 0}{r.max_codes ? ` / ${r.max_codes}` : ""}</span>
+                            {r.extended_count > 0 && <span>Продлений: {r.extended_count}</span>}
+                            {r.chat_id && <span>Чат #{r.chat_id}</span>}
+                          </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
-                          <span>
-                            Осталось: <b className="text-[#22C55E] font-mono">{formatLeft(leftSec)}</b> (до {formatTs(r.expires_at)})
-                          </span>
-                          <span>Кодов выдано: {r.codes_issued || 0}{r.max_codes ? ` / ${r.max_codes}` : ""}</span>
-                          {r.chat_id && <span>Чат #{r.chat_id}</span>}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy || !r.chat_id}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const res = await sendRentSteamRentalCode(r.id);
+                                applyNewState(res.state, `Код ${res.code} отправлен в чат #${r.chat_id}`);
+                              } catch (e) {
+                                setNotice(formatWorkerError(e, "Ошибка отправки кода"));
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50 disabled:opacity-40"
+                          >
+                            🔐 Код в чат
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const next = await extendRentSteamRental(r.id, 60, true);
+                                applyNewState(next, `Аренда ${r.login} продлена на +60 мин.`);
+                              } catch (e) {
+                                setNotice(formatWorkerError(e, "Ошибка продления"));
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-[#22C55E] hover:border-[#22C55E]/50"
+                          >
+                            +1ч
+                          </button>
+                          {!r.review_bonus_granted && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              title="Начислить бонус времени за отзыв"
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const next = await grantRentSteamReviewBonus(r.id, {
+                                    add_minutes: Number(cfg.review_bonus_minutes || 60),
+                                    rating: 5,
+                                    notify_chat: true,
+                                  });
+                                  applyNewState(next, `Начислен бонус за отзыв для ${r.login}`);
+                                } catch (e) {
+                                  setNotice(formatWorkerError(e, "Не удалось начислить бонус"));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-amber-300 hover:border-amber-400/50"
+                            >
+                              ⭐ Бонус
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const next = await finishRentSteamRental(r.id, true);
+                                applyNewState(next, `Аренда ${r.login} завершена`);
+                              } catch (e) {
+                                setNotice(formatWorkerError(e, "Ошибка завершения"));
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-rose-400 hover:border-rose-500/50"
+                          >
+                            ⏹ Завершить
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            title="Добавить покупателя в чёрный список"
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const next = await addRentSteamBlacklist({
+                                  buyer: r.buyer,
+                                  chat_id: String(r.chat_id || ""),
+                                  reason: `Добавлен из аренды #${r.order_id}`,
+                                });
+                                applyNewState(next, `${r.buyer} добавлен в чёрный список`);
+                              } catch (e) {
+                                setNotice(formatWorkerError(e, "Ошибка ЧС"));
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-400 hover:text-rose-400"
+                          >
+                            🚫
+                          </button>
                         </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={busy || !r.chat_id}
-                          onClick={async () => {
-                            setBusy(true);
-                            try {
-                              const res = await sendRentSteamRentalCode(r.id);
-                              applyNewState(res.state, `Код ${res.code} отправлен в чат #${r.chat_id}`);
-                            } catch (e) {
-                              setNotice(formatWorkerError(e, "Ошибка отправки кода"));
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50 disabled:opacity-40"
-                        >
-                          🔐 Отправить код
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={async () => {
-                            setBusy(true);
-                            try {
-                              const next = await extendRentSteamRental(r.id, 60, true);
-                              applyNewState(next, `Аренда ${r.login} продлена на +60 мин.`);
-                            } catch (e) {
-                              setNotice(formatWorkerError(e, "Ошибка продления"));
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-[#22C55E] hover:border-[#22C55E]/50"
-                        >
-                          +1 час
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={async () => {
-                            setBusy(true);
-                            try {
-                              const next = await finishRentSteamRental(r.id, true);
-                              applyNewState(next, `Аренда ${r.login} завершена`);
-                            } catch (e) {
-                              setNotice(formatWorkerError(e, "Ошибка завершения"));
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-rose-400 hover:border-rose-500/50"
-                        >
-                          ⏹ Завершить
-                        </button>
+                      <div className="h-1.5 w-full bg-[#18181D] rounded-full overflow-hidden">
+                        <div className={`h-full ${barColor} transition-all duration-500`} style={{ width: `${pct}%` }} />
                       </div>
                     </div>
                   );
@@ -361,6 +523,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                   <div key={r.id} className="py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <div className="text-zinc-300">
                       <b>{r.login}</b> • {r.buyer} (#{r.order_id}) • <span className="text-zinc-500">{r.group_name}</span>
+                      {r.review_bonus_granted && <span className="ml-2 text-amber-300">⭐ +{r.review_bonus_minutes}м</span>}
                     </div>
                     <div className="flex items-center gap-2 text-zinc-400">
                       <span>кодов: {r.codes_issued || 0}</span>
@@ -393,7 +556,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             <div>
               <h3 className="text-sm font-semibold text-white">Группы лотов (Тарифы аренды)</h3>
               <p className="text-[11px] text-zinc-400">
-                Создайте группу лотов (например «CS2 Prime 1ч»), привяжите к ней лоты FunPay, затем добавьте аккаунты в эту группу.
+                Создайте группу лотов, привяжите к ней лоты FunPay, затем добавьте аккаунты в эту группу.
               </p>
             </div>
             <button
@@ -402,8 +565,11 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 setLotSearch("");
                 setGrpModal({
                   name: "",
+                  game_name: "",
                   rent_minutes: 60,
+                  review_bonus_minutes: 0,
                   max_codes_per_rent: 0,
+                  max_active_per_buyer: 0,
                   lot_ids: [],
                   lot_keywords: "",
                   auto_hide_empty: false,
@@ -418,21 +584,35 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
           {groups.length === 0 ? (
             <div className="py-10 text-center text-xs text-zinc-500 border border-dashed border-[#23232A] rounded-xl">
-              Групп лотов пока нет. Нажмите «+ Создать группу лотов», укажите срок аренды и привяжите лоты FunPay.
+              Групп лотов пока нет. Создайте первую группу и привяжите лоты FunPay.
             </div>
           ) : (
             <div className="grid md:grid-cols-2 gap-3">
               {groups.map((g) => {
                 const st = g.stats || {};
                 const lots = g.lot_ids || [];
+                const bonusDesc =
+                  Number(g.review_bonus_minutes || 0) < 0
+                    ? "Отключён для группы"
+                    : Number(g.review_bonus_minutes || 0) > 0
+                    ? `+${g.review_bonus_minutes}м`
+                    : "Как в общих";
                 return (
                   <div key={g.id} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-4 space-y-3">
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <div className="text-sm font-bold text-white">{g.name}</div>
-                        <div className="text-[11px] text-zinc-400 mt-0.5">
-                          Срок: <b className="text-zinc-200">{g.rent_minutes} мин.</b> • Лимит кодов:{" "}
-                          <b className="text-zinc-200">{g.max_codes_per_rent ? g.max_codes_per_rent : "безлимит"}</b>
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-bold text-white">{g.name}</span>
+                          {g.game_name && (
+                            <span className="px-2 py-0.5 rounded-md bg-[#18181B] text-[10px] text-zinc-300 border border-[#27272A]">
+                              {g.game_name}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-400 mt-1">
+                          Срок: <b className="text-zinc-200">{g.rent_minutes} мин.</b> • Коды:{" "}
+                          <b className="text-zinc-200">{g.max_codes_per_rent || "∞"}</b> • Бонус за отзыв:{" "}
+                          <b className="text-amber-300">{bonusDesc}</b>
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -481,18 +661,16 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                       )}
                       {g.auto_hide_empty && (
                         <span className="px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-300 border border-violet-500/30">
-                          Авто-скрытие лотов при 0
+                          Авто-скрытие при 0
                         </span>
                       )}
                     </div>
 
                     <div className="text-[11px] text-zinc-400 space-y-1">
                       <div>
-                        Привязанные лоты ({lots.length}):{" "}
+                        Лоты ({lots.length}):{" "}
                         {lots.length > 0 ? (
-                          <span className="text-zinc-200">
-                            {lots.map((l) => l.title || `#${l.id}`).join(", ")}
-                          </span>
+                          <span className="text-zinc-200">{lots.map((l) => l.title || `#${l.id}`).join(", ")}</span>
                         ) : (
                           <span className="text-zinc-500">не выбраны</span>
                         )}
@@ -506,7 +684,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={() =>
                         setAccModal({
                           group_id: g.id,
                           label: "",
@@ -517,8 +695,8 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                           steam_id: "",
                           mafile_json: "",
                           status: "free",
-                        });
-                      }}
+                        })
+                      }
                       className="w-full py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-[#22C55E] hover:border-[#22C55E]/50"
                     >
                       + Добавить Steam-аккаунт в эту группу
@@ -539,28 +717,37 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             <div>
               <h3 className="text-sm font-semibold text-white">Steam-аккаунты и коды Steam Guard</h3>
               <p className="text-[11px] text-zinc-400">
-                Добавляйте аккаунты с .maFile / shared_secret и привязывайте к группе лотов. Живые коды обновляются автоматически.
+                Добавляйте по одному или пакетно (.maFile / список), следите за живым Steam Guard и возвращайте в продажу после проверки.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                setAccModal({
-                  group_id: groups[0]?.id || "",
-                  label: "",
-                  login: "",
-                  password: "",
-                  shared_secret: "",
-                  identity_secret: "",
-                  steam_id: "",
-                  mafile_json: "",
-                  status: "free",
-                })
-              }
-              className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition"
-            >
-              + Добавить аккаунт
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setBulkModal({ group_id: groups[0]?.id || "", lines_text: "", mafiles: [] })}
+                className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50 transition"
+              >
+                📥 Массовый импорт
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setAccModal({
+                    group_id: groups[0]?.id || "",
+                    label: "",
+                    login: "",
+                    password: "",
+                    shared_secret: "",
+                    identity_secret: "",
+                    steam_id: "",
+                    mafile_json: "",
+                    status: "free",
+                  })
+                }
+                className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition"
+              >
+                + Добавить аккаунт
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -591,7 +778,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
           {filteredAccounts.length === 0 ? (
             <div className="py-10 text-center text-xs text-zinc-500 border border-dashed border-[#23232A] rounded-xl">
-              Аккаунтов пока нет. Добавьте Steam-аккаунт и выберите для него группу лотов.
+              Аккаунтов пока нет. Добавьте аккаунт или воспользуйтесь массовым импортом.
             </div>
           ) : (
             <div className="grid md:grid-cols-2 gap-3">
@@ -612,13 +799,15 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                     : acc.status === "rented"
                     ? `В аренде (${acc.active_buyer || "покупатель"})`
                     : acc.status === "check_needed"
-                    ? "Нужна проверка доступа"
+                    ? "Нужна проверка"
                     : "Отключён";
+                const ttl = Number(acc.guard_ttl || 0);
+                const ttlPct = Math.round((ttl / 30) * 100);
                 return (
                   <div key={acc.id} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-white truncate">{acc.label || acc.login}</span>
                           <span className={`px-2 py-0.5 rounded-full text-[10px] border shrink-0 ${stBadge}`}>
                             {stText}
@@ -631,18 +820,24 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                           </span>
                         </div>
                       </div>
-                      <div className="text-right shrink-0">
+                      <div className="text-right shrink-0 w-28">
                         {acc.guard_code ? (
                           <button
                             type="button"
-                            title="Нажмите, чтобы скопировать код Steam Guard"
+                            title="Скопировать Steam Guard"
                             onClick={() => {
                               navigator.clipboard?.writeText(acc.guard_code);
                               setNotice(`Код ${acc.guard_code} скопирован`);
                             }}
-                            className="px-2.5 py-1 rounded-lg bg-[#18181D] border border-cyan-500/30 font-mono text-sm font-bold text-cyan-300 hover:border-cyan-400"
+                            className="w-full px-2.5 py-1 rounded-lg bg-[#18181D] border border-cyan-500/30 hover:border-cyan-400 text-center"
                           >
-                            {acc.guard_code} <span className="text-[10px] text-zinc-400">{acc.guard_ttl}с</span>
+                            <div className="flex items-center justify-between font-mono text-sm font-bold text-cyan-300">
+                              <span>{acc.guard_code}</span>
+                              <span className="text-[10px] text-zinc-400">{ttl}с</span>
+                            </div>
+                            <div className="h-1 mt-1 bg-zinc-800 rounded-full overflow-hidden">
+                              <div className="h-full bg-cyan-400 transition-all" style={{ width: `${ttlPct}%` }} />
+                            </div>
                           </button>
                         ) : (
                           <span className="text-[10px] text-zinc-500">Нет maFile</span>
@@ -652,15 +847,10 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-[#09090B] border border-[#1A1A20] rounded-lg px-2.5 py-1.5">
                       <div className="text-zinc-400">
-                        Пароль:{" "}
-                        <code className="text-zinc-200">{pwdShown ? acc.password : "••••••••••"}</code>
+                        Пароль: <code className="text-zinc-200">{pwdShown ? acc.password : "••••••••••"}</code>
                       </div>
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowPwdMap((m) => ({ ...m, [acc.id]: !m[acc.id] }))}
-                          className="text-zinc-400 hover:text-white"
-                        >
+                        <button type="button" onClick={() => setShowPwdMap((m) => ({ ...m, [acc.id]: !m[acc.id] }))} className="text-zinc-400 hover:text-white">
                           {pwdShown ? "Скрыть" : "Показать"}
                         </button>
                         <button
@@ -677,17 +867,39 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <div className="text-[10px] text-zinc-500">Аренд: {acc.total_rents || 0}</div>
+                      <div className="text-[10px] text-zinc-500">
+                        Аренд: {acc.total_rents || 0}
+                        {acc.last_buyer ? ` • последн.: ${acc.last_buyer}` : ""}
+                      </div>
                       <div className="flex flex-wrap gap-1.5">
                         {acc.status === "check_needed" && (
                           <button
                             type="button"
-                            onClick={() =>
-                              setReleaseModal({ account: acc, newPassword: "", generatePassword: false })
-                            }
+                            onClick={() => setReleaseModal({ account: acc, newPassword: "", generatePassword: false })}
                             className="px-2.5 py-1 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/40 text-[11px] font-medium text-[#22C55E] hover:bg-[#22C55E]/25"
                           >
                             🔓 Вернуть в продажу
+                          </button>
+                        )}
+                        {(acc.status === "free" || acc.status === "disabled") && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const nextSt = acc.status === "disabled" ? "free" : "disabled";
+                                const next = await updateRentSteamAccount(acc.id, { status: nextSt });
+                                applyNewState(next, `Статус ${acc.login}: ${nextSt === "free" ? "Свободен" : "Отключён"}`);
+                              } catch (e) {
+                                setNotice(formatWorkerError(e, "Ошибка статуса"));
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300"
+                          >
+                            {acc.status === "disabled" ? "Включить" : "Пауза"}
                           </button>
                         )}
                         <button
@@ -706,7 +918,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                               const next = await deleteRentSteamAccount(acc.id);
                               applyNewState(next, `Аккаунт ${acc.login} удалён`);
                             } catch (e) {
-                              setNotice(formatWorkerError(e, "Не удалось удалить аккаунт"));
+                              setNotice(formatWorkerError(e, "Не удалось удалить"));
                             } finally {
                               setBusy(false);
                             }
@@ -726,166 +938,246 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
       );
     }
 
-    if (tab === "settings") {
-      const tpls = cfg.templates || {};
-      const setCfgField = (k, v) => setDraftCfg((prev) => ({ ...(prev || cfg), [k]: v }));
-      const setTplField = (k, v) =>
-        setDraftCfg((prev) => ({
-          ...(prev || cfg),
-          templates: { ...((prev || cfg).templates || {}), [k]: v },
-        }));
-
+    if (tab === "autopilot") {
+      const rbOn = Boolean(cfg.review_bonus_enabled);
+      const fuOn = Boolean(cfg.followup_enabled);
       return (
         <div className="space-y-4">
+          {/* 1. +Время за отзыв */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">⭐ Бонус времени за отзыв (+время за отзыв)</h3>
+                <p className="text-[11px] text-zinc-400">
+                  Когда покупатель оставляет отзыв по заказу, система автоматически продлевает ему активную аренду и пишет в чат.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch checked={rbOn} onChange={(v) => saveConfig({ ...cfg, review_bonus_enabled: v })} />
+              </div>
+            </div>
+
+            <div className={`grid sm:grid-cols-3 gap-3 ${!rbOn ? "opacity-60" : ""}`}>
+              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
+                <div className="text-[11px] text-zinc-400">Бонус минут (по умолчанию)</div>
+                <input
+                  type="number"
+                  min={1}
+                  disabled={!rbOn}
+                  value={cfg.review_bonus_minutes ?? 60}
+                  onChange={(e) => setCfgField("review_bonus_minutes", Number(e.target.value || 60))}
+                  className={inputCls}
+                />
+                <div className="flex flex-wrap gap-1">
+                  {[15, 30, 60, 120, 180].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      disabled={!rbOn}
+                      onClick={() => setCfgField("review_bonus_minutes", m)}
+                      className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300"
+                    >
+                      +{m >= 60 ? `${m / 60}ч` : `${m}м`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
+                <div className="text-[11px] text-zinc-400">Минимальная оценка для бонуса</div>
+                <select
+                  disabled={!rbOn}
+                  value={cfg.review_bonus_min_stars ?? 5}
+                  onChange={(e) => setCfgField("review_bonus_min_stars", Number(e.target.value))}
+                  className={`${inputCls} [color-scheme:dark]`}
+                >
+                  <option value={5}>Только 5★</option>
+                  <option value={4}>От 4★ и выше (4★–5★)</option>
+                  <option value={3}>От 3★ и выше</option>
+                  <option value={1}>За любой отзыв (1★–5★)</option>
+                </select>
+                <div className="text-[10px] text-zinc-500">В группах лотов можно задать свой бонус</div>
+              </div>
+
+              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-white">1 раз на заказ</div>
+                  <div className="text-[10px] text-zinc-400">Не начислять повторно при правке отзыва</div>
+                </div>
+                <Switch
+                  disabled={!rbOn}
+                  checked={cfg.review_bonus_once_per_order !== false}
+                  onChange={(v) => setCfgField("review_bonus_once_per_order", v)}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 2. Напоминание (Follow-up) */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">📩 Follow-up после выдачи аккаунта</h3>
+                <p className="text-[11px] text-zinc-400">
+                  Через N минут уточняет, всё ли ок со входом, просит подтвердить заказ и напоминает про бонус за отзыв.
+                </p>
+              </div>
+              <Switch checked={fuOn} onChange={(v) => saveConfig({ ...cfg, followup_enabled: v })} />
+            </div>
+            <div className={`flex flex-wrap items-center gap-3 ${!fuOn ? "opacity-60" : ""}`}>
+              <span className="text-xs text-zinc-400">Отправлять через (минут после выдачи):</span>
+              <input
+                type="number"
+                min={1}
+                disabled={!fuOn}
+                value={cfg.followup_delay_minutes ?? 10}
+                onChange={(e) => setCfgField("followup_delay_minutes", Number(e.target.value || 10))}
+                className="w-24 bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white"
+              />
+            </div>
+          </div>
+
+          {/* 3. Логика аренды и сохранения */}
           <div className={`${cardCls} space-y-3`}>
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">Основные параметры аренды</h3>
+              <h3 className="text-sm font-semibold text-white">⚙ Логика выдачи, продлений и возврата</h3>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => saveConfig(cfg)}
                 className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200"
               >
-                💾 Сохранить настройки
+                💾 Сохранить всё
               </button>
             </div>
-
             <div className="grid sm:grid-cols-2 gap-3 text-xs">
               <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
                 <div>
-                  <div className="text-white font-medium">Автовыдача после оплаты заказа</div>
-                  <div className="text-[11px] text-zinc-400">Мгновенно выдаёт свободный аккаунт из подходящей группы</div>
+                  <div className="text-white font-medium">Автовыдача после оплаты</div>
+                  <div className="text-[11px] text-zinc-400">Мгновенно выдаёт свободный аккаунт из группы</div>
                 </div>
                 <Switch checked={cfg.auto_issue !== false} onChange={(v) => setCfgField("auto_issue", v)} />
               </div>
-
               <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
                 <div>
-                  <div className="text-white font-medium">Умножать срок на количество шт.</div>
-                  <div className="text-[11px] text-zinc-400">Например: 1ч × 3 шт. = 3 часа аренды</div>
+                  <div className="text-white font-medium">Умножать срок на кол-во шт.</div>
+                  <div className="text-[11px] text-zinc-400">Например: лот 1ч × 3 шт. = 3 часа</div>
                 </div>
                 <Switch checked={cfg.scale_by_amount !== false} onChange={(v) => setCfgField("scale_by_amount", v)} />
               </div>
-
               <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
                 <div>
-                  <div className="text-white font-medium">Автопродление при повторном заказе</div>
-                  <div className="text-[11px] text-zinc-400">Если у покупателя уже активна аренда этой группы — добавит время</div>
+                  <div className="text-white font-medium">Продление при повторном заказе</div>
+                  <div className="text-[11px] text-zinc-400">Продлевает текущий аккаунт покупателя в этой группе</div>
                 </div>
                 <Switch
                   checked={(cfg.extension_mode || "extend_active") === "extend_active"}
                   onChange={(v) => setCfgField("extension_mode", v ? "extend_active" : "new_account")}
                 />
               </div>
-
               <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
                 <div>
                   <div className="text-white font-medium">Автовозврат в продажу без проверки</div>
-                  <div className="text-[11px] text-zinc-400">Если выкл — после аренды статус «Нужна проверка доступа»</div>
+                  <div className="text-[11px] text-zinc-400">Если выкл — после конца аренды ждёт проверки пароля</div>
                 </div>
                 <Switch checked={Boolean(cfg.auto_return_to_sale)} onChange={(v) => setCfgField("auto_return_to_sale", v)} />
               </div>
             </div>
-
-            <div className="grid sm:grid-cols-3 gap-3 pt-1">
+            <div className="grid sm:grid-cols-3 gap-3">
               <label className="text-[11px] text-zinc-400">
                 Префикс команд в чате
-                <input
-                  value={cfg.command_prefix ?? "!"}
-                  onChange={(e) => setCfgField("command_prefix", e.target.value)}
-                  className={`${inputCls} mt-1 font-mono`}
-                />
+                <input value={cfg.command_prefix ?? "!"} onChange={(e) => setCfgField("command_prefix", e.target.value)} className={`${inputCls} mt-1 font-mono`} />
               </label>
               <label className="text-[11px] text-zinc-400">
-                Напоминание до окончания (мин, 0 = выкл)
-                <input
-                  type="number"
-                  min={0}
-                  value={cfg.warn_before_minutes ?? 10}
-                  onChange={(e) => setCfgField("warn_before_minutes", Number(e.target.value || 0))}
-                  className={`${inputCls} mt-1`}
-                />
+                Предупреждение до конца (мин, 0=выкл)
+                <input type="number" min={0} value={cfg.warn_before_minutes ?? 10} onChange={(e) => setCfgField("warn_before_minutes", Number(e.target.value || 0))} className={`${inputCls} mt-1`} />
               </label>
               <label className="text-[11px] text-zinc-400">
-                Кулдаун на запрос !код (сек)
-                <input
-                  type="number"
-                  min={0}
-                  value={cfg.guard_cooldown_sec ?? 8}
-                  onChange={(e) => setCfgField("guard_cooldown_sec", Number(e.target.value || 0))}
-                  className={`${inputCls} mt-1`}
-                />
+                Кулдаун на !код (сек)
+                <input type="number" min={0} value={cfg.guard_cooldown_sec ?? 8} onChange={(e) => setCfgField("guard_cooldown_sec", Number(e.target.value || 0))} className={`${inputCls} mt-1`} />
               </label>
             </div>
           </div>
 
+          {/* 4. Чёрный список */}
           <div className={`${cardCls} space-y-3`}>
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold text-white">Шаблоны сообщений покупателю</h3>
-                <p className="text-[11px] text-zinc-400">Простые и понятные ответы для диалога с клиентом на FunPay</p>
+                <h3 className="text-sm font-semibold text-white">⛔ Чёрный список аренды ({blacklist.length})</h3>
+                <p className="text-[11px] text-zinc-400">Покупателям из ЧС аккаунты автоматически не выдаются.</p>
               </div>
+              <div className="flex items-center gap-2 text-xs text-zinc-300">
+                <span>Тихий отказ (без ответа в чат)</span>
+                <Switch checked={Boolean(cfg.blacklist_silent)} onChange={(v) => saveConfig({ ...cfg, blacklist_silent: v })} />
+              </div>
+            </div>
+            <div className="grid sm:grid-cols-12 gap-2">
+              <input value={blForm.buyer} onChange={(e) => setBlForm({ ...blForm, buyer: e.target.value })} placeholder="Ник покупателя" className={`${inputCls} sm:col-span-4`} />
+              <input value={blForm.chat_id} onChange={(e) => setBlForm({ ...blForm, chat_id: e.target.value })} placeholder="chat_id (необяз.)" className={`${inputCls} sm:col-span-3`} />
+              <input value={blForm.reason} onChange={(e) => setBlForm({ ...blForm, reason: e.target.value })} placeholder="Причина" className={`${inputCls} sm:col-span-3`} />
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => saveConfig({ templates: cfg.templates })}
-                className="px-3.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const next = await addRentSteamBlacklist(blForm);
+                    applyNewState(next, "Добавлено в ЧС");
+                    setBlForm({ buyer: "", chat_id: "", reason: "" });
+                  } catch (e) {
+                    setNotice(formatWorkerError(e, "Ошибка ЧС"));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="sm:col-span-2 px-3 py-2 rounded-xl bg-rose-500/20 border border-rose-500/40 text-xs font-semibold text-rose-300"
               >
-                Сохранить шаблоны
+                + В ЧС
               </button>
             </div>
-            <div className="space-y-3">
-              {TEMPLATE_LABELS.map((item) => (
-                <div key={item.key} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-white">{item.title}</span>
-                    <span className="text-[10px] font-mono text-emerald-300">{item.vars}</span>
+            {blacklist.length > 0 && (
+              <div className="divide-y divide-[#1A1A20] max-h-48 overflow-y-auto">
+                {blacklist.map((b) => (
+                  <div key={b.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                    <div>
+                      <b className="text-white">{b.buyer || `#${b.chat_id}`}</b>{" "}
+                      {b.chat_id && b.buyer && <span className="text-zinc-500">(чат #{b.chat_id})</span>}
+                      <span className="text-zinc-400"> — {b.reason}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const next = await removeRentSteamBlacklist(b.id);
+                        applyNewState(next, "Удалено из ЧС");
+                      }}
+                      className="text-[11px] text-[#22C55E] hover:underline"
+                    >
+                      Убрать
+                    </button>
                   </div>
-                  <textarea
-                    rows={item.key === "delivered" ? 6 : 3}
-                    value={tpls[item.key] ?? ""}
-                    onChange={(e) => setTplField(item.key, e.target.value)}
-                    className={`${inputCls} font-mono`}
-                  />
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       );
     }
 
-    if (tab === "logs") {
-      const logs = state?.logs || [];
+    if (tab === "templates") {
+      const tpls = cfg.templates || {};
       return (
         <div className="space-y-4">
           <div className={`${cardCls} space-y-3`}>
             <h3 className="text-sm font-semibold text-white">Симулятор команд покупателя (без отправки в FunPay)</h3>
             <div className="grid sm:grid-cols-12 gap-2">
-              <input
-                value={simText}
-                onChange={(e) => setSimText(e.target.value)}
-                placeholder="!код или !код 1 или !время"
-                className={`${inputCls} sm:col-span-5`}
-              />
-              <input
-                value={simBuyer}
-                onChange={(e) => setSimBuyer(e.target.value)}
-                placeholder="Ник покупателя (как в аренде)"
-                className={`${inputCls} sm:col-span-3`}
-              />
-              <input
-                value={simChatId}
-                onChange={(e) => setSimChatId(e.target.value)}
-                placeholder="chat_id (необязательно)"
-                className={`${inputCls} sm:col-span-2`}
-              />
+              <input value={simText} onChange={(e) => setSimText(e.target.value)} placeholder="!код, !код 1, !время, !аккаунты, !бонус, !правила" className={`${inputCls} sm:col-span-5`} />
+              <input value={simBuyer} onChange={(e) => setSimBuyer(e.target.value)} placeholder="Ник покупателя" className={`${inputCls} sm:col-span-3`} />
+              <input value={simChatId} onChange={(e) => setSimChatId(e.target.value)} placeholder="chat_id" className={`${inputCls} sm:col-span-2`} />
               <button
                 type="button"
                 onClick={async () => {
                   try {
-                    const r = await simulateRentSteamCommand(simText, simChatId, simBuyer);
-                    setSimResult(r);
+                    setSimResult(await simulateRentSteamCommand(simText, simChatId, simBuyer));
                   } catch (e) {
                     setNotice(formatWorkerError(e, "Ошибка проверки"));
                   }
@@ -909,59 +1201,106 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             )}
           </div>
 
-          <div className={`${cardCls} space-y-2`}>
-            <h3 className="text-sm font-semibold text-white">Логи RentSteam</h3>
-            {logs.length === 0 ? (
-              <div className="text-xs text-zinc-500">Пока пусто</div>
-            ) : (
-              <div className="max-h-96 overflow-y-auto divide-y divide-[#1A1A20]">
-                {logs.map((l, i) => (
-                  <div key={i} className="py-1.5 flex gap-2 text-[11px]">
-                    <span className="text-zinc-500 shrink-0">{l.ts}</span>
-                    <span className={l.level === "ERROR" ? "text-rose-400" : l.level === "WARN" ? "text-amber-300" : "text-zinc-300"}>
-                      {l.message}
-                    </span>
-                  </div>
-                ))}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Шаблоны сообщений покупателю</h3>
+                <p className="text-[11px] text-zinc-400">Нажмите на переменную под полем, чтобы добавить её в шаблон</p>
               </div>
-            )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      applyNewState(await resetRentSteamTemplates(), "Шаблоны сброшены");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300"
+                >
+                  ↺ Сбросить
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => saveConfig({ templates: cfg.templates })}
+                  className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold"
+                >
+                  💾 Сохранить шаблоны
+                </button>
+              </div>
+            </div>
+            <div className="space-y-3">
+              {TEMPLATE_META.map((item) => (
+                <div key={item.key} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-2">
+                  <div className="text-xs font-semibold text-white">{item.title}</div>
+                  <textarea
+                    rows={item.rows}
+                    value={tpls[item.key] ?? ""}
+                    onChange={(e) => setTplField(item.key, e.target.value)}
+                    className={`${inputCls} font-mono`}
+                  />
+                  <div className="flex flex-wrap gap-1">
+                    {item.vars.map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setTplField(item.key, `${tpls[item.key] || ""}${tpls[item.key] ? " " : ""}${v}`)}
+                        className="px-1.5 py-0.5 rounded bg-[#09090B] border border-[#23232A] hover:border-[#22C55E]/50 font-mono text-[10px] text-emerald-300"
+                      >
+                        {v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       );
     }
 
-    // docs
+    // logs + docs
+    const logs = state?.logs || [];
     return (
-      <div className={`${cardCls} space-y-4 text-xs text-zinc-300 leading-relaxed`}>
-        <div>
-          <h3 className="text-sm font-bold text-white">📖 Как настроить RentSteam</h3>
-          <p className="text-[11px] text-zinc-400 mt-0.5">Полная автоматизация сдачи Steam-аккаунтов в аренду на FunPay</p>
+      <div className="space-y-4">
+        <div className={`${cardCls} space-y-3 text-xs text-zinc-300 leading-relaxed`}>
+          <h3 className="text-sm font-bold text-white">📖 Краткая инструкция по RentSteam</h3>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1">
+              <div className="font-semibold text-white">1. Группы лотов и аккаунты</div>
+              <p className="text-[11px] text-zinc-400">
+                Создайте группу (напр. «CS2 Prime 1ч»), отметьте лоты FunPay, затем добавьте аккаунты по одному или пакетным импортом из `.maFile` / списка `login:pass:secret`.
+              </p>
+            </div>
+            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1">
+              <div className="font-semibold text-white">2. Команды покупателя и +время за отзыв</div>
+              <p className="text-[11px] text-zinc-400">
+                Покупателю доступны: <code className="text-cyan-300">!код</code> (`!код 1`, `!код login`), <code className="text-cyan-300">!время</code>, <code className="text-cyan-300">!аккаунты</code>, <code className="text-cyan-300">!бонус</code>, <code className="text-cyan-300">!правила</code>, <code className="text-cyan-300">!позвать</code>. При отзыве время добавляется само!
+              </p>
+            </div>
+          </div>
         </div>
-        <div className="grid sm:grid-cols-2 gap-3">
-          <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1">
-            <div className="font-semibold text-white">1. Создайте группу лотов</div>
-            <p className="text-[11px] text-zinc-400">
-              Во вкладке «Группы лотов» создайте тариф (например «CS2 Prime 1ч»), укажите время аренды, лимит кодов и отметьте нужные лоты FunPay. Можно также включить авто-скрытие лотов, если свободных аккаунтов 0.
-            </p>
-          </div>
-          <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1">
-            <div className="font-semibold text-white">2. Добавьте Steam-аккаунты и .maFile</div>
-            <p className="text-[11px] text-zinc-400">
-              Загрузите <code className="text-emerald-300">.maFile</code> из Steam Desktop Authenticator (или вставьте <code className="text-emerald-300">shared_secret</code> вручную), укажите пароль и выберите группу лотов.
-            </p>
-          </div>
-          <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1">
-            <div className="font-semibold text-white">3. Команды для покупателя в чате</div>
-            <p className="text-[11px] text-zinc-400">
-              Пока не вышел срок аренды, покупатель пишет: <code className="text-cyan-300">!код</code> (или <code className="text-cyan-300">!код 1</code> / <code className="text-cyan-300">!код логин</code> если арендовано несколько аккаунтов), <code className="text-cyan-300">!время</code>, <code className="text-cyan-300">!аккаунты</code>.
-            </p>
-          </div>
-          <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1">
-            <div className="font-semibold text-white">4. Завершение и возврат в продажу</div>
-            <p className="text-[11px] text-zinc-400">
-              Когда время заканчивается, доступ к кодам закрывается автоматически, а аккаунт переходит в статус «Нужна проверка доступа». Проверьте/смените пароль одной кнопкой «🔓 Вернуть в продажу» — и лот снова активен!
-            </p>
-          </div>
+
+        <div className={`${cardCls} space-y-2`}>
+          <h3 className="text-sm font-semibold text-white">Логи RentSteam ({logs.length})</h3>
+          {logs.length === 0 ? (
+            <div className="text-xs text-zinc-500">Пока пусто</div>
+          ) : (
+            <div className="max-h-96 overflow-y-auto divide-y divide-[#1A1A20]">
+              {logs.map((l, i) => (
+                <div key={i} className="py-1.5 flex gap-2 text-[11px]">
+                  <span className="text-zinc-500 shrink-0">{l.ts}</span>
+                  <span className={l.level === "ERROR" ? "text-rose-400" : l.level === "WARN" ? "text-amber-300" : "text-zinc-300"}>
+                    {l.message}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -994,37 +1333,47 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               </span>
             </h2>
             <p className="text-[11px] text-zinc-400">
-              Аренда Steam-аккаунтов: группы лотов, Steam Guard (.maFile), таймер и возврат в продажу
+              Аренда Steam: группы лотов, .maFile, +время за отзыв, напоминания и возврат в продажу
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => saveConfig({ enabled: !enabled }, !enabled ? "RentSteam запущен" : "RentSteam остановлен")}
-          className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-50 ${
-            enabled ? "bg-[#111114] border border-rose-500/40 text-rose-400" : "bg-white text-[#09090B]"
-          }`}
-        >
-          {enabled ? "⏹ Остановить" : "▶ Запустить"}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => load(false)}
+            className="px-3 py-1.5 rounded-xl bg-[#111114] border border-[#23232A] text-xs text-zinc-300 hover:text-white"
+          >
+            🔄 Обновить
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => saveConfig({ enabled: !enabled }, !enabled ? "RentSteam запущен" : "RentSteam остановлен")}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-50 ${
+              enabled ? "bg-[#111114] border border-rose-500/40 text-rose-400" : "bg-white text-[#09090B]"
+            }`}
+          >
+            {enabled ? "⏹ Остановить" : "▶ Запустить"}
+          </button>
+        </div>
       </div>
 
       {notice && (
         <div className="text-xs px-3 py-2 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] text-zinc-200">{notice}</div>
       )}
 
-      {/* Сводка */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 border border-[#1F1F24] rounded-2xl divide-x divide-[#1F1F24] bg-[#111114] overflow-hidden">
+      {/* Сводка KPI */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 border border-[#1F1F24] rounded-2xl divide-x divide-[#1F1F24] bg-[#111114] overflow-hidden">
         {[
           { label: "Активных аренд", val: activeRentals.length, color: "text-cyan-400" },
-          { label: "Свободно аккаунтов", val: stats.accounts_free || 0, color: "text-[#22C55E]" },
+          { label: "Свободно акк.", val: stats.accounts_free || 0, color: "text-[#22C55E]" },
           { label: "На проверке", val: stats.accounts_check || 0, color: "text-amber-300" },
           { label: "Кодов выдано", val: stats.codes_issued_total || 0, color: "text-violet-400" },
+          { label: "Бонусов за отзыв", val: stats.review_bonuses_total || 0, color: "text-pink-400" },
         ].map((c) => (
-          <div key={c.label} className="px-4 py-3">
-            <div className="text-[11px] text-zinc-400">{c.label}</div>
-            <div className={`text-2xl font-bold mt-1 ${c.color}`}>{c.val}</div>
+          <div key={c.label} className="px-3.5 py-3">
+            <div className="text-[11px] text-zinc-400 truncate">{c.label}</div>
+            <div className={`text-xl font-bold mt-1 ${c.color}`}>{c.val}</div>
           </div>
         ))}
       </div>
@@ -1036,7 +1385,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-medium transition flex items-center gap-1.5 ${
+            className={`px-3 py-2 rounded-xl text-xs font-medium transition flex items-center gap-1.5 ${
               tab === t.id
                 ? "bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30"
                 : "text-zinc-400 hover:text-zinc-200 border border-transparent"
@@ -1061,69 +1410,50 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               <button type="button" onClick={() => setGrpModal(null)} className="text-zinc-400 hover:text-white">✕</button>
             </div>
             <div className="grid sm:grid-cols-2 gap-3">
-              <label className="text-[11px] text-zinc-400 sm:col-span-2">
+              <label className="text-[11px] text-zinc-400">
                 Название группы (напр. CS2 Prime 1ч)
-                <input
-                  value={grpModal.name}
-                  onChange={(e) => setGrpModal({ ...grpModal, name: e.target.value })}
-                  className={`${inputCls} mt-1`}
-                />
+                <input value={grpModal.name} onChange={(e) => setGrpModal({ ...grpModal, name: e.target.value })} className={`${inputCls} mt-1`} />
+              </label>
+              <label className="text-[11px] text-zinc-400">
+                Игра (необязательно, для метки)
+                <input value={grpModal.game_name || ""} onChange={(e) => setGrpModal({ ...grpModal, game_name: e.target.value })} placeholder="CS2 / Dota 2 / Rust" className={`${inputCls} mt-1`} />
               </label>
               <label className="text-[11px] text-zinc-400">
                 Срок аренды (минуты)
-                <input
-                  type="number"
-                  min={1}
-                  value={grpModal.rent_minutes}
-                  onChange={(e) => setGrpModal({ ...grpModal, rent_minutes: Number(e.target.value || 60) })}
-                  className={`${inputCls} mt-1`}
-                />
+                <input type="number" min={1} value={grpModal.rent_minutes} onChange={(e) => setGrpModal({ ...grpModal, rent_minutes: Number(e.target.value || 60) })} className={`${inputCls} mt-1`} />
                 <div className="flex flex-wrap gap-1 mt-1">
                   {[30, 60, 180, 360, 720, 1440].map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setGrpModal({ ...grpModal, rent_minutes: m })}
-                      className="px-1.5 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300"
-                    >
+                    <button key={m} type="button" onClick={() => setGrpModal({ ...grpModal, rent_minutes: m })} className="px-1.5 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300">
                       {m >= 60 ? `${m / 60}ч` : `${m}м`}
                     </button>
                   ))}
                 </div>
               </label>
               <label className="text-[11px] text-zinc-400">
-                Лимит кодов Steam Guard (0 = безлимит)
-                <input
-                  type="number"
-                  min={0}
-                  value={grpModal.max_codes_per_rent}
-                  onChange={(e) => setGrpModal({ ...grpModal, max_codes_per_rent: Number(e.target.value || 0) })}
-                  className={`${inputCls} mt-1`}
-                />
+                Бонус за отзыв (мин: 0=общий, -1=выкл)
+                <input type="number" min={-1} value={grpModal.review_bonus_minutes ?? 0} onChange={(e) => setGrpModal({ ...grpModal, review_bonus_minutes: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
+              </label>
+              <label className="text-[11px] text-zinc-400">
+                Лимит кодов Steam Guard (0 = ∞)
+                <input type="number" min={0} value={grpModal.max_codes_per_rent ?? 0} onChange={(e) => setGrpModal({ ...grpModal, max_codes_per_rent: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
+              </label>
+              <label className="text-[11px] text-zinc-400">
+                Макс. аккаунтов на 1 покупателя (0 = ∞)
+                <input type="number" min={0} value={grpModal.max_active_per_buyer ?? 0} onChange={(e) => setGrpModal({ ...grpModal, max_active_per_buyer: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
               </label>
             </div>
 
             <div className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs">
               <span className="text-zinc-300">Скрывать привязанные лоты на FunPay, когда 0 свободных аккаунтов</span>
-              <Switch
-                checked={Boolean(grpModal.auto_hide_empty)}
-                onChange={(v) => setGrpModal({ ...grpModal, auto_hide_empty: v })}
-              />
+              <Switch checked={Boolean(grpModal.auto_hide_empty)} onChange={(v) => setGrpModal({ ...grpModal, auto_hide_empty: v })} />
             </div>
 
             <div className="space-y-1.5">
               <div className="text-[11px] text-zinc-400">Привязанные лоты FunPay (выбрано: {(grpModal.lot_ids || []).length})</div>
-              <input
-                value={lotSearch}
-                onChange={(e) => setLotSearch(e.target.value)}
-                placeholder="Поиск по вашим лотам..."
-                className={inputCls}
-              />
-              <div className="max-h-40 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+              <input value={lotSearch} onChange={(e) => setLotSearch(e.target.value)} placeholder="Поиск по вашим лотам..." className={inputCls} />
+              <div className="max-h-36 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
                 {availableLots.length === 0 ? (
-                  <div className="text-[11px] text-zinc-500 py-2 text-center">
-                    Лоты ещё не загружены (обновите профиль FunPay или укажите ключевые слова ниже)
-                  </div>
+                  <div className="text-[11px] text-zinc-500 py-2 text-center">Лоты не загружены — используйте ключевые слова ниже</div>
                 ) : (
                   availableLots
                     .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
@@ -1152,39 +1482,24 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             </div>
 
             <label className="text-[11px] text-zinc-400 block">
-              Ключевые слова в названии заказа (через запятую, дополнение к выбранным лотам)
-              <input
-                value={grpModal.lot_keywords}
-                onChange={(e) => setGrpModal({ ...grpModal, lot_keywords: e.target.value })}
-                placeholder="cs2 prime, кс2 аренда"
-                className={`${inputCls} mt-1`}
-              />
+              Ключевые слова в названии заказа (через запятую)
+              <input value={grpModal.lot_keywords} onChange={(e) => setGrpModal({ ...grpModal, lot_keywords: e.target.value })} placeholder="cs2 prime, кс2 аренда" className={`${inputCls} mt-1`} />
             </label>
 
             <label className="text-[11px] text-zinc-400 block">
-              Примечание/правила группы (добавляется при выдаче покупателю)
-              <textarea
-                rows={2}
-                value={grpModal.notes}
-                onChange={(e) => setGrpModal({ ...grpModal, notes: e.target.value })}
-                placeholder="Запрещено использовать читы и менять настройки безопасности."
-                className={`${inputCls} mt-1`}
-              />
+              Правила / памятка для покупателя этой группы
+              <textarea rows={2} value={grpModal.notes} onChange={(e) => setGrpModal({ ...grpModal, notes: e.target.value })} placeholder="Не меняйте настройки безопасности, запрещён софт." className={`${inputCls} mt-1`} />
             </label>
 
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setGrpModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">
-                Отмена
-              </button>
+              <button type="button" onClick={() => setGrpModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
               <button
                 type="button"
                 disabled={busy}
                 onClick={async () => {
                   setBusy(true);
                   try {
-                    const next = grpModal.id
-                      ? await updateRentSteamGroup(grpModal.id, grpModal)
-                      : await createRentSteamGroup(grpModal);
+                    const next = grpModal.id ? await updateRentSteamGroup(grpModal.id, grpModal) : await createRentSteamGroup(grpModal);
                     applyNewState(next, `Группа «${grpModal.name}» сохранена`);
                     setGrpModal(null);
                   } catch (e) {
@@ -1202,92 +1517,55 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
         </div>
       )}
 
-      {/* Модал аккаунта Steam */}
+      {/* Модал одного аккаунта */}
       {accModal && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setAccModal(null)}>
           <div className="w-full max-w-lg bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
-              <div className="text-sm font-bold text-white">
-                {accModal.id ? "Редактировать Steam-аккаунт" : "Добавить Steam-аккаунт"}
-              </div>
+              <div className="text-sm font-bold text-white">{accModal.id ? "Редактировать аккаунт" : "Добавить Steam-аккаунт"}</div>
               <button type="button" onClick={() => setAccModal(null)} className="text-zinc-400 hover:text-white">✕</button>
             </div>
-
             <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
               <div className="text-[11px] text-zinc-300">Загрузить .maFile (подставит логин и shared_secret)</div>
-              <input ref={maFileInputRef} type="file" accept=".maFile,.json,application/json" className="hidden" onChange={handleMaFileUpload} />
-              <button
-                type="button"
-                onClick={() => maFileInputRef.current?.click()}
-                className="px-3 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50"
-              >
+              <input ref={maFileInputRef} type="file" accept=".maFile,.json,application/json" className="hidden" onChange={handleSingleMaFile} />
+              <button type="button" onClick={() => maFileInputRef.current?.click()} className="px-3 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300">
                 📄 Выбрать .maFile
               </button>
             </div>
-
             <div className="grid sm:grid-cols-2 gap-3">
               <label className="text-[11px] text-zinc-400">
                 Группа лотов
-                <select
-                  value={accModal.group_id}
-                  onChange={(e) => setAccModal({ ...accModal, group_id: e.target.value })}
-                  className={`${inputCls} mt-1 [color-scheme:dark]`}
-                >
+                <select value={accModal.group_id} onChange={(e) => setAccModal({ ...accModal, group_id: e.target.value })} className={`${inputCls} mt-1 [color-scheme:dark]`}>
                   <option value="">— Без группы —</option>
-                  {groups.map((g) => (
-                    <option key={g.id} value={g.id}>{g.name}</option>
-                  ))}
+                  {groups.map((g) => (<option key={g.id} value={g.id}>{g.name}</option>))}
                 </select>
               </label>
               <label className="text-[11px] text-zinc-400">
-                Название / метка
-                <input
-                  value={accModal.label}
-                  onChange={(e) => setAccModal({ ...accModal, label: e.target.value })}
-                  placeholder="Напр. CS2 #1"
-                  className={`${inputCls} mt-1`}
-                />
+                Метка аккаунта
+                <input value={accModal.label} onChange={(e) => setAccModal({ ...accModal, label: e.target.value })} placeholder="Напр. CS2 #1" className={`${inputCls} mt-1`} />
               </label>
               <label className="text-[11px] text-zinc-400">
                 Логин Steam
-                <input
-                  value={accModal.login}
-                  onChange={(e) => setAccModal({ ...accModal, login: e.target.value })}
-                  className={`${inputCls} mt-1 font-mono`}
-                />
+                <input value={accModal.login} onChange={(e) => setAccModal({ ...accModal, login: e.target.value })} className={`${inputCls} mt-1 font-mono`} />
               </label>
               <label className="text-[11px] text-zinc-400">
                 Пароль Steam
-                <input
-                  value={accModal.password}
-                  onChange={(e) => setAccModal({ ...accModal, password: e.target.value })}
-                  className={`${inputCls} mt-1 font-mono`}
-                />
+                <input value={accModal.password} onChange={(e) => setAccModal({ ...accModal, password: e.target.value })} className={`${inputCls} mt-1 font-mono`} />
               </label>
               <label className="text-[11px] text-zinc-400 sm:col-span-2">
-                shared_secret (из maFile, для кодов Steam Guard)
-                <input
-                  value={accModal.shared_secret}
-                  onChange={(e) => setAccModal({ ...accModal, shared_secret: e.target.value })}
-                  placeholder="Base64 строка или загрузите .maFile выше"
-                  className={`${inputCls} mt-1 font-mono`}
-                />
+                shared_secret (base64 из maFile)
+                <input value={accModal.shared_secret} onChange={(e) => setAccModal({ ...accModal, shared_secret: e.target.value })} className={`${inputCls} mt-1 font-mono`} />
               </label>
             </div>
-
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setAccModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">
-                Отмена
-              </button>
+              <button type="button" onClick={() => setAccModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
               <button
                 type="button"
                 disabled={busy}
                 onClick={async () => {
                   setBusy(true);
                   try {
-                    const next = accModal.id
-                      ? await updateRentSteamAccount(accModal.id, accModal)
-                      : await createRentSteamAccount(accModal);
+                    const next = accModal.id ? await updateRentSteamAccount(accModal.id, accModal) : await createRentSteamAccount(accModal);
                     applyNewState(next, `Аккаунт ${accModal.login} сохранён`);
                     setAccModal(null);
                   } catch (e) {
@@ -1305,33 +1583,103 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
         </div>
       )}
 
-      {/* Модал возврата в продажу после проверки */}
+      {/* Модал массового импорта */}
+      {bulkModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setBulkModal(null)}>
+          <div className="w-full max-w-xl bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-bold text-white">📥 Массовый импорт аккаунтов Steam</div>
+              <button type="button" onClick={() => setBulkModal(null)} className="text-zinc-400 hover:text-white">✕</button>
+            </div>
+            <label className="text-[11px] text-zinc-400 block">
+              Привязать к группе лотов
+              <select value={bulkModal.group_id} onChange={(e) => setBulkModal({ ...bulkModal, group_id: e.target.value })} className={`${inputCls} mt-1 [color-scheme:dark]`}>
+                <option value="">— Без группы —</option>
+                {groups.map((g) => (<option key={g.id} value={g.id}>{g.name}</option>))}
+              </select>
+            </label>
+            <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-zinc-300">1) Загрузить сразу несколько .maFile файлов</span>
+                <input ref={bulkMaInputRef} type="file" multiple accept=".maFile,.json,application/json" className="hidden" onChange={handleBulkMaFiles} />
+                <button type="button" onClick={() => bulkMaInputRef.current?.click()} className="px-3 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300">
+                  📄 Выбрать .maFile ({(bulkModal.mafiles || []).length})
+                </button>
+              </div>
+              {(bulkModal.mafiles || []).map((mf, i) => (
+                <div key={i} className="grid grid-cols-12 gap-2 items-center text-[11px]">
+                  <span className="col-span-6 text-zinc-200 truncate">{mf.login} ({mf.name})</span>
+                  <input
+                    value={mf.password}
+                    onChange={(e) => {
+                      const next = [...bulkModal.mafiles];
+                      next[i] = { ...mf, password: e.target.value };
+                      setBulkModal({ ...bulkModal, mafiles: next });
+                    }}
+                    placeholder="Пароль для этого аккаунта"
+                    className={`${inputCls} col-span-6`}
+                  />
+                </div>
+              ))}
+            </div>
+            <label className="text-[11px] text-zinc-400 block">
+              2) Или вставьте списком построчно (`login:password` или `login:password:shared_secret`)
+              <textarea
+                rows={4}
+                value={bulkModal.lines_text}
+                onChange={(e) => setBulkModal({ ...bulkModal, lines_text: e.target.value })}
+                placeholder={"acc_one:Pass123!:base64secret=\nacc_two:Pass456!:base64secret2="}
+                className={`${inputCls} mt-1 font-mono`}
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setBulkModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await bulkImportRentSteamAccounts(bulkModal);
+                    applyNewState(
+                      res.state,
+                      `Импортировано: ${res.added}` + (res.errors?.length ? ` • ошибок: ${res.errors.length}` : "")
+                    );
+                    setBulkModal(null);
+                  } catch (e) {
+                    setNotice(formatWorkerError(e, "Ошибка импорта"));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold"
+              >
+                Импортировать
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Модал возврата в продажу */}
       {releaseModal && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setReleaseModal(null)}>
           <div className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3" onClick={(e) => e.stopPropagation()}>
             <div className="text-sm font-bold text-white">🔓 Вернуть {releaseModal.account.login} в продажу</div>
-            <p className="text-xs text-zinc-400">
-              После проверки доступа при необходимости задайте новый пароль перед возвратом аккаунта в свободные.
-            </p>
+            <p className="text-xs text-zinc-400">Укажите новый пароль после проверки доступа (или сгенерируйте случайный).</p>
             <input
               value={releaseModal.newPassword}
               disabled={releaseModal.generatePassword}
               onChange={(e) => setReleaseModal({ ...releaseModal, newPassword: e.target.value })}
-              placeholder="Новый пароль (или оставьте пустым)"
+              placeholder="Новый пароль (необязательно)"
               className={inputCls}
             />
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={releaseModal.generatePassword}
-                onChange={(e) => setReleaseModal({ ...releaseModal, generatePassword: e.target.checked })}
-              />
-              Сгенерировать случайный новый пароль в базе
+              <input type="checkbox" checked={releaseModal.generatePassword} onChange={(e) => setReleaseModal({ ...releaseModal, generatePassword: e.target.checked })} />
+              Сгенерировать случайный пароль в базе
             </label>
             <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setReleaseModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">
-                Отмена
-              </button>
+              <button type="button" onClick={() => setReleaseModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
               <button
                 type="button"
                 disabled={busy}
@@ -1375,45 +1723,28 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 }}
                 className={`${inputCls} mt-1 [color-scheme:dark]`}
               >
-                {groups.map((g) => (
-                  <option key={g.id} value={g.id}>{g.name} (свободно: {g.stats?.free || 0})</option>
-                ))}
+                {groups.map((g) => (<option key={g.id} value={g.id}>{g.name} (свободно: {g.stats?.free || 0})</option>))}
               </select>
             </label>
             <div className="grid grid-cols-2 gap-2">
-              <label className="text-[11px] text-zinc-400">
-                Ник покупателя
-                <input value={manualForm.buyer} onChange={(e) => setManualForm({ ...manualForm, buyer: e.target.value })} className={`${inputCls} mt-1`} />
-              </label>
-              <label className="text-[11px] text-zinc-400">
-                chat_id FunPay
-                <input value={manualForm.chat_id} onChange={(e) => setManualForm({ ...manualForm, chat_id: e.target.value })} className={`${inputCls} mt-1`} />
-              </label>
-              <label className="text-[11px] text-zinc-400">
-                ID заказа (необяз.)
-                <input value={manualForm.order_id} onChange={(e) => setManualForm({ ...manualForm, order_id: e.target.value })} className={`${inputCls} mt-1`} />
-              </label>
-              <label className="text-[11px] text-zinc-400">
-                Срок (мин.)
-                <input type="number" min={1} value={manualForm.minutes} onChange={(e) => setManualForm({ ...manualForm, minutes: Number(e.target.value || 60) })} className={`${inputCls} mt-1`} />
-              </label>
+              <label className="text-[11px] text-zinc-400">Ник покупателя<input value={manualForm.buyer} onChange={(e) => setManualForm({ ...manualForm, buyer: e.target.value })} className={`${inputCls} mt-1`} /></label>
+              <label className="text-[11px] text-zinc-400">chat_id FunPay<input value={manualForm.chat_id} onChange={(e) => setManualForm({ ...manualForm, chat_id: e.target.value })} className={`${inputCls} mt-1`} /></label>
+              <label className="text-[11px] text-zinc-400">ID заказа<input value={manualForm.order_id} onChange={(e) => setManualForm({ ...manualForm, order_id: e.target.value })} className={`${inputCls} mt-1`} /></label>
+              <label className="text-[11px] text-zinc-400">Срок (мин.)<input type="number" min={1} value={manualForm.minutes} onChange={(e) => setManualForm({ ...manualForm, minutes: Number(e.target.value || 60) })} className={`${inputCls} mt-1`} /></label>
             </div>
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
               <input type="checkbox" checked={manualForm.notify_chat} onChange={(e) => setManualForm({ ...manualForm, notify_chat: e.target.checked })} />
-              Отправить логин/пароль и инструкцию в чат покупателю
+              Отправить логин/пароль и инструкцию в чат
             </label>
             <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setManualModal(false)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">
-                Отмена
-              </button>
+              <button type="button" onClick={() => setManualModal(false)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
               <button
                 type="button"
                 disabled={busy || !manualForm.group_id}
                 onClick={async () => {
                   setBusy(true);
                   try {
-                    const next = await issueManualRentSteam(manualForm);
-                    applyNewState(next, "Аренда выдана");
+                    applyNewState(await issueManualRentSteam(manualForm), "Аренда выдана");
                     setManualModal(false);
                   } catch (e) {
                     setNotice(formatWorkerError(e, "Не удалось выдать аренду"));

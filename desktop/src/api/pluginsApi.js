@@ -243,3 +243,28 @@ export async function simulateRentSteamCommand(text, chatId = "", buyer = "По�
   const { data } = await getClient().post("/api/rentsteam/simulate", { text, chat_id: String(chatId || ""), buyer });
   return data;
 }
+
+export async function resetRentSteamTemplates() {
+  const { data } = await getClient().post("/api/rentsteam/config/reset-templates");
+  return data;
+}
+
+export async function bulkImportRentSteamAccounts(payload) {
+  const { data } = await getClient().post("/api/rentsteam/accounts/bulk", payload);
+  return data;
+}
+
+export async function grantRentSteamReviewBonus(rentalId, payload = {}) {
+  const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/grant-bonus`, payload);
+  return data;
+}
+
+export async function addRentSteamBlacklist(payload) {
+  const { data } = await getClient().post("/api/rentsteam/blacklist", payload);
+  return data;
+}
+
+export async function removeRentSteamBlacklist(entryId) {
+  const { data } = await getClient().delete(`/api/rentsteam/blacklist/${encodeURIComponent(entryId)}`);
+  return data;
+}

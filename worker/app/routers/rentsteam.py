@@ -30,12 +30,33 @@ class ConfigPatchReq(BaseModel):
 
 class GroupReq(BaseModel):
     name: str = ""
+    game_name: str = ""
     rent_minutes: int = 60
+    review_bonus_minutes: int = 0
     max_codes_per_rent: int = 0
+    max_active_per_buyer: int = 0
     lot_ids: list[Any] = []
     lot_keywords: str = ""
     auto_hide_empty: bool = False
     notes: str = ""
+
+
+class BulkAccountsReq(BaseModel):
+    group_id: str = ""
+    lines_text: str = ""
+    mafiles: list[dict[str, Any]] = []
+
+
+class GrantBonusReq(BaseModel):
+    add_minutes: int | None = None
+    rating: int = 5
+    notify_chat: bool = True
+
+
+class BlacklistReq(BaseModel):
+    buyer: str = ""
+    chat_id: str = ""
+    reason: str = ""
 
 
 class AccountReq(BaseModel):
@@ -101,6 +122,11 @@ async def rentsteam_update_config(req: ConfigPatchReq, request: Request) -> dict
     return p.update_config(req.patch)
 
 
+@router.post("/config/reset-templates")
+async def rentsteam_reset_templates(request: Request) -> dict[str, Any]:
+    return _get_plugin(request).reset_templates()
+
+
 @router.post("/groups")
 async def rentsteam_create_group(req: GroupReq, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
@@ -147,6 +173,20 @@ async def rentsteam_create_account(req: AccountReq, request: Request) -> dict[st
     try:
         p.create_account(req.model_dump())
         return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/accounts/bulk")
+async def rentsteam_bulk_accounts(req: BulkAccountsReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        res = p.bulk_import_accounts(
+            group_id=req.group_id,
+            lines_text=req.lines_text,
+            mafiles=req.mafiles,
+        )
+        return {**res, "state": p.get_state()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -251,6 +291,39 @@ async def rentsteam_send_rental_code(rental_id: str, request: Request) -> dict[s
         return {**res, "state": p.get_state()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rentals/{rental_id}/grant-bonus")
+async def rentsteam_grant_bonus(
+    rental_id: str, req: GrantBonusReq, request: Request
+) -> dict[str, Any]:
+    p = _get_plugin(request)
+    res = await p.grant_review_bonus(
+        rental_id=rental_id,
+        add_minutes=req.add_minutes,
+        rating=req.rating,
+        notify_chat=req.notify_chat,
+    )
+    if res is None:
+        raise HTTPException(status_code=400, detail="Не удалось начислить бонус (проверьте минуты и статус аренды)")
+    return p.get_state()
+
+
+@router.post("/blacklist")
+async def rentsteam_add_blacklist(req: BlacklistReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        p.add_blacklist_entry(buyer=req.buyer, chat_id=req.chat_id, reason=req.reason)
+        return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/blacklist/{entry_id}")
+async def rentsteam_delete_blacklist(entry_id: str, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    p.remove_blacklist_entry(entry_id)
+    return p.get_state()
 
 
 @router.post("/simulate")

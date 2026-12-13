@@ -56,7 +56,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.56"
+WORKER_VERSION = "1.0.57"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -279,6 +279,21 @@ async def _process_cardinal_features(
         m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
         uname = m_user.group(1) if m_user else sender_name
         await sio.emit("order_confirmed", {"order_id": oid, "buyer": uname, "chat_id": cid})
+        try:
+            await plugin_manager.dispatch_event({
+                "type": "order_confirmed",
+                "order_id": oid,
+                "buyer": uname,
+                "chat_id": cid,
+                "account": {
+                    "id": acc.id,
+                    "username": acc.funpay_username,
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent,
+                },
+            })
+        except Exception:
+            pass
         if not cfg.get("confirm_enabled"):
             if oid:
                 state_map["confirmed_orders"] = list(confirmed_set | {oid})[-500:]
@@ -342,36 +357,36 @@ async def _process_cardinal_features(
         rcfg = (reviews_cfg.get(str(stars)) or reviews_cfg.get(stars) or {}) if isinstance(reviews_cfg, dict) else {}
         cardinal_will_reply = bool(rcfg.get("enabled") and str(rcfg.get("text") or "").strip())
 
-        # Событие для плагинов (AutoResponder и др.) отправляем ТОЛЬКО если Cardinal
-        # не отвечает сам — иначе на один отзыв ушло бы два ответа.
-        if not cardinal_will_reply:
-            try:
-                await plugin_manager.dispatch_event({
-                    "type": "new_review",
-                    "review": {
-                        "chat_id": cid,
-                        "chat_name": chat_name or uname,
-                        "rating": int(stars),
-                        "text": str(msg_text or ""),
-                        "buyer_name": uname,
-                        "order_id": oid,
-                        "order_title": order_title,
-                        "order_params": str(order_info.get("order_params") or ""),
-                        "order_desc_and_params": str(order_info.get("order_desc_and_params") or ""),
-                        "order_desc_or_params": str(order_info.get("order_desc_or_params") or ""),
-                        "game": str(order_info.get("game") or ""),
-                        "category": str(order_info.get("category") or ""),
-                        "category_fullname": str(order_info.get("category_fullname") or ""),
-                    },
-                    "account": {
-                        "id": acc.id,
-                        "username": acc.funpay_username,
-                        "golden_key": acc.golden_key,
-                        "user_agent": acc.user_agent,
-                    },
-                })
-            except Exception as _pg_exc:
-                logger.debug("Review dispatch skipped: %s", _pg_exc)
+        # Событие отправляем всегда, но с флагом cardinal_replied — чтобы AutoResponder
+        # не дублировал ответ Cardinal, а RentSteam и другие плагины могли начислить бонус за отзыв.
+        try:
+            await plugin_manager.dispatch_event({
+                "type": "new_review",
+                "cardinal_replied": cardinal_will_reply,
+                "review": {
+                    "chat_id": cid,
+                    "chat_name": chat_name or uname,
+                    "rating": int(stars),
+                    "text": str(msg_text or ""),
+                    "buyer_name": uname,
+                    "order_id": oid,
+                    "order_title": order_title,
+                    "order_params": str(order_info.get("order_params") or ""),
+                    "order_desc_and_params": str(order_info.get("order_desc_and_params") or ""),
+                    "order_desc_or_params": str(order_info.get("order_desc_or_params") or ""),
+                    "game": str(order_info.get("game") or ""),
+                    "category": str(order_info.get("category") or ""),
+                    "category_fullname": str(order_info.get("category_fullname") or ""),
+                },
+                "account": {
+                    "id": acc.id,
+                    "username": acc.funpay_username,
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent,
+                },
+            })
+        except Exception as _pg_exc:
+            logger.debug("Review dispatch skipped: %s", _pg_exc)
 
         if cardinal_will_reply:
             ctx = build_template_context(

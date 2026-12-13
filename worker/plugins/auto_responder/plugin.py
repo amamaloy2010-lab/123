@@ -543,6 +543,8 @@ class AutoResponderPlugin(BasePlugin):
     # --------------------------------------------------------------- reviews
     async def _handle_review(self, data: dict[str, Any]) -> None:
         """Ответ на отзыв. Ожидает поля: chat_id, rating (1-5), text, buyer_name, order_id."""
+        if data.get("cardinal_replied"):
+            return
         if not self.config.get("reviews_enabled"):
             return
         rev = data.get("review") or data.get("chat") or {}
