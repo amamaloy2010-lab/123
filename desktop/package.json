@@ -1,7 +1,18 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.43",
+  "version": "1.0.44",
   "releases": [
+    {
+      "version": "1.0.44",
+      "channel": "Stable",
+      "date": "2026-12-13T02:10:00Z",
+      "title": "Desktop и Worker 1.0.44",
+      "heading": "Разделение Target и FunPay в Финансах",
+      "changelog": [
+        "Площадки переименованы в FunPay, Starvell и Playerok",
+        "Во вкладке Target — общая статистика по всем площадкам, во вкладке аккаунта FunPay — топ товаров и профиль аккаунта"
+      ]
+    },
     {
       "version": "1.0.43",
       "channel": "Stable",

@@ -71,6 +71,18 @@ async def compute_stats_summary(db: AsyncSession, period: str = "week") -> dict:
         )[:10]
     ]
 
+    prod_map: dict[str, dict[str, float | int]] = defaultdict(lambda: {"count": 0, "revenue": 0.0})
+    for r in cur_rows:
+        if _op_status(r.status) != "completed":
+            continue
+        t = (r.description or "Без названия").strip()[:80]
+        prod_map[t]["count"] = int(prod_map[t]["count"]) + 1
+        prod_map[t]["revenue"] = round(float(prod_map[t]["revenue"]) + float(r.price or 0.0), 2)
+    top_products = [
+        {"title": t, "count": v["count"], "revenue": v["revenue"]}
+        for t, v in sorted(prod_map.items(), key=lambda x: (x[1]["revenue"], x[1]["count"]), reverse=True)[:6]
+    ]
+
     return {
         "period": period,
         "total_orders": total_orders,
@@ -83,9 +95,9 @@ async def compute_stats_summary(db: AsyncSession, period: str = "week") -> dict:
 
 FINANCE_PERIODS = {"day": 1, "week": 7, "month": 30, "all": None}
 PLATFORM_LABELS = [
-    ("funpay", "Площадка A"),
-    ("platform_b", "Площадка B"),
-    ("platform_c", "Площадка C"),
+    ("funpay", "FunPay"),
+    ("starvell", "Starvell"),
+    ("playerok", "Playerok"),
 ]
 
 
@@ -231,7 +243,7 @@ async def get_finance_overview(
             "title": (r.description or "").strip()[:120],
             "buyer": r.buyer,
             "platform": "funpay",
-            "platform_label": "Площадка A",
+            "platform_label": "FunPay",
             "amount": round(float(r.price or 0.0), 2),
             "currency": "RUB",
             "status": _op_status(r.status),
@@ -239,6 +251,18 @@ async def get_finance_overview(
             "date": _aware(r.updated_at).isoformat(),
         }
         for r in ops
+    ]
+
+    prod_map: dict[str, dict[str, float | int]] = defaultdict(lambda: {"count": 0, "revenue": 0.0})
+    for r in cur_rows:
+        if _op_status(r.status) != "completed":
+            continue
+        t = (r.description or "Без названия").strip()[:80]
+        prod_map[t]["count"] = int(prod_map[t]["count"]) + 1
+        prod_map[t]["revenue"] = round(float(prod_map[t]["revenue"]) + float(r.price or 0.0), 2)
+    top_products = [
+        {"title": t, "count": v["count"], "revenue": v["revenue"]}
+        for t, v in sorted(prod_map.items(), key=lambda x: (x[1]["revenue"], x[1]["count"]), reverse=True)[:6]
     ]
 
     return {
@@ -254,6 +278,7 @@ async def get_finance_overview(
         },
         "chart": list(day_map.values()),
         "platforms": platforms,
+        "top_products": top_products,
         "operations": operations,
         "generated_at": now.isoformat(),
     }

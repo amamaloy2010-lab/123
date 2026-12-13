@@ -23,9 +23,9 @@ const PERIODS = [
   ["all", "Всё время"],
 ];
 const PLATFORM_COLORS = {
-  funpay: { from: "#3b82f6", to: "#22d3ee", solid: "#38bdf8", letter: "A" },
-  platform_b: { from: "#7c3aed", to: "#a855f7", solid: "#a855f7", letter: "B" },
-  platform_c: { from: "#db2777", to: "#ec4899", solid: "#ec4899", letter: "C" },
+  funpay: { from: "#3b82f6", to: "#22d3ee", solid: "#38bdf8", letter: "F" },
+  starvell: { from: "#7c3aed", to: "#a855f7", solid: "#a855f7", letter: "S" },
+  playerok: { from: "#db2777", to: "#ec4899", solid: "#ec4899", letter: "P" },
 };
 const STATUS_META = {
   completed: { label: "Завершено", cls: "bg-emerald-500/10 text-emerald-300 border-emerald-500/30", icon: "✓" },
@@ -222,8 +222,9 @@ function Donut({ platforms, total }) {
 }
 
 /* ---------------- page ---------------- */
-export default function FinancialsPage({ onNavigate }) {
-  const { orders, profile } = usePulse();
+export default function FinancialsPage({ workspaceMode = "target", onOpenAccountMode, onNavigate }) {
+  const { orders, profile, lotsData } = usePulse();
+  const isAccountMode = workspaceMode === "funpay";
   const [period, setPeriod] = useState("week");
   const [range, setRange] = useState({ start: "", end: "" });
   const [calOpen, setCalOpen] = useState(false);
@@ -331,21 +332,36 @@ export default function FinancialsPage({ onNavigate }) {
   };
 
   const quickActions = [
-    ["💳", "Вывести средства", "Площадка A • раздел баланса", () => openExternal("https://funpay.com/account/balance")],
-    ["＋", "Пополнить баланс", "Площадка A • пополнение", () => openExternal("https://funpay.com/account/balance")],
+    ["💳", "Вывести средства", "FunPay • раздел баланса", () => openExternal("https://funpay.com/account/balance")],
+    ["＋", "Пополнить баланс", "FunPay • пополнение", () => openExternal("https://funpay.com/account/balance")],
     ["🕘", "История выплат", "Операции и выводы", () => onNavigate?.("operations")],
     ["📊", "Отчёт по доходу", "Скачать CSV за период", exportCsv],
   ];
+
+  const topProducts = data?.top_products || [];
+  const maxTopRev = Math.max(...topProducts.map((t) => Number(t.revenue || 0)), 1);
 
   return (
     <div className="space-y-4 max-w-[1680px] mx-auto">
       {/* ---------- Header ---------- */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3.5">
-          <div className="w-12 h-12 rounded-2xl ft-logo-tile flex items-center justify-center text-xl">👛</div>
+          <div className="w-12 h-12 rounded-2xl ft-logo-tile flex items-center justify-center text-xl">
+            {isAccountMode && profile?.avatar_url ? (
+              <img src={profile.avatar_url} alt="" className="w-full h-full rounded-2xl object-cover" />
+            ) : (
+              "👛"
+            )}
+          </div>
           <div>
-            <h1 className="text-2xl font-bold text-white leading-tight">Финансы</h1>
-            <p className="text-xs text-zinc-400">Баланс, выручка и аналитика по всем подключённым площадкам</p>
+            <h1 className="text-2xl font-bold text-white leading-tight">
+              {isAccountMode ? `Финансы • ${profile?.funpay_username || "FunPay"}` : "Финансы • Target"}
+            </h1>
+            <p className="text-xs text-zinc-400">
+              {isAccountMode
+                ? "Баланс, выручка и аналитика выбранного аккаунта FunPay"
+                : "Общий баланс, выручка и аналитика по всем подключённым площадкам"}
+            </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -451,7 +467,14 @@ export default function FinancialsPage({ onNavigate }) {
 
       {/* ---------- Stat cards ---------- */}
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-        <StatCard icon="👛" label="Общий баланс" value={money(balanceTotal)} delta={null} loading={loading && !data} hint="Сумма по подключённым аккаунтам" />
+        <StatCard
+          icon="👛"
+          label={isAccountMode ? "Баланс аккаунта" : "Общий баланс"}
+          value={money(balanceTotal)}
+          delta={null}
+          loading={loading && !data}
+          hint={isAccountMode ? `FunPay • ${profile?.funpay_username || "не привязан"}` : "Сумма по подключённым аккаунтам"}
+        />
         <StatCard
           icon="🪙"
           label={`Выручка (${periodLabel})`}
@@ -487,7 +510,8 @@ export default function FinancialsPage({ onNavigate }) {
 
         <div className={`${card} p-5 min-w-0`}>
           <div className="text-sm font-semibold text-white flex items-center gap-2 mb-4">
-            <span className="text-pink-300">◔</span> Выручка по площадкам
+            <span className="text-pink-300">{isAccountMode ? "🏆" : "◔"}</span>{" "}
+            {isAccountMode ? "Топ товаров аккаунта" : "Выручка по площадкам"}
           </div>
           {loading && !data ? (
             <div className="flex items-center gap-5">
@@ -498,6 +522,36 @@ export default function FinancialsPage({ onNavigate }) {
                 <Skel className="h-4" />
               </div>
             </div>
+          ) : isAccountMode ? (
+            topProducts.length === 0 ? (
+              <div className="h-[168px] flex items-center justify-center text-xs text-zinc-500">
+                Нет завершённых продаж за выбранный период
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {topProducts.map((tp) => {
+                  const pct = Math.max(4, Math.round((Number(tp.revenue || 0) / maxTopRev) * 100));
+                  return (
+                    <div key={tp.title} className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="text-zinc-200 truncate" title={tp.title}>
+                          {tp.title}
+                        </span>
+                        <span className="shrink-0 text-white font-semibold tabular-nums">
+                          {money(tp.revenue)} <span className="text-zinc-500 font-normal">({tp.count} шт.)</span>
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-violet-500"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
           ) : (
             <div className="flex items-center gap-5 flex-wrap 2xl:flex-nowrap">
               <Donut platforms={platforms} total={totalPlatformRevenue} />
@@ -507,7 +561,7 @@ export default function FinancialsPage({ onNavigate }) {
                   return (
                     <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
                       <span className="flex items-center gap-2 min-w-0">
-                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: PLATFORM_COLORS[p.id].solid, boxShadow: `0 0 8px ${PLATFORM_COLORS[p.id].solid}` }} />
+                        <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: PLATFORM_COLORS[p.id]?.solid, boxShadow: `0 0 8px ${PLATFORM_COLORS[p.id]?.solid}` }} />
                         <span className={`truncate ${p.connected ? "text-zinc-200" : "text-zinc-500"}`}>{p.label}</span>
                       </span>
                       <span className="text-zinc-400 tabular-nums w-12 text-right">{p.connected ? `${pct}%` : "—"}</span>
@@ -524,6 +578,46 @@ export default function FinancialsPage({ onNavigate }) {
       </div>
 
       {/* ---------- Accounts ---------- */}
+      {isAccountMode ? (
+        <div className={`${card} p-5 flex flex-wrap items-center justify-between gap-4`}>
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div
+              className="w-11 h-11 rounded-xl flex items-center justify-center text-white font-bold shrink-0"
+              style={{ background: `linear-gradient(135deg, ${PLATFORM_COLORS.funpay.from}, ${PLATFORM_COLORS.funpay.to})` }}
+            >
+              F
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-white truncate">
+                {profile?.funpay_username || "Аккаунт FunPay"}
+              </div>
+              <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-2">
+                <span className={profile?.is_active ? "text-emerald-300" : "text-amber-300"}>
+                  ● {profile?.is_active ? "Активен" : "Нет связи"}
+                </span>
+                <span>• Лотов активно: {lotsData?.active_lots_count ?? profile?.active_lots_count ?? 0}</span>
+                {profile?.rating ? <span>• Рейтинг: {profile.rating}</span> : null}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate?.("lots")}
+              className="px-3 py-1.5 rounded-xl border border-white/10 bg-white/5 text-[11px] text-zinc-200 hover:text-white hover:border-cyan-400/50"
+            >
+              📦 Лоты аккаунта
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate?.("accounts")}
+              className="px-3 py-1.5 rounded-xl border border-white/10 bg-white/5 text-[11px] text-zinc-200 hover:text-white hover:border-violet-400/50"
+            >
+              ⚙ Профиль аккаунта
+            </button>
+          </div>
+        </div>
+      ) : (
       <div className={`${card} p-5`}>
         <div className="flex items-center justify-between gap-2 mb-4">
           <div className="text-sm font-semibold text-white flex items-center gap-2">
@@ -544,13 +638,14 @@ export default function FinancialsPage({ onNavigate }) {
             ) : (
               <div
                 key={p.id}
-                className={`rounded-xl border border-white/[0.07] bg-black/20 px-4 py-3 flex items-center gap-3 hover:border-white/15 ${p.connected ? "" : "opacity-60"}`}
+                onClick={p.id === "funpay" && p.connected ? () => onOpenAccountMode?.() : undefined}
+                className={`rounded-xl border border-white/[0.07] bg-black/20 px-4 py-3 flex items-center gap-3 hover:border-white/15 ${p.connected ? "cursor-pointer" : "opacity-60"}`}
               >
                 <div
                   className="w-10 h-10 rounded-xl flex items-center justify-center text-white font-bold shrink-0"
-                  style={{ background: `linear-gradient(135deg, ${PLATFORM_COLORS[p.id].from}, ${PLATFORM_COLORS[p.id].to})`, boxShadow: `0 0 16px -4px ${PLATFORM_COLORS[p.id].solid}` }}
+                  style={{ background: `linear-gradient(135deg, ${PLATFORM_COLORS[p.id]?.from}, ${PLATFORM_COLORS[p.id]?.to})`, boxShadow: `0 0 16px -4px ${PLATFORM_COLORS[p.id]?.solid}` }}
                 >
-                  {PLATFORM_COLORS[p.id].letter}
+                  {PLATFORM_COLORS[p.id]?.letter}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="text-sm font-semibold text-white truncate">{p.label}</div>
@@ -578,6 +673,7 @@ export default function FinancialsPage({ onNavigate }) {
           )}
         </div>
       </div>
+      )}
 
       {/* ---------- Operations + Quick actions ---------- */}
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)] gap-3">
