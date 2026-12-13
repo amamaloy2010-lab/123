@@ -34,6 +34,11 @@ class TestReq(BaseModel):
     rating: int = 5
 
 
+class SimulateReq(BaseModel):
+    text: str
+    buyer_name: str = "Покупатель"
+
+
 @router.get("/state")
 async def autoresponder_state(request: Request) -> dict[str, Any]:
     return _get_plugin(request).get_state()
@@ -49,6 +54,12 @@ async def autoresponder_update_config(req: ConfigPatchReq, request: Request) -> 
         else:
             await mgr.stop_plugin("AutoResponder")
     return p.update_config(req.patch)
+
+
+@router.post("/simulate")
+async def autoresponder_simulate(req: SimulateReq, request: Request) -> dict[str, Any]:
+    """Проверить без отправки в чат, какое правило AutoResponder сработает на текст."""
+    return _get_plugin(request).simulate_message(req.text, buyer_name=req.buyer_name)
 
 
 @router.post("/test")

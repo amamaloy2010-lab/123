@@ -48,7 +48,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.44"
+WORKER_VERSION = "1.0.46"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -723,6 +723,13 @@ async def orders_sync_loop() -> None:
                     is_initial_seed = acc.id not in seeded_accounts
                     for o in orders:
                         oid = o["order_id"]
+                        order_dt = datetime.now(timezone.utc)
+                        if o.get("date_iso"):
+                            try:
+                                parsed_dt = datetime.fromisoformat(o["date_iso"])
+                                order_dt = parsed_dt if parsed_dt.tzinfo else parsed_dt.replace(tzinfo=timezone.utc)
+                            except Exception:
+                                pass
                         res = await db.execute(
                             select(OrderRecord).where(OrderRecord.order_id == oid)
                         )
@@ -736,10 +743,17 @@ async def orders_sync_loop() -> None:
                                 buyer_chat_id=o["buyer_chat_id"],
                                 status=o["status"],
                                 delivered=is_initial_seed or ("PAID" not in o["status"].upper()),
-                                updated_at=datetime.now(timezone.utc),
+                                updated_at=order_dt,
                             )
                             db.add(rec)
                             await db.commit()
+                        else:
+                            rec_dt = rec.updated_at if rec.updated_at.tzinfo else rec.updated_at.replace(tzinfo=timezone.utc)
+                            need_fix_dt = bool(o.get("date_iso")) and abs((rec_dt - order_dt).total_seconds()) > 60
+                            if rec.status != o["status"] or need_fix_dt:
+                                rec.status = o["status"]
+                                rec.updated_at = order_dt
+                                await db.commit()
                             if not is_initial_seed:
                                 await sio.emit("new_order", o)
                                 await sio.emit("stats_update", await compute_stats_summary(db, "week"))

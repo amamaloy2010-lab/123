@@ -23,6 +23,7 @@ DATA_DIR = Path(
 )
 SEED_DIR = Path(__file__).resolve().parent / "data"
 CONFIG_PATH = DATA_DIR / "config.json"
+STATE_PATH = DATA_DIR / "state.json"
 LOGS_PATH = DATA_DIR / "logs.json"
 SEED_CONFIG_PATH = SEED_DIR / "config.json"
 
@@ -46,7 +47,7 @@ DEFAULT_CONFIG = {
     "enabled": False,
     "user_stopped": False,
     # --- Приветствия ---
-    "greeting_enabled": True,
+    "greeting_enabled": False,
     "greeting_delay_sec": 2,
     "greeting_only_new": True,
     "greeting_cooldown_days": 0,
@@ -58,10 +59,10 @@ DEFAULT_CONFIG = {
     # --- Команды ---
     "commands_enabled": True,
     "command_prefix": "!",
-    # [{"id","command","aliases":[...],"reply","enabled"}]
+    # [{"id","command","aliases":[...],"reply","description","cooldown_sec","enabled"}]
     "command_rules": [],
     # --- Отзывы ---
-    "reviews_enabled": True,
+    "reviews_enabled": False,
     "review_delay_sec": 5,
     "review_skip_empty": True,
     "review_templates": {
@@ -72,7 +73,7 @@ DEFAULT_CONFIG = {
         "5": DEFAULT_TEMPLATES["review_5"],
     },
     # --- Общее ---
-    "templates_version": 1,
+    "templates_version": 2,
     "legacy_migrated": False,
 }
 
@@ -135,6 +136,29 @@ class AutoResponderPlugin(BasePlugin):
         self.config = cfg
         logs = self._read_json(LOGS_PATH, [])
         self.logs = logs if isinstance(logs, list) else []
+        state = self._read_json(STATE_PATH, {})
+        if isinstance(state, dict):
+            g = state.get("greeted") or {}
+            if isinstance(g, dict):
+                self._greeted = {str(k): float(v) for k, v in g.items() if isinstance(v, (int, float))}
+            rev = state.get("reviewed") or []
+            if isinstance(rev, list):
+                self._reviewed = {str(x) for x in rev if x}
+            st = state.get("stats") or {}
+            if isinstance(st, dict):
+                for k in self._stats:
+                    self._stats[k] = int(st.get(k) or 0)
+
+    def _save_state(self) -> None:
+        greet_items = sorted(self._greeted.items(), key=lambda x: x[1], reverse=True)[:2000]
+        self._greeted = dict(greet_items)
+        rev_list = list(self._reviewed)[-1000:]
+        self._reviewed = set(rev_list)
+        self._save_json(STATE_PATH, {
+            "greeted": self._greeted,
+            "reviewed": rev_list,
+            "stats": self._stats,
+        })
 
     def _add_log(self, message: str, level: str = "INFO") -> None:
         self.logs.insert(0, {
@@ -144,6 +168,16 @@ class AutoResponderPlugin(BasePlugin):
         })
         self.logs = self.logs[:200]
         self._save_json(LOGS_PATH, self.logs)
+        try:
+            from app.sockets import emit_log  # noqa: PLC0415
+
+            loop = asyncio.get_running_loop()
+            lvl = "error" if level.upper() == "ERROR" else ("warn" if level.upper() == "WARN" else "info")
+            loop.create_task(
+                emit_log(lvl, message, plugin="AutoResponder", category="plugins", dedupe_sec=2.0)
+            )
+        except Exception:
+            pass
 
     # --------------------------------------------------------------- lifecycle
     async def on_start(self) -> None:
@@ -249,20 +283,46 @@ class AutoResponderPlugin(BasePlugin):
         return self.get_state()
 
     # -------------------------------------------------------------- helpers
-    async def _send_fp_chat(self, chat_id: int | str, text: str) -> None:
+    async def _get_fp_auth(self) -> tuple[str, str]:
+        gk = str(self._account_auth.get("golden_key") or "").strip()
+        ua = str(self._account_auth.get("user_agent") or "").strip()
+        if gk:
+            return gk, ua
+        try:
+            from sqlalchemy import select  # noqa: PLC0415
+            from app.database import async_session_factory  # noqa: PLC0415
+            from app.models import FunPayAccount  # noqa: PLC0415
+
+            async with async_session_factory() as db:
+                acc = (
+                    await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+                ).scalar_one_or_none()
+            if acc and acc.golden_key:
+                self._account_auth = {
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent or "",
+                    "username": acc.funpay_username or "",
+                }
+                return acc.golden_key, acc.user_agent or ""
+        except Exception:
+            pass
+        return "", ""
+
+    async def _send_fp_chat(self, chat_id: int | str, text: str) -> bool:
         if not chat_id or not text:
-            return
-        gk = self._account_auth.get("golden_key")
-        ua = self._account_auth.get("user_agent", "")
+            return False
+        gk, ua = await self._get_fp_auth()
         if not gk:
             self._add_log("Нет авторизации FunPay — ответ не отправлен", "WARN")
-            return
+            return False
         try:
             from app.routers.chats import _send_chat_message_sync  # noqa: PLC0415
 
             await asyncio.to_thread(_send_chat_message_sync, gk, ua, int(chat_id), text)
+            return True
         except Exception as exc:
             self._add_log(f"Ошибка отправки в чат #{chat_id}: {exc}", "ERROR")
+            return False
 
     @staticmethod
     def _render(template: str, ctx: dict[str, Any]) -> str:
@@ -282,6 +342,7 @@ class AutoResponderPlugin(BasePlugin):
             "date": now.strftime("%d.%m.%Y"),
             "rating": "",
             "review_text": "",
+            "args": "",
         }
         base.update({k: v for k, v in extra.items() if v is not None})
         return base
@@ -330,8 +391,8 @@ class AutoResponderPlugin(BasePlugin):
         etype = data.get("type")
         if etype == "new_message":
             await self._handle_message(data)
-        # Ответы на отзывы настраиваются в аккаунте FunPay (Cardinal),
-        # поэтому плагин на событие new_review не реагирует.
+        elif etype in ("review", "new_review"):
+            await self._handle_review(data)
 
     async def _handle_message(self, data: dict[str, Any]) -> None:
         ch = data.get("chat") or {}
@@ -362,36 +423,52 @@ class AutoResponderPlugin(BasePlugin):
         if self.config.get("greeting_enabled") and not cardinal_handles_greeting:
             await self._maybe_greet(cid, text, ctx)
 
+    @staticmethod
+    def _match_command(text: str, prefix: str, rule: dict[str, Any]) -> tuple[bool, str]:
+        """Сопоставляет команду с префиксом (допуская пробел после префикса, пунктуацию и аргументы)."""
+        raw = (text or "").strip()
+        if not raw:
+            return False, ""
+        pref = str(prefix or "!").strip() or "!"
+        # Нормализуем пробел после префикса: '! help' -> '!help'
+        norm_raw = re.sub(rf"^{re.escape(pref)}\s+", pref, raw)
+        if not norm_raw.startswith(pref):
+            return False, ""
+        body = norm_raw[len(pref):].strip()
+        if not body:
+            return False, ""
+        parts = body.split(None, 1)
+        head = parts[0].strip(".,!?:;").lower()
+        args = parts[1].strip() if len(parts) > 1 else ""
+
+        names = [str(rule.get("command") or "").strip()]
+        names += [str(a).strip() for a in (rule.get("aliases") or [])]
+        clean_names = {n.lstrip(pref).strip(".,!?:;").lower() for n in names if n and n.lstrip(pref).strip()}
+        return head in clean_names, args
+
     async def _try_commands(self, cid: int, text: str, ctx: dict[str, Any]) -> bool:
         prefix = str(self.config.get("command_prefix") or "!")
         rules = self.config.get("command_rules") or []
         if not rules:
             return False
-        low = text.strip().lower()
-        # Нормализуем «! help» -> «!help»
-        normalized = re.sub(rf"^{re.escape(prefix)}\s+", prefix, low)
 
         for rule in rules:
             if not rule.get("enabled", True):
                 continue
-            names = [str(rule.get("command") or "").strip().lower()]
-            names += [str(a).strip().lower() for a in (rule.get("aliases") or [])]
-            names = [n for n in names if n]
-            matched = any(
-                normalized == f"{prefix}{n}" or normalized == f"{prefix}{n.lstrip(prefix)}"
-                for n in names
-            )
+            matched, args = self._match_command(text, prefix, rule)
             if not matched:
                 continue
-            if not self._cooldown_ok(f"cmd:{cid}:{rule.get('id')}", 2.0):
+            cd = max(0.0, float(rule.get("cooldown_sec") or 2.0))
+            if not self._cooldown_ok(f"cmd:{cid}:{rule.get('id')}", cd):
                 return True
-            if str(rule.get("command") or "").lower() in ("help", "помощь", "команды"):
-                ctx = {**ctx, "commands": self._commands_list()}
-            reply = self._render(str(rule.get("reply") or ""), ctx)
-            if reply.strip():
-                await self._send_fp_chat(cid, reply)
+            cmd_ctx = {**ctx, "args": args}
+            if str(rule.get("command") or "").lstrip(prefix).lower() in ("help", "помощь", "команды"):
+                cmd_ctx["commands"] = self._commands_list()
+            reply = self._render(str(rule.get("reply") or ""), cmd_ctx)
+            if reply.strip() and await self._send_fp_chat(cid, reply):
                 self._stats["commands"] += 1
-                self._add_log(f"Команда «{prefix}{rule.get('command')}» → чат #{cid}")
+                self._save_state()
+                self._add_log(f"Команда «{prefix}{str(rule.get('command') or '').lstrip(prefix)}» → чат #{cid}")
             return True
         return False
 
@@ -418,9 +495,9 @@ class AutoResponderPlugin(BasePlugin):
             if not self._cooldown_ok(f"kw:{cid}:{rule.get('id')}", cd):
                 return True
             reply = self._render(str(rule.get("reply") or ""), ctx)
-            if reply.strip():
-                await self._send_fp_chat(cid, reply)
+            if reply.strip() and await self._send_fp_chat(cid, reply):
                 self._stats["keywords"] += 1
+                self._save_state()
                 self._add_log(f"Ключевое слово «{rule.get('pattern')}» → чат #{cid}")
             return True
         return False
@@ -438,14 +515,16 @@ class AutoResponderPlugin(BasePlugin):
         if not tpl:
             return
         self._greeted[key] = now
+        self._save_state()
         delay = max(0, int(self.config.get("greeting_delay_sec") or 0))
 
         async def _send() -> None:
             if delay:
                 await asyncio.sleep(delay)
-            await self._send_fp_chat(cid, self._render(tpl, ctx))
-            self._stats["greetings"] += 1
-            self._add_log(f"Приветствие отправлено в чат #{cid}")
+            if await self._send_fp_chat(cid, self._render(tpl, ctx)):
+                self._stats["greetings"] += 1
+                self._save_state()
+                self._add_log(f"Приветствие отправлено в чат #{cid}")
 
         task = asyncio.create_task(_send())
         self._pending[f"greet:{cid}"] = task
@@ -478,21 +557,71 @@ class AutoResponderPlugin(BasePlugin):
             return
 
         self._reviewed.add(dedupe_key)
+        self._save_state()
         ctx = self._ctx(buyer, rating=rating, review_text=review_text)
         delay = max(0, int(self.config.get("review_delay_sec") or 0))
 
         async def _send() -> None:
             if delay:
                 await asyncio.sleep(delay)
-            await self._send_fp_chat(cid, self._render(tpl, ctx))
-            self._stats["reviews"] += 1
-            self._add_log(f"Ответ на отзыв {rating}★ → чат #{cid}")
+            if await self._send_fp_chat(cid, self._render(tpl, ctx)):
+                self._stats["reviews"] += 1
+                self._save_state()
+                self._add_log(f"Ответ на отзыв {rating}★ → чат #{cid}")
 
         task = asyncio.create_task(_send())
         self._pending[f"rev:{dedupe_key}"] = task
         task.add_done_callback(lambda _t: self._pending.pop(f"rev:{dedupe_key}", None))
 
     # ------------------------------------------------------- manual triggers
+    def simulate_message(self, text: str, buyer_name: str = "Покупатель") -> dict[str, Any]:
+        """Сухая проверка правил (без отправки в чат): показывает, что сработает на сообщение."""
+        msg = (text or "").strip()
+        if not msg:
+            return {"matched": False, "kind": "none", "rule_label": "", "reply": ""}
+        ctx = self._ctx(buyer_name)
+
+        if self.config.get("commands_enabled"):
+            prefix = str(self.config.get("command_prefix") or "!")
+            for rule in self.config.get("command_rules") or []:
+                if not rule.get("enabled", True):
+                    continue
+                matched, args = self._match_command(msg, prefix, rule)
+                if matched:
+                    cmd_ctx = {**ctx, "args": args}
+                    if str(rule.get("command") or "").lstrip(prefix).lower() in ("help", "помощь", "команды"):
+                        cmd_ctx["commands"] = self._commands_list()
+                    return {
+                        "matched": True,
+                        "kind": "command",
+                        "rule_label": f"{prefix}{str(rule.get('command') or '').lstrip(prefix)}",
+                        "reply": self._render(str(rule.get("reply") or ""), cmd_ctx),
+                    }
+
+        if self.config.get("keywords_enabled"):
+            for rule in self.config.get("keyword_rules") or []:
+                if not rule.get("enabled", True):
+                    continue
+                if self._match_rule(msg, str(rule.get("pattern") or ""), str(rule.get("mode") or "contains")):
+                    return {
+                        "matched": True,
+                        "kind": "keyword",
+                        "rule_label": f"{rule.get('pattern')} ({rule.get('mode') or 'contains'})",
+                        "reply": self._render(str(rule.get("reply") or ""), ctx),
+                    }
+
+        if self.config.get("greeting_enabled"):
+            tpl = str(self.config.get("greeting_template") or "").strip()
+            if tpl:
+                return {
+                    "matched": True,
+                    "kind": "greeting",
+                    "rule_label": "Приветствие новому покупателю",
+                    "reply": self._render(tpl, ctx),
+                }
+
+        return {"matched": False, "kind": "none", "rule_label": "", "reply": ""}
+
     async def send_test(self, chat_id: int, kind: str = "greeting") -> dict[str, Any]:
         """Отправить тестовое сообщение в чат для проверки настройки."""
         ctx = self._ctx("Тестовый покупатель")
@@ -506,5 +635,5 @@ class AutoResponderPlugin(BasePlugin):
             return {"ok": False, "error": "Неизвестный тип теста"}
         if not str(tpl).strip():
             return {"ok": False, "error": "Шаблон пустой"}
-        await self._send_fp_chat(chat_id, self._render(tpl, ctx))
-        return {"ok": True}
+        sent = await self._send_fp_chat(chat_id, self._render(tpl, ctx))
+        return {"ok": sent, "error": "" if sent else "Не удалось отправить (проверьте авторизацию FunPay и chat_id)"}

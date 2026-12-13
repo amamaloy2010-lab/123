@@ -83,6 +83,11 @@ def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
     for s in (sells or []):
         dt = getattr(s, "date", None)
         date_str = dt.strftime("%d.%m %H:%M") if hasattr(dt, "strftime") else str(dt or "")
+        date_iso = (
+            (dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+            if hasattr(dt, "isoformat")
+            else None
+        )
         items.append(
             {
                 "order_id": str(getattr(s, "id", "")),
@@ -96,6 +101,7 @@ def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
                     getattr(getattr(s, "status", ""), "name", getattr(s, "status", "PAID"))
                 ),
                 "date": date_str,
+                "date_iso": date_iso,
             }
         )
     return items

@@ -142,6 +142,9 @@ class PluginManager:
                 "name": plugin.name,
                 "version": plugin.version,
                 "status": "running" if plugin.name in self.running_plugins else "stopped",
+                "description": str(plugin.manifest.get("description") or ""),
+                "category": str(plugin.manifest.get("category") or ""),
+                "access": str(plugin.manifest.get("access") or ""),
             }
             for plugin in self.plugins
         ]

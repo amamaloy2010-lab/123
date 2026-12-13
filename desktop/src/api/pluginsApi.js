@@ -149,3 +149,11 @@ export async function testAutoResponder(chatId, kind = "greeting", rating = 5) {
   );
   return data;
 }
+
+export async function simulateAutoResponder(text, buyerName = "Покупатель") {
+  const { data } = await getClient().post("/api/autoresponder/simulate", {
+    text: String(text || ""),
+    buyer_name: String(buyerName || "Покупатель"),
+  });
+  return data;
+}

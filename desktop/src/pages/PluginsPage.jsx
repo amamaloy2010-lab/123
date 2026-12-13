@@ -13,6 +13,57 @@ const CATEGORIES = [
   { id: "analytics", label: "Аналитика и торговля" },
 ];
 
+const PLUGIN_META = {
+  AutoResponder: {
+    cat: "chat",
+    icon: "💬",
+    badge: "Чаты и команды",
+    subtitle: "Умный автоответчик для чатов FunPay по документации Pulse",
+    description:
+      "Автоматические приветствия новых покупателей, триггеры по ключевым словам (4 режима поиска), пользовательские команды с префиксом (!help, !команды и свои) с аргументами, антиспам-кулдауны и шаблоны ответов на отзывы.",
+    features: [
+      { title: "⌨️ Пользовательские команды", desc: "Префикс (! или /), алиасы, автогенерация списка {commands} для !help и аргументы {args}." },
+      { title: "🔑 Ключевые слова (4 режима)", desc: "Точное совпадение, содержит, начинается с и регулярные выражения (regex) + кулдаун." },
+      { title: "👋 Приветствия с задержкой", desc: "Ответ первому сообщению с таймером задержки и защитой от дублей с Cardinal." },
+      { title: "⭐ Ответы на отзывы и переменные", desc: "Шаблоны 1★–5★ и подстановки {buyer_name}, {time}, {date}, {rating}." },
+    ],
+  },
+  "AutoRobux API": {
+    cat: "delivery",
+    icon: "🎮",
+    badge: "Автовыдача",
+    subtitle: "Автоматическая выдача Robux через RBXCRATE (GamePass)",
+    description:
+      "Принимает оплаченные заказы на робуксы, проверяет ник и Place ID/GamePass, подбирает минимальный курс по мульти-мерчантам и контролирует выдачу.",
+    features: [
+      { title: "🎮 Диалог в чате", desc: "Запрос ника, плейса и подтверждения + поддержка ссылок на GamePass." },
+      { title: "📊 Мульти-мерчанты", desc: "Перебор ключей RBXCRATE от самого дешёвого курса до порога." },
+    ],
+  },
+  steam_rental: {
+    cat: "rent",
+    icon: "🔑",
+    badge: "Аренда",
+    subtitle: "Базовый модуль автоответа для аренды Steam",
+    description: "Реагирует на запросы аренды в чатах FunPay и отправляет ссылку покупателю.",
+    features: [],
+  },
+};
+
+function getPluginMeta(p) {
+  const m = PLUGIN_META[p?.name] || {};
+  const rawCat = String(p?.category || m.cat || "delivery").toLowerCase();
+  const cat = rawCat === "messaging" ? "chat" : rawCat;
+  return {
+    cat,
+    icon: m.icon || "🔌",
+    badge: m.badge || "",
+    subtitle: m.subtitle || p?.description || "Модуль автоматизации FunPay Target",
+    description: p?.description || m.description || "Модуль автоматизации FunPay Target",
+    features: m.features || [],
+  };
+}
+
 export default function PluginsPage({ workspaceMode = "target", onSelectAccountMode }) {
   const { plugins, setPlugins, syncAll, profile } = usePulse();
   const [busyName, setBusyName] = useState("");
@@ -52,10 +103,10 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     const q = query.trim().toLowerCase();
     return plugins.filter((p) => {
       if (tabMode === "custom" && !p.custom) return false;
-      const defaultCat = p.name === "AutoRobux API" ? "delivery" : "delivery";
-      if (category !== "all" && (p.category || defaultCat) !== category) return false;
+      const meta = getPluginMeta(p);
+      if (category !== "all" && meta.cat !== category) return false;
       if (q) {
-        const hay = `${p.name} ${p.description || ""}`.toLowerCase();
+        const hay = `${p.name} ${meta.description} ${meta.subtitle} ${meta.badge}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -197,11 +248,21 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
 
         {targetSubTab === "overview" && (
           <div className="bg-[#111114] border border-[#1E2E24] rounded-2xl p-6 space-y-4">
-            <div className="text-[11px] text-zinc-400">Инструменты FunPay</div>
-            <h2 className="text-xl font-bold text-white">Параметры плагина</h2>
-            <p className="text-xs text-zinc-400 max-w-xl">
-              На отдельной странице доступны инструменты FunPay. Настройки отдельных аккаунтов задаются в разделе «Аккаунты».
+            <div className="text-[11px] text-zinc-400">Инструменты FunPay • {getPluginMeta(targetConfigPlugin).badge || "Модуль"}</div>
+            <h2 className="text-xl font-bold text-white">{targetConfigPlugin.name}</h2>
+            <p className="text-xs text-zinc-300 max-w-2xl leading-relaxed">
+              {getPluginMeta(targetConfigPlugin).description}
             </p>
+            {getPluginMeta(targetConfigPlugin).features.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                {getPluginMeta(targetConfigPlugin).features.map((f) => (
+                  <div key={f.title} className="rounded-xl bg-[#0C0C0E] border border-[#1F1F24] p-3">
+                    <div className="text-xs font-semibold text-white">{f.title}</div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">{f.desc}</div>
+                  </div>
+                ))}
+              </div>
+            )}
             <button
               type="button"
               onClick={() => setTargetSubTab("accounts")}
@@ -292,6 +353,17 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
   if (openedPlugin && openedPlugin.name === "AutoResponder") {
     return (
       <AutoResponderView
+        plugin={openedPlugin}
+        onBack={() => setOpenedPlugin(null)}
+        onPluginToggled={(nextRunning) =>
+          setPlugins((prev) =>
+            prev.map((item) =>
+              item.name === "AutoResponder"
+                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
+                : item
+            )
+          )
+        }
         onToggleStart={async () => {
           try {
             await startPlugin("AutoResponder");
@@ -403,6 +475,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
               {filtered.map((p) => {
                 const active = Boolean(p.running || p.enabled || p.status === "running");
                 const isSelected = selected?.name === p.name;
+                const meta = getPluginMeta(p);
                 return (
                   <div
                     key={p.name}
@@ -411,19 +484,32 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                       isSelected ? "border-[#22C55E]/60 bg-[#121A15]" : "border-[#1F1F24] hover:border-[#2E2E38]"
                     }`}
                   >
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <div className="w-8 h-8 rounded-xl bg-[#18181B] border border-[#27272A] flex items-center justify-center text-sm shrink-0">
+                          <div
+                            className={`w-9 h-9 rounded-xl border flex items-center justify-center text-base shrink-0 ${
+                              p.name === "AutoResponder"
+                                ? "bg-gradient-to-br from-cyan-500/20 to-violet-500/25 border-cyan-400/35 shadow-[0_0_16px_-6px_rgba(34,211,238,0.6)]"
+                                : p.name === "AutoRobux API"
+                                ? "bg-gradient-to-br from-blue-500/20 to-indigo-500/25 border-blue-400/35"
+                                : "bg-[#18181B] border-[#27272A]"
+                            }`}
+                          >
                             {p.name === "AutoRobux API" ? (
                               <svg viewBox="0 0 24 24" className="w-4 h-4 fill-white">
                                 <path d="M5.164 0L.16 18.928L18.836 24L23.84 5.072L5.164 0ZM14.057 14.375L9.625 13.18L10.82 8.748L15.252 9.943L14.057 14.375Z" />
                               </svg>
                             ) : (
-                              "🔌"
+                              meta.icon
                             )}
                           </div>
-                          <div className="text-sm font-semibold text-white truncate">{p.name}</div>
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold text-white truncate">{p.name}</div>
+                            {meta.badge && (
+                              <div className="text-[10px] text-cyan-300/80 truncate">{meta.badge}</div>
+                            )}
+                          </div>
                         </div>
                         {workspaceMode === "funpay" && (
                           <button
@@ -445,15 +531,15 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                           </button>
                         )}
                       </div>
-                      <p className="text-[11px] text-zinc-400 line-clamp-2">
-                        {p.description || "Модуль автоматизации FunPay Target"}
+                      <p className="text-[11px] text-zinc-400 line-clamp-3 leading-relaxed">
+                        {meta.description}
                       </p>
                     </div>
 
                     <div className="flex items-center justify-between pt-2 border-t border-[#1A1A20]">
                       <div className="flex items-center gap-1.5 text-[11px]">
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#22C55E]/10 text-[#22C55E] border border-[#22C55E]/25">
-                          {p.name === "AutoRobux API" ? "PRO" : "Бесплатно"}
+                          {p.access || "Бесплатно"}
                         </span>
                         <span className={active ? "text-[#22C55E]" : "text-zinc-400"}>
                           • {active ? "Подключён" : "Выключен"}
@@ -470,7 +556,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                           } else if (p.name === "AutoRobux API" || p.name === "AutoResponder") {
                             setOpenedPlugin(p);
                           } else {
-                            setSelected(p);
+                            setSelectedName(p.name);
                           }
                         }}
                         className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] font-medium text-white hover:border-[#22C55E]/50 transition"
@@ -493,24 +579,46 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
           ) : (
             <>
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#18181B] border border-[#27272A] flex items-center justify-center text-lg">
-                  {selected.name === "AutoRobux API" ? "🎮" : "🔌"}
+                <div
+                  className={`w-11 h-11 rounded-xl border flex items-center justify-center text-lg shrink-0 ${
+                    selected.name === "AutoResponder"
+                      ? "bg-gradient-to-br from-cyan-500/20 to-violet-500/25 border-cyan-400/35"
+                      : "bg-[#18181B] border-[#27272A]"
+                  }`}
+                >
+                  {getPluginMeta(selected).icon}
                 </div>
                 <div className="min-w-0">
                   <h3 className="text-sm font-bold text-white truncate">{selected.name}</h3>
-                  <p className="text-[11px] text-zinc-400">v{selected.version || "1.0.0"}</p>
+                  <p className="text-[11px] text-zinc-400">
+                    v{selected.version || "1.0.0"} {getPluginMeta(selected).badge ? `• ${getPluginMeta(selected).badge}` : ""}
+                  </p>
                 </div>
               </div>
 
               <p className="text-xs text-zinc-300 leading-relaxed">
-                {selected.description || "Модуль автоматизации FunPay Target."}
+                {getPluginMeta(selected).description}
               </p>
+
+              {getPluginMeta(selected).features.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
+                    Возможности плагина
+                  </div>
+                  {getPluginMeta(selected).features.map((f) => (
+                    <div key={f.title} className="rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3 py-2">
+                      <div className="text-[11px] font-semibold text-white">{f.title}</div>
+                      <div className="text-[10px] text-zinc-400 mt-0.5">{f.desc}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="bg-[#18181B] border border-[#27272A] rounded-xl p-3 space-y-2 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-zinc-400">Доступ</span>
                   <span className="px-2 py-0.5 rounded-full text-[10px] bg-[#22C55E]/10 text-[#22C55E] border border-[#22C55E]/25">
-                    {selected.name === "AutoRobux API" ? "PRO" : "Бесплатно"}
+                    {selected.access || "Бесплатно"}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -539,13 +647,13 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                     Выбрать аккаунт ({profile?.funpay_username || "FunPay"}) →
                   </button>
                 </div>
-              ) : selected.name === "AutoRobux API" ? (
+              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" ? (
                 <button
                   type="button"
                   onClick={() => setOpenedPlugin(selected)}
                   className="w-full py-2.5 rounded-xl text-xs font-semibold bg-white text-black hover:bg-zinc-200 transition"
                 >
-                  Открыть плагин ↗
+                  Открыть настройки плагина ↗
                 </button>
               ) : (
                 <button

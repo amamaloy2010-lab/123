@@ -19,6 +19,9 @@ class PluginInfo(BaseModel):
     name: str
     version: str
     status: str
+    description: str = ""
+    category: str = ""
+    access: str = ""
 
 
 @router.get("", response_model=list[PluginInfo])
