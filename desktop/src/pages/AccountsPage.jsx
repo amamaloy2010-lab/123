@@ -10,6 +10,30 @@ import {
   updateLotPrice,
 } from "../api/workerApi";
 import { usePulse } from "../context/PulseContext";
+import { TemplateVarsModalList, TemplateVarsPills } from "../components/TemplateVarsHelp";
+
+function CardinalSwitch({ checked, onChange, disabled = false }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      disabled={disabled}
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
+      className={`w-9 h-5 rounded-full transition relative shrink-0 ${
+        checked ? "bg-[#22C55E]" : "bg-zinc-700"
+      } ${disabled ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}
+    >
+      <span
+        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${
+          checked ? "left-4" : "left-0.5"
+        }`}
+      />
+    </button>
+  );
+}
 
 export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onOpenAccountMode }) {
   const {
@@ -923,25 +947,23 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 </button>
               </div>
             </div>
-            <div className={`grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] ${!cardinalCfg.greeting_enabled ? "opacity-55" : ""}`}>
-              <label className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 cursor-pointer">
+            <div className={`grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] ${!cardinalCfg.greeting_enabled ? "opacity-70" : ""}`}>
+              <div className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2">
                 <span className="text-zinc-300">Игнорировать системные сообщения</span>
-                <input
-                  type="checkbox"
+                <CardinalSwitch
                   disabled={!cardinalCfg.greeting_enabled}
-                  checked={Boolean(cardinalCfg.greeting_enabled && cardinalCfg.greeting_ignore_system)}
-                  onChange={(e) => saveCardinalCfg({ ...cardinalCfg, greeting_ignore_system: e.target.checked })}
+                  checked={Boolean(cardinalCfg.greeting_ignore_system)}
+                  onChange={(v) => saveCardinalCfg({ ...cardinalCfg, greeting_ignore_system: v })}
                 />
-              </label>
-              <label className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 cursor-pointer">
+              </div>
+              <div className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2">
                 <span className="text-zinc-300">Только в новых диалогах</span>
-                <input
-                  type="checkbox"
+                <CardinalSwitch
                   disabled={!cardinalCfg.greeting_enabled}
-                  checked={Boolean(cardinalCfg.greeting_enabled && cardinalCfg.greeting_only_new)}
-                  onChange={(e) => saveCardinalCfg({ ...cardinalCfg, greeting_only_new: e.target.checked })}
+                  checked={Boolean(cardinalCfg.greeting_only_new)}
+                  onChange={(v) => saveCardinalCfg({ ...cardinalCfg, greeting_only_new: v })}
                 />
-              </label>
+              </div>
             </div>
             <div className="flex items-center gap-2">
               <span className="text-[11px] text-zinc-400">Кулдаун (дн.):</span>
@@ -966,11 +988,21 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
               />
             </div>
             <textarea
-              rows={2}
+              rows={3}
               value={cardinalCfg.greeting_text}
               onChange={(e) => setCardinalCfg({ ...cardinalCfg, greeting_text: e.target.value })}
               placeholder="Привет, $chat_name!"
-              className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white"
+              className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white font-mono"
+            />
+            <TemplateVarsPills
+              kind="greeting"
+              allowPhotoUpload
+              onInsert={(tok) =>
+                setCardinalCfg((prev) => ({
+                  ...prev,
+                  greeting_text: prev.greeting_text ? `${prev.greeting_text} ${tok}` : tok,
+                }))
+              }
             />
             <button
               type="button"
@@ -986,7 +1018,7 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-xs font-semibold text-white">✅ Ответ на подтверждение заказа</div>
-                <div className="text-[11px] text-zinc-400">Переменные: $username, $order_id</div>
+                <div className="text-[11px] text-zinc-400">Отправка сообщения и фото/задержек после подтверждения заказа</div>
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -1005,23 +1037,35 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 </button>
               </div>
             </div>
-            <label className={`flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-[11px] cursor-pointer ${!cardinalCfg.confirm_enabled ? "opacity-55" : ""}`}>
-              <span className="text-zinc-300">Вотермарка сообщений</span>
-              <input
-                type="checkbox"
+            <div className={`flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-[11px] ${!cardinalCfg.confirm_enabled ? "opacity-70" : ""}`}>
+              <span className="text-zinc-300">Вотермарка сообщений (метка 🤖 в начале ответа)</span>
+              <CardinalSwitch
                 disabled={!cardinalCfg.confirm_enabled}
-                checked={Boolean(cardinalCfg.confirm_enabled && cardinalCfg.confirm_watermark)}
-                onChange={(e) => saveCardinalCfg({ ...cardinalCfg, confirm_watermark: e.target.checked })}
+                checked={Boolean(cardinalCfg.confirm_watermark)}
+                onChange={(v) => saveCardinalCfg({ ...cardinalCfg, confirm_watermark: v })}
               />
-            </label>
+            </div>
             <textarea
-              rows={2}
+              rows={3}
               disabled={!cardinalCfg.confirm_enabled}
               value={cardinalCfg.confirm_text}
               onChange={(e) => setCardinalCfg({ ...cardinalCfg, confirm_text: e.target.value })}
-              className={`w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white ${
+              className={`w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white font-mono ${
                 !cardinalCfg.confirm_enabled ? "opacity-50 cursor-not-allowed" : ""
               }`}
+            />
+            <TemplateVarsPills
+              kind="confirm"
+              allowPhotoUpload
+              onInsert={
+                cardinalCfg.confirm_enabled
+                  ? (tok) =>
+                      setCardinalCfg((prev) => ({
+                        ...prev,
+                        confirm_text: prev.confirm_text ? `${prev.confirm_text} ${tok}` : tok,
+                      }))
+                  : undefined
+              }
             />
             <button
               type="button"
@@ -1085,12 +1129,13 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                         },
                       })
                     }
-                    placeholder="Текст ответа. $username, $order_id, $game"
+                    placeholder="Текст ответа ($username, $order_id, $order_title, $game...)"
                     className="flex-1 bg-transparent text-[11px] text-white outline-none truncate"
                   />
                 </div>
               );
             })}
+            <TemplateVarsPills kind="reviews" />
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -1157,42 +1202,23 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 ✕
               </button>
             </div>
-            <div className="text-xs text-zinc-300 space-y-2 leading-relaxed">
+            <div className="text-xs text-zinc-300 space-y-2.5 leading-relaxed">
               {helpModal === "greeting" && (
                 <>
-                  <p>Отправляет приветствие покупателю, когда он впервые пишет вам в чат (с учётом кулдауна в днях).</p>
-                  <p className="text-zinc-400">Доступные переменные:</p>
-                  <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 font-mono text-[11px] text-[#22C55E] space-y-1">
-                    <div>$chat_name — имя/ник собеседника</div>
-                    <div>$date — текущая дата (ДД.ММ.ГГГГ)</div>
-                    <div>$time — текущее время (ЧЧ:ММ)</div>
-                  </div>
+                  <p>Отправляет приветствие покупателю при обращении в чат (с учётом системных сообщений, новых диалогов и кулдауна в днях).</p>
+                  <TemplateVarsModalList kind="greeting" allowPhotoUpload />
                 </>
               )}
               {helpModal === "confirm" && (
                 <>
                   <p>Отправляет сообщение покупателю сразу после того, как он нажмёт «Подтвердить выполнение заказа».</p>
-                  <p className="text-zinc-400">Доступные переменные:</p>
-                  <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 font-mono text-[11px] text-[#22C55E] space-y-1">
-                    <div>$username — ник покупателя</div>
-                    <div>$order_id — ID заказа (без #)</div>
-                    <div>$order_title — название лота</div>
-                    <div>$date — текущая дата</div>
-                    <div>$time — текущее время</div>
-                  </div>
+                  <TemplateVarsModalList kind="confirm" allowPhotoUpload />
                 </>
               )}
               {helpModal === "reviews" && (
                 <>
                   <p>Автоматически отвечает на новый отзыв покупателя в зависимости от поставленной оценки (от 1★ до 5★).</p>
-                  <p className="text-zinc-400">Доступные переменные:</p>
-                  <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-2.5 font-mono text-[11px] text-[#22C55E] space-y-1">
-                    <div>$username — ник покупателя</div>
-                    <div>$order_id — ID заказа (без #)</div>
-                    <div>$order_title — название заказа</div>
-                    <div>$game — название игры</div>
-                    <div>$date / $time — дата и время</div>
-                  </div>
+                  <TemplateVarsModalList kind="reviews" />
                 </>
               )}
             </div>

@@ -813,12 +813,32 @@ async def reply_to_reviews_batch(
         if not tpl:
             errors.append(f"#{item.order_id}: нет текста шаблона для {item.stars}★")
             continue
-        reply = (
-            tpl.replace("$username", item.author or "Покупатель")
-            .replace("$order_id", item.order_id)
-            .replace("$order_title", item.order_title or "")
-            .replace("$game", item.game or "")
+        from app.core.template_vars import (  # noqa: PLC0415
+            build_template_context,
+            fetch_order_template_info_sync,
+            render_template,
+            template_needs_order_info,
         )
+
+        order_info: dict = {}
+        if item.order_id and template_needs_order_info(tpl):
+            try:
+                order_info = await asyncio.to_thread(
+                    fetch_order_template_info_sync, acc.golden_key, acc.user_agent, item.order_id
+                )
+            except Exception:
+                order_info = {}
+        if item.order_title and not order_info.get("order_title"):
+            order_info["order_title"] = item.order_title
+        if item.game and not order_info.get("game"):
+            order_info["game"] = item.game
+        ctx = build_template_context(
+            username=item.author or "Покупатель",
+            order_id=item.order_id,
+            order_info=order_info,
+            rating=item.stars,
+        )
+        reply = render_template(tpl, ctx)
         try:
             await asyncio.to_thread(
                 _send_review_reply_sync, acc.golden_key, acc.user_agent, item.order_id, reply, item.stars

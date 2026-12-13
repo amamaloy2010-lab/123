@@ -94,6 +94,7 @@ def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
                 "description": str(getattr(s, "description", "") or ""),
                 "subcategory": str(getattr(s, "subcategory_name", "") or ""),
                 "price": float(getattr(s, "price", 0.0) or 0.0),
+                "amount": int(getattr(s, "amount", 1) or 1),
                 "buyer": str(getattr(s, "buyer_username", "") or ""),
                 "buyer_id": getattr(s, "buyer_id", None),
                 "buyer_chat_id": getattr(s, "chat_id", None),

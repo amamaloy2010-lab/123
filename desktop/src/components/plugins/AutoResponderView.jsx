@@ -6,6 +6,7 @@ import {
   updateAutoResponderConfig,
 } from "../../api/pluginsApi";
 import { formatWorkerError } from "../../api/workerApi";
+import { TemplateVarsModalList, TemplateVarsPills } from "../TemplateVarsHelp";
 
 const TABS = [
   { id: "commands", label: "Команды", icon: "⌨️" },
@@ -61,7 +62,7 @@ function Switch({ checked, onChange, disabled = false }) {
       aria-checked={Boolean(checked)}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`w-10 h-5 rounded-full transition-colors duration-300 relative shrink-0 disabled:opacity-50 ${
+      className={`w-10 h-5 rounded-full transition-colors duration-300 relative shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
         checked ? "bg-[#22C55E]" : "bg-zinc-700"
       }`}
     >
@@ -269,6 +270,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
               </div>
             </div>
           ))}
+          <TemplateVarsPills kind="commands" allowPhotoUpload />
         </div>
       );
     }
@@ -368,6 +370,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
               </div>
             );
           })}
+          <TemplateVarsPills kind="keywords" allowPhotoUpload />
         </div>
       );
     }
@@ -432,11 +435,13 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
               className={`${inputCls} mt-1 font-mono`}
             />
           </label>
-          <div className="text-[11px] text-zinc-500">
-            Переменные: <code className="text-zinc-300">{"{buyer_name}"}</code>{" "}
-            <code className="text-zinc-300">{"{time}"}</code>{" "}
-            <code className="text-zinc-300">{"{date}"}</code>
-          </div>
+          <TemplateVarsPills
+            kind="greeting"
+            allowPhotoUpload
+            onInsert={(tok) =>
+              setField("greeting_template", cfg.greeting_template ? `${cfg.greeting_template} ${tok}` : tok)
+            }
+          />
         </div>
       );
     }
@@ -520,11 +525,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
               );
             })}
           </div>
-          <div className="text-[11px] text-zinc-500">
-            Переменные: <code className="text-zinc-300">{"{buyer_name}"}</code>{" "}
-            <code className="text-zinc-300">{"{rating}"}</code>{" "}
-            <code className="text-zinc-300">{"{review_text}"}</code>
-          </div>
+          <TemplateVarsPills kind="reviews" />
         </div>
       );
     }
@@ -682,14 +683,20 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
                 <code className="text-zinc-200">{"{commands}"}</code> автоматически выведет все активные команды.
               </p>
             </div>
-            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
-              <div className="font-semibold text-white">3. Доступные переменные</div>
-              <div className="text-[11px] text-zinc-400 space-y-1">
-                <div><code className="text-cyan-300">{"{buyer_name}"}</code> — ник покупателя в чате</div>
-                <div><code className="text-cyan-300">{"{args}"}</code> — текст после команды (например после !цена 500 → «500»)</div>
-                <div><code className="text-cyan-300">{"{commands}"}</code> — авто-список команд (для !help)</div>
-                <div><code className="text-cyan-300">{"{time}"}</code> / <code className="text-cyan-300">{"{date}"}</code> — текущее время и дата</div>
-                <div><code className="text-cyan-300">{"{rating}"}</code> / <code className="text-cyan-300">{"{review_text}"}</code> — для ответов на отзывы</div>
+            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-2 sm:col-span-2">
+              <div className="font-semibold text-white">3. Доступные переменные (поддерживаются $переменные и {"{переменные}"})</div>
+              <div className="grid sm:grid-cols-2 gap-3 text-[11px]">
+                <div>
+                  <div className="text-zinc-300 font-medium mb-1">Для приветствий, команд и ключевых слов:</div>
+                  <TemplateVarsModalList kind="commands" allowPhotoUpload />
+                </div>
+                <div>
+                  <div className="text-zinc-300 font-medium mb-1">Для ответов на отзывы:</div>
+                  <TemplateVarsModalList kind="reviews" />
+                  <div className="mt-1.5 text-zinc-400">
+                    Дополнительно: <code className="text-cyan-300">{"{rating}"}</code>, <code className="text-cyan-300">{"{review_text}"}</code>, <code className="text-cyan-300">{"{buyer_name}"}</code>
+                  </div>
+                </div>
               </div>
             </div>
             <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">

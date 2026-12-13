@@ -19,6 +19,13 @@ from sqlalchemy import select
 from app.cache import get_cache, set_cache
 from app.config import settings
 from app.core.plugin_manager import PluginManager
+from app.core.template_vars import (
+    build_template_context,
+    fetch_order_template_info_sync,
+    render_template,
+    send_chat_sequence,
+    template_needs_order_info,
+)
 from app.database import async_session_factory, engine, init_db
 from app.models import AutoDeliveryRule, AutoReplyRule, FunPayAccount, OrderRecord, Setting
 from app.routers.accounts import router as accounts_router
@@ -32,6 +39,7 @@ from app.routers.chats import (
 from app.routers.extras import router as extras_router, send_tg_event
 from app.routers.autorobux import router as autorobux_router
 from app.routers.autoresponder import router as autoresponder_router
+from app.routers.rentsteam import router as rentsteam_router
 from app.routers.funpay import fetch_funpay_profile_sync, router as funpay_router
 from app.routers.license import router as license_router
 from app.routers.lots import _raise_lots_detailed_sync, _raise_lots_sync, router as lots_router
@@ -48,7 +56,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.54"
+WORKER_VERSION = "1.0.56"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -215,37 +223,8 @@ async def funpay_sync_loop() -> None:
         await asyncio.sleep(FUNPAY_SYNC_INTERVAL_SECONDS)
 
 
-def _fetch_order_review_info_sync(golden_key: str, user_agent: str, order_id: str) -> tuple[int, str, str]:
-    import re as _re  # noqa: PLC0415
-    from bs4 import BeautifulSoup  # noqa: PLC0415
-    from app.funpay_session import get_fp_http_session  # noqa: PLC0415
-
-    sess, *_ = get_fp_http_session(golden_key, user_agent)
-    resp = sess.get(f"https://funpay.com/orders/{order_id}/", timeout=12)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-    stars = 5
-    rating_el = soup.find(class_=_re.compile(r"\brating-?[1-5]\b"))
-    if rating_el:
-        for cls in rating_el.get("class") or []:
-            m = _re.fullmatch(r"rating-?([1-5])", str(cls))
-            if m:
-                stars = int(m.group(1))
-                break
-    order_title = ""
-    game = ""
-    for p in soup.find_all("div", class_="param-item"):
-        h = p.find("h5")
-        v = p.find("div")
-        if not h or not v:
-            continue
-        ht = h.get_text(" ", strip=True).lower()
-        vt = v.get_text(" ", strip=True)
-        if "краткое описание" in ht or "описание" in ht:
-            order_title = vt
-        elif "игра" in ht or "категория" in ht:
-            game = vt
-    return stars, order_title, game
+def _fetch_order_review_info_sync(golden_key: str, user_agent: str, order_id: str) -> dict:
+    return fetch_order_template_info_sync(golden_key, user_agent, order_id)
 
 
 def _normalize_bang_commands(text: str) -> str:
@@ -261,6 +240,7 @@ async def _process_cardinal_features(
     msg_text: str,
     state_map: dict,
     state_path: Path,
+    chat_name: str = "",
 ) -> None:
     import json as _json  # noqa: PLC0415
     import re as _re  # noqa: PLC0415
@@ -306,8 +286,26 @@ async def _process_cardinal_features(
             return
         tpl = str(cfg.get("confirm_text") or "").strip()
         if tpl:
-            reply = tpl.replace("$username", uname).replace("$order_id", oid)
-            await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            order_info: dict = {}
+            if oid and template_needs_order_info(tpl):
+                try:
+                    order_info = await asyncio.to_thread(
+                        fetch_order_template_info_sync, acc.golden_key, acc.user_agent, oid
+                    )
+                except Exception:
+                    order_info = {}
+            ctx = build_template_context(
+                username=uname,
+                message_text=msg_text,
+                chat_id=cid,
+                chat_name=chat_name or uname,
+                order_id=oid,
+                order_info=order_info,
+            )
+            reply = render_template(tpl, ctx)
+            if cfg.get("confirm_watermark") and reply.strip() and not reply.lstrip().startswith(("🤖", "🦜")):
+                reply = f"🤖 {reply}"
+            await send_chat_sequence(acc.golden_key, acc.user_agent, cid, reply)
             if oid:
                 state_map["confirmed_orders"] = list(confirmed_set | {oid})[-500:]
                 _save_state()
@@ -323,14 +321,16 @@ async def _process_cardinal_features(
             return
         m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
         uname = m_user.group(1) if m_user else sender_name
-        stars, order_title, game = 5, "", ""
+        order_info: dict = {}
         if oid:
             try:
-                stars, order_title, game = await asyncio.to_thread(
+                order_info = await asyncio.to_thread(
                     _fetch_order_review_info_sync, acc.golden_key, acc.user_agent, oid
                 )
             except Exception:
-                pass
+                order_info = {}
+        stars = int(order_info.get("stars") or 5)
+        order_title = str(order_info.get("order_title") or "")
         await sio.emit("new_review", {
             "order_id": oid,
             "rating": int(stars),
@@ -350,11 +350,18 @@ async def _process_cardinal_features(
                     "type": "new_review",
                     "review": {
                         "chat_id": cid,
+                        "chat_name": chat_name or uname,
                         "rating": int(stars),
                         "text": str(msg_text or ""),
                         "buyer_name": uname,
                         "order_id": oid,
                         "order_title": order_title,
+                        "order_params": str(order_info.get("order_params") or ""),
+                        "order_desc_and_params": str(order_info.get("order_desc_and_params") or ""),
+                        "order_desc_or_params": str(order_info.get("order_desc_or_params") or ""),
+                        "game": str(order_info.get("game") or ""),
+                        "category": str(order_info.get("category") or ""),
+                        "category_fullname": str(order_info.get("category_fullname") or ""),
                     },
                     "account": {
                         "id": acc.id,
@@ -367,13 +374,17 @@ async def _process_cardinal_features(
                 logger.debug("Review dispatch skipped: %s", _pg_exc)
 
         if cardinal_will_reply:
-            reply = (
-                str(rcfg["text"])
-                .replace("$username", uname)
-                .replace("$order_id", oid)
-                .replace("$order_title", order_title)
-                .replace("$game", game)
+            ctx = build_template_context(
+                username=uname,
+                message_text=msg_text,
+                chat_id=cid,
+                chat_name=chat_name or uname,
+                order_id=oid,
+                order_info=order_info,
+                rating=stars,
+                review_text=msg_text,
             )
+            reply = render_template(str(rcfg["text"]), ctx)
             try:
                 from app.routers.funpay import _send_review_reply_sync  # noqa: PLC0415
 
@@ -415,8 +426,14 @@ async def _process_cardinal_features(
             return
         tpl = str(cfg.get("greeting_text") or "").strip()
         if tpl:
-            reply = tpl.replace("$chat_name", sender_name).replace("$username", sender_name)
-            await asyncio.to_thread(_send_chat_message_sync, acc.golden_key, acc.user_agent, cid, reply)
+            ctx = build_template_context(
+                username=sender_name,
+                message_text=msg_text,
+                chat_id=cid,
+                chat_name=chat_name or sender_name,
+            )
+            reply = render_template(tpl, ctx)
+            await send_chat_sequence(acc.golden_key, acc.user_agent, cid, reply)
             greeted_map[key] = now
             _save_state()
             await emit_log("info", f"Cardinal: приветствие отправлено в чат #{cid}", plugin="Cardinal")
@@ -546,6 +563,7 @@ async def chats_sync_loop() -> None:
                                         m_text,
                                         state_map,
                                         state_path,
+                                        chat_name=str(ch.get("name") or m_author),
                                     )
                                 except Exception as c_exc:
                                     logger.debug("Cardinal feature error: %s", c_exc)
@@ -816,6 +834,16 @@ async def orders_sync_loop() -> None:
                                 await db.commit()
                                 if not is_initial_seed and "REFUND" in new_st and "REFUND" not in old_st:
                                     await sio.emit("order_refunded", o)
+                                    await plugin_manager.dispatch_event({
+                                        "type": "order_refunded",
+                                        "order": o,
+                                        "account": {
+                                            "id": acc.id,
+                                            "username": acc.funpay_username,
+                                            "golden_key": acc.golden_key,
+                                            "user_agent": acc.user_agent,
+                                        },
+                                    })
 
                         if not is_initial_seed and not rec.delivered and "PAID" in o["status"].upper():
                             desc_lower = o["description"].lower()
@@ -969,6 +997,7 @@ app.include_router(vps_router)
 app.include_router(extras_router)
 app.include_router(autorobux_router)
 app.include_router(autoresponder_router)
+app.include_router(rentsteam_router)
 
 
 _UPDATE_JOB: dict[str, str] = {"state": "idle", "error": "", "target": "", "remote_version": ""}
@@ -1027,11 +1056,14 @@ async def system_update() -> dict[str, str]:
                     "app/main.py",
                     "app/routers/autorobux.py",
                     "app/routers/autoresponder.py",
+                    "app/routers/rentsteam.py",
                     "app/core/plugin_base.py",
                     "plugins/autorobux_api/plugin.py",
                     "plugins/autorobux_api/manifest.json",
                     "plugins/auto_responder/plugin.py",
                     "plugins/auto_responder/manifest.json",
+                    "plugins/steam_rental/plugin.py",
+                    "plugins/steam_rental/manifest.json",
                     "requirements.txt",
                 )
 

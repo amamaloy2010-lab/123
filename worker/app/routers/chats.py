@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -178,14 +178,27 @@ def _fetch_chat_history_sync(golden_key: str, user_agent: str, chat_id: int) -> 
     return result
 
 
-def _send_chat_message_sync(golden_key: str, user_agent: str, chat_id: int, text: str) -> None:
+def _send_chat_message_sync(
+    golden_key: str,
+    user_agent: str,
+    chat_id: int,
+    text: str,
+    image_id: int | None = None,
+) -> None:
     import json  # noqa: PLC0415
 
     sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
     chat_url = f"https://funpay.com/chat/?node={chat_id}"
+    data_payload: dict[str, object] = {
+        "node": chat_id,
+        "last_message": -1,
+        "content": "" if image_id is not None else text,
+    }
+    if image_id is not None:
+        data_payload["image_id"] = int(image_id)
     req_obj = {
         "action": "chat_message",
-        "data": {"node": chat_id, "last_message": -1, "content": text},
+        "data": data_payload,
     }
     objs = [
         {
@@ -217,6 +230,51 @@ def _send_chat_message_sync(golden_key: str, user_agent: str, chat_id: int, text
     action_resp = data.get("response")
     if isinstance(action_resp, dict) and action_resp.get("error"):
         raise ValueError(str(action_resp["error"]))
+
+
+def _upload_chat_image_sync(
+    golden_key: str,
+    user_agent: str,
+    filename: str,
+    data_bytes: bytes,
+    content_type: str = "image/png",
+) -> int:
+    sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    headers = {
+        "accept": "*/*",
+        "x-requested-with": "XMLHttpRequest",
+        "origin": "https://funpay.com",
+        "referer": "https://funpay.com/chat/",
+    }
+    files = {"file": (filename or "image.png", data_bytes, content_type or "image/png")}
+    resp = sess.post(
+        "https://funpay.com/file/addChatImage",
+        headers=headers,
+        files=files,
+        data={"file_id": "0"},
+        timeout=25,
+    )
+    if resp.status_code in (401, 403):
+        sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+        resp = sess.post(
+            "https://funpay.com/file/addChatImage",
+            headers=headers,
+            files=files,
+            data={"file_id": "0"},
+            timeout=25,
+        )
+    if resp.status_code == 400:
+        msg = ""
+        try:
+            msg = str(resp.json().get("msg") or "")
+        except Exception:
+            pass
+        raise ValueError(msg or "FunPay отклонил загрузку изображения")
+    resp.raise_for_status()
+    file_id = resp.json().get("fileId")
+    if not file_id:
+        raise ValueError("FunPay не вернул ID загруженного изображения")
+    return int(file_id)
 
 
 def _find_chat_by_username_sync(golden_key: str, user_agent: str, username: str) -> int | None:
@@ -332,6 +390,31 @@ async def send_chat_message(
         {"chat_id": chat_id, "author": acc.funpay_username, "text": text, "by_bot": True},
     )
     return {"status": "sent"}
+
+
+@router.post("/upload-image")
+async def upload_chat_image(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Файл пустой")
+    if len(raw) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Файл больше 8 МБ")
+    acc = await _get_active_fp_account(db)
+    try:
+        image_id = await asyncio.to_thread(
+            _upload_chat_image_sync,
+            acc.golden_key,
+            acc.user_agent,
+            file.filename or "image.png",
+            raw,
+            file.content_type or "image/png",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return {"image_id": image_id, "placeholder": f"$photo={image_id}"}
 
 
 @router.get("/autoreply/rules", response_model=list[AutoReplyRuleResponse])

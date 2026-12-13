@@ -1,25 +1,1398 @@
+"""FunPay Target Worker Plugin: RentSteam.
+
+Автоматическая сдача собственных Steam-аккаунтов в аренду:
+- группы лотов (срок аренды, лимит кодов, привязка лотов FunPay, авто-скрытие при 0 свободных)
+- база Steam-аккаунтов с импортом .maFile и генерацией кодов Steam Guard (HMAC-SHA1)
+- автовыдача реквизитов при оплате, продление активных аренд, поддержка нескольких аккаунтов у одного покупателя
+- команды покупателя в чате (!код, !код <N/логин>, !время, !аккаунты, !помощь)
+- контроль истечения срока, напоминания, обработка возвратов и возврат аккаунта в продажу после проверки.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from datetime import datetime
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import string
+import struct
+import time
 from typing import Any
 
 from app.core.plugin_base import BasePlugin
+from app.core.template_vars import build_template_context, render_template, send_chat_sequence
+
+STEAM_GUARD_ALPHABET = "23456789BCDFGHJKMNPQRTVWXY"
+
+DATA_DIR = Path(
+    os.environ.get("RENTSTEAM_DATA_DIR")
+    or (Path(__file__).resolve().parent.parent.parent / "data" / "rentsteam")
+)
+CONFIG_PATH = DATA_DIR / "config.json"
+GROUPS_PATH = DATA_DIR / "groups.json"
+ACCOUNTS_PATH = DATA_DIR / "accounts.json"
+RENTALS_PATH = DATA_DIR / "rentals.json"
+LOGS_PATH = DATA_DIR / "logs.json"
+
+DEFAULT_TEMPLATES: dict[str, str] = {
+    "delivered": (
+        "✅ Заказ #$order_id оплачен — данные для входа готовы!\n\n"
+        "🎮 Группа: $group_name\n"
+        "👤 Логин: $login\n"
+        "🔑 Пароль: $password\n"
+        "⏳ Аренда до: $expires_at (осталось $remaining)\n\n"
+        "📌 Управление арендой в этом чате:\n"
+        "• $cmd_prefixкод — получить код Steam Guard (в любое время до конца срока)\n"
+        "• $cmd_prefixвремя — сколько времени осталось\n"
+        "• $cmd_prefixаккаунты — список активных аккаунтов и пароли"
+        "$group_notes_block"
+    ),
+    "extended": (
+        "⏳ Аренда аккаунта $login продлена по заказу #$order_id!\n"
+        "➕ Добавлено: $added_time\n"
+        "🕒 Новый срок окончания: $expires_at (осталось $remaining)\n\n"
+        "Запросить код Steam Guard: $cmd_prefixкод"
+    ),
+    "guard_code": (
+        "🔐 Код Steam Guard для $login: $guard_code\n"
+        "⏱ Действует ~$code_ttl сек. • До конца аренды: $remaining"
+    ),
+    "multi_guard_prompt": (
+        "📋 У вас сейчас несколько активных аккаунтов ($active_count):\n"
+        "$accounts_numbered\n\n"
+        "Чтобы получить код, укажите номер или логин:\n"
+        "например: $cmd_prefixкод 1  или  $cmd_prefixкод $example_login"
+    ),
+    "status_info": (
+        "📊 Ваши активные аренды ($active_count):\n"
+        "$accounts_numbered\n\n"
+        "Для кода входа напишите $cmd_prefixкод (или $cmd_prefixкод <номер>)"
+    ),
+    "account_info": (
+        "🔑 Данные ваших активных аренд ($active_count):\n"
+        "$accounts_credentials\n\n"
+        "Для получения кода Steam Guard напишите $cmd_prefixкод (или $cmd_prefixкод <номер>)"
+    ),
+    "expiring_soon": (
+        "⚠️ Напоминание: до конца аренды аккаунта $login осталось $remaining (до $expires_at).\n"
+        "При необходимости вы можете заранее продлить время повторной покупкой лота."
+    ),
+    "expired": (
+        "⌛ Срок аренды аккаунта $login по заказу #$order_id истёк.\n"
+        "Выдача кодов Steam Guard по этой аренде закрыта. Спасибо за заказ!"
+    ),
+    "no_free_accounts": (
+        "⏳ Заказ #$order_id ($group_name) принят!\n"
+        "Сейчас все аккаунты этой группы в аренде — продавец получил уведомление и выдаст доступ в ближайшее время."
+    ),
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "user_stopped": False,
+    "command_prefix": "!",
+    "auto_issue": True,
+    "scale_by_amount": True,
+    "extension_mode": "extend_active",  # extend_active | new_account
+    "allow_multiple_accounts": True,
+    "warn_before_minutes": 10,
+    "auto_return_to_sale": False,
+    "guard_cooldown_sec": 8,
+    "templates": dict(DEFAULT_TEMPLATES),
+    "processed_orders": [],
+}
+
+
+def generate_steam_guard_code(shared_secret: str, timestamp: float | None = None) -> tuple[str, int]:
+    """Generates a 5-char Steam Guard TOTP code and remaining validity seconds (0..30)."""
+    raw_secret = (shared_secret or "").strip().replace(" ", "")
+    if not raw_secret:
+        raise ValueError("Не указан shared_secret")
+    # Pad base64 if missing '='
+    pad = (-len(raw_secret)) % 4
+    try:
+        key = base64.b64decode(raw_secret + ("=" * pad), validate=True)
+    except Exception as exc:
+        raise ValueError(f"Некорректный shared_secret (ожидается base64 из maFile): {exc}") from exc
+    if not key:
+        raise ValueError("Пустой shared_secret")
+
+    now_ts = int(timestamp if timestamp is not None else time.time())
+    time_chunk = now_ts // 30
+    ttl = 30 - (now_ts % 30)
+
+    hmac_digest = hmac.new(key, struct.pack(">Q", time_chunk), hashlib.sha1).digest()
+    start = hmac_digest[19] & 0x0F
+    code_int = struct.unpack(">I", hmac_digest[start : start + 4])[0] & 0x7FFFFFFF
+
+    chars: list[str] = []
+    for _ in range(5):
+        chars.append(STEAM_GUARD_ALPHABET[code_int % len(STEAM_GUARD_ALPHABET)])
+        code_int //= len(STEAM_GUARD_ALPHABET)
+    return "".join(chars), ttl
+
+
+def parse_mafile_payload(raw: str | dict[str, Any]) -> dict[str, str]:
+    """Extracts Steam login, shared_secret, identity_secret, steam_id from a .maFile payload."""
+    data: Any = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("Пустой .maFile")
+        if not text.startswith("{"):
+            # Allow direct base64 shared_secret paste
+            generate_steam_guard_code(text)
+            return {"login": "", "shared_secret": text, "identity_secret": "", "steam_id": ""}
+        try:
+            data = json.loads(text)
+        except Exception as exc:
+            raise ValueError(f"Невалидный JSON в .maFile: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Неверный формат .maFile")
+
+    shared = str(data.get("shared_secret") or "").strip()
+    if not shared:
+        raise ValueError("В .maFile отсутствует поле shared_secret")
+    generate_steam_guard_code(shared)
+
+    login = str(data.get("account_name") or data.get("login") or "").strip()
+    identity = str(data.get("identity_secret") or "").strip()
+    sess = data.get("Session") if isinstance(data.get("Session"), dict) else {}
+    steam_id = str(data.get("steam_id") or data.get("steamid") or sess.get("SteamID") or "").strip()
+    return {
+        "login": login,
+        "shared_secret": shared,
+        "identity_secret": identity,
+        "steam_id": steam_id,
+    }
+
+
+def format_duration_ru(seconds: float) -> str:
+    """Formats seconds into a readable Russian duration string."""
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}д")
+    if hours:
+        parts.append(f"{hours}ч")
+    if mins:
+        parts.append(f"{mins}м")
+    if not parts:
+        parts.append(f"{secs}с")
+    return " ".join(parts)
+
+
+def generate_random_password(length: int = 14) -> str:
+    alphabet = string.ascii_letters + string.digits + "!@#$%"
+    return "".join(secrets.choice(alphabet) for _ in range(max(10, length)))
+
+
+def _uid(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(4)}"
+
+
+_INSTANCE: SteamRentalPlugin | None = None
+
+
+def get_rentsteam_plugin() -> SteamRentalPlugin | None:
+    return _INSTANCE
 
 
 class SteamRentalPlugin(BasePlugin):
-    RENTAL_REPLY = "Здравствуйте! Вот ссылка на аренду: https://example.com/steam-rental"
+    def __init__(self, manifest: dict[str, Any], log_callback: Any = None) -> None:
+        global _INSTANCE
+        super().__init__(manifest, log_callback=log_callback)
+        _INSTANCE = self
+        self.config: dict[str, Any] = {}
+        self.groups: list[dict[str, Any]] = []
+        self.accounts: list[dict[str, Any]] = []
+        self.rentals: list[dict[str, Any]] = []
+        self.logs: list[dict[str, Any]] = []
+        self._account_auth: dict[str, str] = {}
+        self._guard_cooldowns: dict[str, float] = {}
+        self._lock = asyncio.Lock()
+        self._watcher_task: asyncio.Task | None = None
+        self._seeded_paid_orders: set[str] = set()
+        self._initial_sync_done: bool = False
+        self._load_all()
 
+    # ------------------------------------------------------------------ I/O
+    @staticmethod
+    def _read_json(path: Path, default: Any) -> Any:
+        try:
+            if path.is_file():
+                return json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            pass
+        return default
+
+    def _save_json(self, path: Path, data: Any) -> None:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            print(f"[RentSteam] Не удалось сохранить {path.name}: {exc}")
+
+    def _load_all(self) -> None:
+        raw_cfg = self._read_json(CONFIG_PATH, {})
+        cfg = dict(DEFAULT_CONFIG)
+        if isinstance(raw_cfg, dict):
+            cfg.update(raw_cfg)
+        tpls = dict(DEFAULT_TEMPLATES)
+        if isinstance(cfg.get("templates"), dict):
+            tpls.update({str(k): str(v) for k, v in cfg["templates"].items() if isinstance(v, str)})
+        cfg["templates"] = tpls
+        if not isinstance(cfg.get("processed_orders"), list):
+            cfg["processed_orders"] = []
+        self.config = cfg
+
+        groups = self._read_json(GROUPS_PATH, [])
+        self.groups = groups if isinstance(groups, list) else []
+
+        accounts = self._read_json(ACCOUNTS_PATH, [])
+        self.accounts = accounts if isinstance(accounts, list) else []
+
+        rentals = self._read_json(RENTALS_PATH, [])
+        self.rentals = rentals if isinstance(rentals, list) else []
+
+        logs = self._read_json(LOGS_PATH, [])
+        self.logs = logs if isinstance(logs, list) else []
+
+    def _persist_all(self) -> None:
+        self._save_json(CONFIG_PATH, self.config)
+        self._save_json(GROUPS_PATH, self.groups)
+        self._save_json(ACCOUNTS_PATH, self.accounts)
+        self._save_json(RENTALS_PATH, self.rentals[-1000:])
+
+    def _add_log(self, message: str, level: str = "INFO") -> None:
+        self.logs.insert(
+            0,
+            {
+                "ts": datetime.now().strftime("%d.%m. %H:%M:%S"),
+                "level": level.upper(),
+                "message": message,
+            },
+        )
+        self.logs = self.logs[:300]
+        self._save_json(LOGS_PATH, self.logs)
+        try:
+            from app.sockets import emit_log  # noqa: PLC0415
+
+            loop = asyncio.get_running_loop()
+            lvl = "error" if level.upper() == "ERROR" else ("warn" if level.upper() == "WARN" else "info")
+            loop.create_task(
+                emit_log(lvl, message, plugin="RentSteam", category="plugins", dedupe_sec=2.0)
+            )
+        except Exception:
+            pass
+
+    # --------------------------------------------------------------- lifecycle
     async def on_start(self) -> None:
-        await self.log("Плагин аренды Steam запущен")
+        self.config["enabled"] = True
+        self.config["user_stopped"] = False
+        self._save_json(CONFIG_PATH, self.config)
+        if self._watcher_task is None or self._watcher_task.done():
+            self._watcher_task = asyncio.create_task(self._watcher_loop())
+        self._add_log("Плагин RentSteam запущен")
+        await self.log("RentSteam запущен")
 
     async def on_stop(self) -> None:
-        await self.log("Плагин аренды Steam остановлен")
+        self.config["enabled"] = False
+        self.config["user_stopped"] = True
+        self._save_json(CONFIG_PATH, self.config)
+        if self._watcher_task and not self._watcher_task.done():
+            self._watcher_task.cancel()
+        self._watcher_task = None
+        self._add_log("Плагин RentSteam остановлен")
+        await self.log("RentSteam остановлен")
 
-    async def on_event(self, data: dict[str, Any]) -> None:
-        if data.get("type") != "funpay_message":
+    # --------------------------------------------------------------- FunPay helpers
+    async def _get_fp_auth(self) -> tuple[str, str]:
+        gk = str(self._account_auth.get("golden_key") or "").strip()
+        ua = str(self._account_auth.get("user_agent") or "").strip()
+        if gk:
+            return gk, ua
+        try:
+            from sqlalchemy import select  # noqa: PLC0415
+            from app.database import async_session_factory  # noqa: PLC0415
+            from app.models import FunPayAccount  # noqa: PLC0415
+
+            async with async_session_factory() as db:
+                acc = (
+                    await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+                ).scalar_one_or_none()
+            if acc and acc.golden_key:
+                self._account_auth = {
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent or "",
+                    "username": acc.funpay_username or "",
+                }
+                return acc.golden_key, acc.user_agent or ""
+        except Exception:
+            pass
+        return "", ""
+
+    async def _send_fp_chat(self, chat_id: int | str, text: str) -> bool:
+        if not chat_id or not str(text or "").strip():
+            return False
+        gk, ua = await self._get_fp_auth()
+        if not gk:
+            self._add_log(f"Нет авторизации FunPay — сообщение в чат #{chat_id} не отправлено", "WARN")
+            return False
+        try:
+            return await send_chat_sequence(gk, ua, int(chat_id), str(text))
+        except Exception as exc:
+            self._add_log(f"Ошибка отправки в чат #{chat_id}: {exc}", "ERROR")
+            return False
+
+    async def _sync_group_lots_visibility(self, group: dict[str, Any]) -> None:
+        """Автоматически скрывает или включает лоты группы на FunPay по наличию свободных аккаунтов."""
+        if not group.get("auto_hide_empty"):
+            return
+        lot_items = group.get("lot_ids") or []
+        lot_ids = [
+            int(item["id"])
+            for item in lot_items
+            if isinstance(item, dict) and str(item.get("id", "")).isdigit()
+        ]
+        if not lot_ids:
+            return
+        free_count = sum(
+            1
+            for a in self.accounts
+            if a.get("group_id") == group.get("id") and a.get("status") == "free"
+        )
+        target_active = free_count > 0
+        gk, ua = await self._get_fp_auth()
+        if not gk:
+            return
+        try:
+            from app.routers.lots import _patch_lots_cache, _update_lot_sync  # noqa: PLC0415
+
+            updates = []
+            for lid in lot_ids:
+                try:
+                    await asyncio.to_thread(_update_lot_sync, gk, ua, lid, target_active, None)
+                    updates.append({"lot_id": lid, "active": target_active})
+                except Exception as exc:
+                    self._add_log(f"Не удалось {'показать' if target_active else 'скрыть'} лот #{lid}: {exc}", "WARN")
+            if updates:
+                _patch_lots_cache(updates)
+                self._add_log(
+                    f"Группа «{group.get('name')}»: лоты {'возвращены в продажу' if target_active else 'скрыты (0 свободных)'}"
+                )
+        except Exception as exc:
+            self._add_log(f"Ошибка управления лотами группы «{group.get('name')}»: {exc}", "WARN")
+
+    async def _notify_tg(self, text: str) -> None:
+        try:
+            from app.routers.extras import send_tg_event  # noqa: PLC0415
+
+            await send_tg_event("order", text)
+        except Exception:
+            pass
+
+    # --------------------------------------------------------------- state & stats
+    def get_state(self) -> dict[str, Any]:
+        now = time.time()
+        groups_out = []
+        for g in self.groups:
+            gid = g.get("id")
+            grp_accs = [a for a in self.accounts if a.get("group_id") == gid]
+            groups_out.append({
+                **g,
+                "stats": {
+                    "total": len(grp_accs),
+                    "free": sum(1 for a in grp_accs if a.get("status") == "free"),
+                    "rented": sum(1 for a in grp_accs if a.get("status") == "rented"),
+                    "check_needed": sum(1 for a in grp_accs if a.get("status") == "check_needed"),
+                    "disabled": sum(1 for a in grp_accs if a.get("status") == "disabled"),
+                },
+            })
+
+        accounts_out = []
+        for a in self.accounts:
+            code_preview = ""
+            code_ttl = 0
+            code_err = ""
+            if a.get("shared_secret"):
+                try:
+                    code_preview, code_ttl = generate_steam_guard_code(str(a["shared_secret"]), now)
+                except Exception as exc:
+                    code_err = str(exc)
+            active_rental = next(
+                (r for r in self.rentals if r.get("id") == a.get("current_rent_id") and r.get("status") == "active"),
+                None,
+            )
+            accounts_out.append({
+                **a,
+                "guard_code": code_preview,
+                "guard_ttl": code_ttl,
+                "guard_error": code_err,
+                "active_buyer": active_rental.get("buyer") if active_rental else "",
+                "active_expires_at": active_rental.get("expires_at") if active_rental else 0,
+            })
+
+        rentals_sorted = sorted(self.rentals, key=lambda r: float(r.get("started_at") or 0), reverse=True)
+        active_rentals = [r for r in rentals_sorted if r.get("status") == "active" and float(r.get("expires_at") or 0) > now]
+
+        available_lots: list[dict[str, Any]] = []
+        try:
+            from app.cache import get_cache  # noqa: PLC0415
+
+            cached_lots = get_cache("lots") or {}
+            if isinstance(cached_lots.get("lots"), list):
+                available_lots = [
+                    {
+                        "id": str(l.get("id") or ""),
+                        "title": str(l.get("title") or l.get("description") or ""),
+                        "subcategory": str(l.get("subcategory") or ""),
+                        "price": float(l.get("price") or 0.0),
+                        "active": bool(l.get("active")),
+                    }
+                    for l in cached_lots["lots"]
+                    if l.get("id")
+                ]
+        except Exception:
+            pass
+
+        stats = {
+            "groups_count": len(self.groups),
+            "accounts_total": len(self.accounts),
+            "accounts_free": sum(1 for a in self.accounts if a.get("status") == "free"),
+            "accounts_rented": sum(1 for a in self.accounts if a.get("status") == "rented"),
+            "accounts_check": sum(1 for a in self.accounts if a.get("status") == "check_needed"),
+            "rentals_active": len(active_rentals),
+            "rentals_total": len(self.rentals),
+            "codes_issued_total": sum(int(r.get("codes_issued") or 0) for r in self.rentals),
+        }
+
+        return {
+            "config": dict(self.config),
+            "groups": groups_out,
+            "accounts": accounts_out,
+            "rentals": rentals_sorted[:300],
+            "logs": self.logs[:200],
+            "stats": stats,
+            "available_lots": available_lots,
+            "default_templates": DEFAULT_TEMPLATES,
+            "server_now": now,
+            "build": {
+                "plugin_version": self.version,
+                "enabled": bool(self.config.get("enabled")),
+                "data_dir": str(DATA_DIR),
+                "has_account_auth": bool(self._account_auth.get("golden_key")),
+            },
+        }
+
+    # --------------------------------------------------------------- CRUD
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        for k, v in patch.items():
+            if k == "templates" and isinstance(v, dict):
+                self.config["templates"].update({str(a): str(b) for a, b in v.items() if isinstance(b, str)})
+            elif k in DEFAULT_CONFIG:
+                self.config[k] = v
+        self._save_json(CONFIG_PATH, self.config)
+        self._add_log("Настройки RentSteam обновлены")
+        return self.get_state()
+
+    def create_group(self, payload: dict[str, Any]) -> dict[str, Any]:
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise ValueError("Укажите название группы лотов")
+        grp = {
+            "id": _uid("grp"),
+            "name": name,
+            "rent_minutes": max(1, int(payload.get("rent_minutes") or 60)),
+            "max_codes_per_rent": max(0, int(payload.get("max_codes_per_rent") or 0)),
+            "lot_ids": self._normalize_lot_items(payload.get("lot_ids") or []),
+            "lot_keywords": str(payload.get("lot_keywords") or "").strip(),
+            "auto_hide_empty": bool(payload.get("auto_hide_empty", False)),
+            "notes": str(payload.get("notes") or "").strip(),
+            "created_at": time.time(),
+        }
+        self.groups.append(grp)
+        self._persist_all()
+        self._add_log(f"Создана группа лотов «{name}» ({grp['rent_minutes']} мин.)")
+        return grp
+
+    def update_group(self, group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        grp = next((g for g in self.groups if g.get("id") == group_id), None)
+        if not grp:
+            raise ValueError("Группа лотов не найдена")
+        if "name" in payload and str(payload["name"]).strip():
+            grp["name"] = str(payload["name"]).strip()
+        if "rent_minutes" in payload:
+            grp["rent_minutes"] = max(1, int(payload["rent_minutes"] or 60))
+        if "max_codes_per_rent" in payload:
+            grp["max_codes_per_rent"] = max(0, int(payload["max_codes_per_rent"] or 0))
+        if "lot_ids" in payload:
+            grp["lot_ids"] = self._normalize_lot_items(payload["lot_ids"] or [])
+        if "lot_keywords" in payload:
+            grp["lot_keywords"] = str(payload["lot_keywords"] or "").strip()
+        if "auto_hide_empty" in payload:
+            grp["auto_hide_empty"] = bool(payload["auto_hide_empty"])
+        if "notes" in payload:
+            grp["notes"] = str(payload["notes"] or "").strip()
+        self._persist_all()
+        self._add_log(f"Обновлена группа лотов «{grp['name']}»")
+        return grp
+
+    def delete_group(self, group_id: str) -> None:
+        grp = next((g for g in self.groups if g.get("id") == group_id), None)
+        if not grp:
+            raise ValueError("Группа не найдена")
+        if any(a.get("group_id") == group_id and a.get("status") == "rented" for a in self.accounts):
+            raise ValueError("Нельзя удалить группу, пока в ней есть аккаунт в активной аренде")
+        self.groups = [g for g in self.groups if g.get("id") != group_id]
+        for acc in self.accounts:
+            if acc.get("group_id") == group_id:
+                acc["group_id"] = ""
+        self._persist_all()
+        self._add_log(f"Удалена группа лотов «{grp.get('name')}»")
+
+    @staticmethod
+    def _normalize_lot_items(items: list[Any]) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for it in items:
+            if isinstance(it, dict):
+                lid = str(it.get("id") or "").strip()
+                title = str(it.get("title") or "").strip()
+            else:
+                lid = str(it or "").strip()
+                title = ""
+            key = lid or title
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append({"id": lid, "title": title})
+        return out
+
+    def create_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        ma_raw = str(payload.get("mafile_json") or "").strip()
+        parsed = parse_mafile_payload(ma_raw) if ma_raw else {}
+
+        login = str(payload.get("login") or parsed.get("login") or "").strip()
+        password = str(payload.get("password") or "").strip()
+        shared_secret = str(payload.get("shared_secret") or parsed.get("shared_secret") or "").strip()
+        if not login:
+            raise ValueError("Укажите логин Steam (или загрузите .maFile с account_name)")
+        if not password:
+            raise ValueError("Укажите пароль от аккаунта Steam")
+        if shared_secret:
+            generate_steam_guard_code(shared_secret)
+
+        group_id = str(payload.get("group_id") or "").strip()
+        if group_id and not any(g.get("id") == group_id for g in self.groups):
+            raise ValueError("Выбранная группа лотов не найдена")
+
+        acc = {
+            "id": _uid("acc"),
+            "group_id": group_id,
+            "label": str(payload.get("label") or login).strip(),
+            "login": login,
+            "password": password,
+            "shared_secret": shared_secret,
+            "identity_secret": str(payload.get("identity_secret") or parsed.get("identity_secret") or "").strip(),
+            "steam_id": str(payload.get("steam_id") or parsed.get("steam_id") or "").strip(),
+            "status": str(payload.get("status") or "free") if str(payload.get("status") or "free") in ("free", "disabled") else "free",
+            "current_rent_id": "",
+            "total_rents": 0,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+        self.accounts.append(acc)
+        self._persist_all()
+        self._add_log(f"Добавлен Steam-аккаунт {login}")
+        return acc
+
+    def update_account(self, account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        acc = next((a for a in self.accounts if a.get("id") == account_id), None)
+        if not acc:
+            raise ValueError("Аккаунт не найден")
+        if "mafile_json" in payload and str(payload["mafile_json"] or "").strip():
+            parsed = parse_mafile_payload(str(payload["mafile_json"]))
+            if parsed.get("shared_secret"):
+                acc["shared_secret"] = parsed["shared_secret"]
+            if parsed.get("identity_secret"):
+                acc["identity_secret"] = parsed["identity_secret"]
+            if parsed.get("steam_id"):
+                acc["steam_id"] = parsed["steam_id"]
+            if parsed.get("login") and not payload.get("login"):
+                acc["login"] = parsed["login"]
+        for field in ("label", "login", "password", "group_id", "shared_secret", "identity_secret", "steam_id"):
+            if field in payload:
+                val = str(payload[field] or "").strip()
+                if field == "shared_secret" and val:
+                    generate_steam_guard_code(val)
+                acc[field] = val
+        if "status" in payload and acc.get("status") != "rented":
+            st = str(payload["status"] or "")
+            if st in ("free", "check_needed", "disabled"):
+                acc["status"] = st
+        acc["updated_at"] = time.time()
+        self._persist_all()
+        self._add_log(f"Обновлён аккаунт {acc.get('login')}")
+        return acc
+
+    def delete_account(self, account_id: str) -> None:
+        acc = next((a for a in self.accounts if a.get("id") == account_id), None)
+        if not acc:
+            raise ValueError("Аккаунт не найден")
+        if acc.get("status") == "rented":
+            raise ValueError("Нельзя удалить аккаунт во время активной аренды — сначала завершите аренду")
+        self.accounts = [a for a in self.accounts if a.get("id") != account_id]
+        self._persist_all()
+        self._add_log(f"Удалён аккаунт {acc.get('login')}")
+
+    async def release_account_to_sale(self, account_id: str, new_password: str = "") -> dict[str, Any]:
+        """Подтверждает проверку доступа (с опциональной сменой пароля) и возвращает аккаунт в продажу."""
+        async with self._lock:
+            acc = next((a for a in self.accounts if a.get("id") == account_id), None)
+            if not acc:
+                raise ValueError("Аккаунт не найден")
+            if new_password.strip():
+                acc["password"] = new_password.strip()
+            acc["status"] = "free"
+            acc["current_rent_id"] = ""
+            acc["updated_at"] = time.time()
+            # Mark any leftover active/expired rental for this account as finished
+            for r in self.rentals:
+                if r.get("account_id") == account_id and r.get("status") in ("active", "expired"):
+                    r["status"] = "finished"
+            self._persist_all()
+            self._add_log(f"Аккаунт {acc.get('login')} проверен и возвращён в продажу")
+            grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+        if grp:
+            await self._sync_group_lots_visibility(grp)
+        return acc
+
+    # --------------------------------------------------------------- formatting & matching
+    def _prefix(self) -> str:
+        return str(self.config.get("command_prefix") or "!").strip() or "!"
+
+    def _render_tpl(self, tpl_key: str, **fields: Any) -> str:
+        tpl = str((self.config.get("templates") or {}).get(tpl_key) or DEFAULT_TEMPLATES.get(tpl_key) or "")
+        ctx = build_template_context(
+            username=str(fields.get("buyer") or fields.get("username") or "Покупатель"),
+            chat_id=fields.get("chat_id", ""),
+            chat_name=str(fields.get("buyer") or fields.get("username") or "Покупатель"),
+            order_id=str(fields.get("order_id") or ""),
+            order_title=str(fields.get("group_name") or ""),
+            cmd_prefix=self._prefix(),
+            **{k: v for k, v in fields.items() if k not in ("buyer", "username", "chat_id", "order_id")},
+        )
+        return render_template(tpl, ctx)
+
+    @staticmethod
+    def _clean_order_desc(desc: str) -> tuple[str, int]:
+        raw = str(desc or "").strip()
+        amount = 1
+        m = re.search(r",\s*(\d+)\s*шт\.?\s*$", raw, re.IGNORECASE)
+        if m:
+            amount = max(1, int(m.group(1)))
+            raw = raw[: m.start()].strip()
+        return raw, amount
+
+    def _match_group_for_order(self, order: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
+        desc_raw = str(order.get("description") or "")
+        clean_desc, parsed_amount = self._clean_order_desc(desc_raw)
+        amount = max(1, int(order.get("amount") or parsed_amount or 1))
+        low_desc = clean_desc.lower()
+        order_lot_id = str(order.get("lot_id") or "").strip()
+
+        best_group: dict[str, Any] | None = None
+        best_score = 0
+
+        for grp in self.groups:
+            score = 0
+            for item in grp.get("lot_ids") or []:
+                if not isinstance(item, dict):
+                    continue
+                lid = str(item.get("id") or "").strip()
+                ltitle = str(item.get("title") or "").strip().lower()
+                if order_lot_id and lid and order_lot_id == lid:
+                    score = max(score, 1000)
+                if ltitle:
+                    clean_lot_title, _ = self._clean_order_desc(ltitle)
+                    if clean_lot_title and clean_lot_title == low_desc:
+                        score = max(score, 500 + len(clean_lot_title))
+                    elif clean_lot_title and (clean_lot_title in low_desc or low_desc in clean_lot_title):
+                        score = max(score, 200 + min(len(clean_lot_title), len(low_desc)))
+            kw_raw = str(grp.get("lot_keywords") or "").strip()
+            if kw_raw:
+                for kw in [k.strip().lower() for k in kw_raw.split(",") if k.strip()]:
+                    if kw in low_desc:
+                        score = max(score, 100 + len(kw))
+            if score > best_score:
+                best_score = score
+                best_group = grp
+
+        return best_group, amount
+
+    def _find_active_rentals_for_buyer(self, chat_id: int | str, buyer: str = "") -> list[dict[str, Any]]:
+        now = time.time()
+        cid_str = str(chat_id or "").strip()
+        b_low = str(buyer or "").strip().lower()
+        matched: list[dict[str, Any]] = []
+        for r in self.rentals:
+            if r.get("status") != "active" or float(r.get("expires_at") or 0) <= now:
+                continue
+            r_cid = str(r.get("chat_id") or "").strip()
+            r_buyer = str(r.get("buyer") or "").strip().lower()
+            if cid_str and r_cid and cid_str == r_cid:
+                matched.append(r)
+            elif b_low and r_buyer and b_low == r_buyer:
+                matched.append(r)
+        return sorted(matched, key=lambda x: float(x.get("started_at") or 0))
+
+    def _format_rentals_lines(self, rentals: list[dict[str, Any]], with_passwords: bool = False) -> str:
+        now = time.time()
+        lines: list[str] = []
+        for idx, r in enumerate(rentals, 1):
+            rem = format_duration_ru(float(r.get("expires_at") or 0) - now)
+            exp_dt = datetime.fromtimestamp(float(r.get("expires_at") or 0)).strftime("%d.%m %H:%M")
+            if with_passwords:
+                acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+                pwd = str((acc or {}).get("password") or "—")
+                lines.append(
+                    f"{idx}) Логин: {r.get('login')} | Пароль: {pwd} | до {exp_dt} (осталось {rem})"
+                )
+            else:
+                lines.append(
+                    f"{idx}) {r.get('login')} ({r.get('group_name')}) — осталось {rem} (до {exp_dt})"
+                )
+        return "\n".join(lines)
+
+    # --------------------------------------------------------------- Order & Rental Execution
+    async def issue_rental_manual(
+        self,
+        *,
+        group_id: str,
+        buyer: str,
+        chat_id: int | str,
+        order_id: str = "",
+        minutes: int | None = None,
+        account_id: str = "",
+        notify_chat: bool = True,
+    ) -> dict[str, Any]:
+        """Вручную выдаёт свободную аренду и при желании отправляет данные покупателю в чат."""
+        async with self._lock:
+            grp = next((g for g in self.groups if g.get("id") == group_id), None)
+            if not grp:
+                raise ValueError("Группа лотов не найдена")
+            if account_id:
+                acc = next((a for a in self.accounts if a.get("id") == account_id and a.get("status") == "free"), None)
+                if not acc:
+                    raise ValueError("Выбранный аккаунт не свободен")
+            else:
+                acc = next((a for a in self.accounts if a.get("group_id") == group_id and a.get("status") == "free"), None)
+                if not acc:
+                    raise ValueError("В группе нет свободных аккаунтов")
+
+            dur_min = max(1, int(minutes or grp.get("rent_minutes") or 60))
+            now = time.time()
+            expires_at = now + dur_min * 60
+            oid = (order_id or f"MAN-{secrets.token_hex(3).upper()}").lstrip("#")
+            rental = {
+                "id": _uid("rnt"),
+                "order_id": oid,
+                "chat_id": str(chat_id or ""),
+                "buyer": str(buyer or "Покупатель"),
+                "group_id": grp["id"],
+                "group_name": grp["name"],
+                "account_id": acc["id"],
+                "account_label": acc.get("label") or acc["login"],
+                "login": acc["login"],
+                "amount": 1,
+                "started_at": now,
+                "expires_at": expires_at,
+                "codes_issued": 0,
+                "max_codes": int(grp.get("max_codes_per_rent") or 0),
+                "extended_count": 0,
+                "status": "active",
+                "warned_expiring": False,
+                "delivered_at": now,
+            }
+            acc["status"] = "rented"
+            acc["current_rent_id"] = rental["id"]
+            acc["total_rents"] = int(acc.get("total_rents") or 0) + 1
+            acc["updated_at"] = now
+            self.rentals.append(rental)
+            self._persist_all()
+
+        exp_str = datetime.fromtimestamp(rental["expires_at"]).strftime("%d.%m %H:%M")
+        rem_str = format_duration_ru(rental["expires_at"] - time.time())
+        notes = str(grp.get("notes") or "").strip()
+        notes_block = f"\n\n📝 Примечание: {notes}" if notes else ""
+        if notify_chat and chat_id:
+            msg = self._render_tpl(
+                "delivered",
+                buyer=rental["buyer"],
+                chat_id=chat_id,
+                order_id=oid,
+                group_name=grp["name"],
+                login=acc["login"],
+                password=acc["password"],
+                expires_at=exp_str,
+                remaining=rem_str,
+                group_notes_block=notes_block,
+            )
+            await self._send_fp_chat(chat_id, msg)
+        self._add_log(f"Выдан аккаунт {acc['login']} покупателю {rental['buyer']} по заказу #{oid} на {dur_min} мин.")
+        await self._sync_group_lots_visibility(grp)
+        return rental
+
+    async def _handle_paid_order(self, order: dict[str, Any]) -> None:
+        if not self.config.get("auto_issue", True):
+            return
+        oid = str(order.get("order_id") or "").lstrip("#").strip()
+        if not oid:
+            return
+        if oid in set(self.config.get("processed_orders") or []):
             return
 
-        payload = data.get("payload") or {}
-        text = str(payload.get("text", "")).strip()
-        chat_id = payload.get("chat_id")
+        grp, amount = self._match_group_for_order(order)
+        if not grp:
+            return
 
-        if "аренда" in text.lower():
-            await self.log(f"Найдено ключевое слово 'аренда' в чате {chat_id}")
-            await self.log(f"Отправлен автоответ в чат {chat_id}: {self.RENTAL_REPLY}")
+        buyer = str(order.get("buyer") or "Покупатель")
+        chat_id = order.get("buyer_chat_id") or ""
+        if not chat_id and buyer:
+            try:
+                from app.routers.chats import _find_chat_by_username_sync  # noqa: PLC0415
+
+                gk, ua = await self._get_fp_auth()
+                if gk:
+                    chat_id = await asyncio.to_thread(_find_chat_by_username_sync, gk, ua, buyer) or ""
+            except Exception:
+                pass
+
+        dur_per_unit = max(1, int(grp.get("rent_minutes") or 60))
+        add_minutes = dur_per_unit * amount if self.config.get("scale_by_amount", True) else dur_per_unit
+
+        action_kind = ""
+        rental: dict[str, Any] | None = None
+        acc: dict[str, Any] | None = None
+
+        async with self._lock:
+            processed = set(self.config.get("processed_orders") or [])
+            if oid in processed:
+                return
+            processed.add(oid)
+            self.config["processed_orders"] = list(processed)[-2000:]
+
+            now = time.time()
+            # Проверяем продление активной аренды этой же группы у этого покупателя
+            if self.config.get("extension_mode") == "extend_active":
+                active_same = [
+                    r
+                    for r in self._find_active_rentals_for_buyer(chat_id, buyer)
+                    if r.get("group_id") == grp.get("id")
+                ]
+                if active_same:
+                    rental = active_same[-1]
+                    rental["expires_at"] = float(rental.get("expires_at") or now) + add_minutes * 60
+                    rental["extended_count"] = int(rental.get("extended_count") or 0) + 1
+                    rental["warned_expiring"] = False
+                    acc = next((a for a in self.accounts if a.get("id") == rental.get("account_id")), None)
+                    action_kind = "extended"
+
+            if not action_kind:
+                acc = next(
+                    (a for a in self.accounts if a.get("group_id") == grp.get("id") and a.get("status") == "free"),
+                    None,
+                )
+                if not acc:
+                    action_kind = "no_free"
+                else:
+                    expires_at = now + add_minutes * 60
+                    rental = {
+                        "id": _uid("rnt"),
+                        "order_id": oid,
+                        "chat_id": str(chat_id or ""),
+                        "buyer": buyer,
+                        "group_id": grp["id"],
+                        "group_name": grp["name"],
+                        "account_id": acc["id"],
+                        "account_label": acc.get("label") or acc["login"],
+                        "login": acc["login"],
+                        "amount": amount,
+                        "started_at": now,
+                        "expires_at": expires_at,
+                        "codes_issued": 0,
+                        "max_codes": int(grp.get("max_codes_per_rent") or 0),
+                        "extended_count": 0,
+                        "status": "active",
+                        "warned_expiring": False,
+                        "delivered_at": now,
+                    }
+                    acc["status"] = "rented"
+                    acc["current_rent_id"] = rental["id"]
+                    acc["total_rents"] = int(acc.get("total_rents") or 0) + 1
+                    acc["updated_at"] = now
+                    self.rentals.append(rental)
+                    action_kind = "delivered"
+
+            self._persist_all()
+
+        if action_kind == "no_free":
+            self._add_log(f"Заказ #{oid}: нет свободных аккаунтов в группе «{grp['name']}»", "WARN")
+            await self._notify_tg(f"⚠️ RentSteam: по заказу #{oid} ({buyer}) нет свободных аккаунтов в группе «{grp['name']}»!")
+            if chat_id:
+                msg = self._render_tpl("no_free_accounts", buyer=buyer, chat_id=chat_id, order_id=oid, group_name=grp["name"])
+                await self._send_fp_chat(chat_id, msg)
+            return
+
+        assert rental is not None
+        exp_str = datetime.fromtimestamp(float(rental["expires_at"])).strftime("%d.%m %H:%M")
+        rem_str = format_duration_ru(float(rental["expires_at"]) - time.time())
+        if action_kind == "extended":
+            msg = self._render_tpl(
+                "extended",
+                buyer=buyer,
+                chat_id=chat_id,
+                order_id=oid,
+                group_name=grp["name"],
+                login=rental["login"],
+                added_time=format_duration_ru(add_minutes * 60),
+                expires_at=exp_str,
+                remaining=rem_str,
+            )
+            if chat_id:
+                await self._send_fp_chat(chat_id, msg)
+            self._add_log(f"Продлена аренда {rental['login']} для {buyer} (+{add_minutes} мин., заказ #{oid})")
+            return
+
+        assert acc is not None
+        notes = str(grp.get("notes") or "").strip()
+        notes_block = f"\n\n📝 Примечание: {notes}" if notes else ""
+        if chat_id:
+            msg = self._render_tpl(
+                "delivered",
+                buyer=buyer,
+                chat_id=chat_id,
+                order_id=oid,
+                group_name=grp["name"],
+                login=acc["login"],
+                password=acc["password"],
+                expires_at=exp_str,
+                remaining=rem_str,
+                group_notes_block=notes_block,
+            )
+            await self._send_fp_chat(chat_id, msg)
+        self._add_log(f"Автовыдача {acc['login']} для {buyer} (заказ #{oid}, {add_minutes} мин.)")
+        await self._sync_group_lots_visibility(grp)
+
+    async def _handle_refund_order(self, order_id: str) -> None:
+        oid = str(order_id or "").lstrip("#").strip()
+        if not oid:
+            return
+        changed_groups: list[dict[str, Any]] = []
+        async with self._lock:
+            for r in self.rentals:
+                if r.get("order_id") == oid and r.get("status") == "active":
+                    r["status"] = "cancelled"
+                    acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+                    if acc:
+                        acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+                        acc["current_rent_id"] = ""
+                        acc["updated_at"] = time.time()
+                        grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                        if grp:
+                            changed_groups.append(grp)
+                    self._add_log(f"Возврат по заказу #{oid} — аренда {r.get('login')} остановлена", "WARN")
+            self._persist_all()
+        for grp in changed_groups:
+            await self._sync_group_lots_visibility(grp)
+
+    async def extend_rental(self, rental_id: str, add_minutes: int, notify_chat: bool = True) -> dict[str, Any]:
+        async with self._lock:
+            r = next((x for x in self.rentals if x.get("id") == rental_id), None)
+            if not r:
+                raise ValueError("Аренда не найдена")
+            now = time.time()
+            base = max(now, float(r.get("expires_at") or now))
+            r["expires_at"] = base + max(1, int(add_minutes)) * 60
+            r["status"] = "active"
+            r["warned_expiring"] = False
+            r["extended_count"] = int(r.get("extended_count") or 0) + 1
+            acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+            if acc:
+                acc["status"] = "rented"
+                acc["current_rent_id"] = r["id"]
+            self._persist_all()
+        if notify_chat and r.get("chat_id"):
+            exp_str = datetime.fromtimestamp(float(r["expires_at"])).strftime("%d.%m %H:%M")
+            rem_str = format_duration_ru(float(r["expires_at"]) - time.time())
+            msg = self._render_tpl(
+                "extended",
+                buyer=r.get("buyer"),
+                chat_id=r.get("chat_id"),
+                order_id=r.get("order_id"),
+                group_name=r.get("group_name"),
+                login=r.get("login"),
+                added_time=format_duration_ru(max(1, int(add_minutes)) * 60),
+                expires_at=exp_str,
+                remaining=rem_str,
+            )
+            await self._send_fp_chat(r["chat_id"], msg)
+        self._add_log(f"Аренда {r.get('login')} продлена на +{add_minutes} мин.")
+        return r
+
+    async def finish_rental(self, rental_id: str, notify_chat: bool = True) -> dict[str, Any]:
+        grp = None
+        async with self._lock:
+            r = next((x for x in self.rentals if x.get("id") == rental_id), None)
+            if not r:
+                raise ValueError("Аренда не найдена")
+            r["status"] = "expired"
+            r["expires_at"] = min(float(r.get("expires_at") or time.time()), time.time())
+            acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+            if acc:
+                acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+                acc["current_rent_id"] = ""
+                acc["updated_at"] = time.time()
+                grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+            self._persist_all()
+        if notify_chat and r.get("chat_id"):
+            msg = self._render_tpl(
+                "expired",
+                buyer=r.get("buyer"),
+                chat_id=r.get("chat_id"),
+                order_id=r.get("order_id"),
+                group_name=r.get("group_name"),
+                login=r.get("login"),
+            )
+            await self._send_fp_chat(r["chat_id"], msg)
+        self._add_log(f"Аренда {r.get('login')} завершена досрочно")
+        if grp:
+            await self._sync_group_lots_visibility(grp)
+        return r
+
+    async def send_guard_for_rental(self, rental_id: str) -> dict[str, Any]:
+        async with self._lock:
+            r = next((x for x in self.rentals if x.get("id") == rental_id), None)
+            if not r:
+                raise ValueError("Аренда не найдена")
+            acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+            if not acc or not acc.get("shared_secret"):
+                raise ValueError("У аккаунта не настроен shared_secret (maFile)")
+            code, ttl = generate_steam_guard_code(str(acc["shared_secret"]))
+            r["codes_issued"] = int(r.get("codes_issued") or 0) + 1
+            self._persist_all()
+        rem_str = format_duration_ru(max(0.0, float(r.get("expires_at") or 0) - time.time()))
+        msg = self._render_tpl(
+            "guard_code",
+            buyer=r.get("buyer"),
+            chat_id=r.get("chat_id"),
+            order_id=r.get("order_id"),
+            group_name=r.get("group_name"),
+            login=acc["login"],
+            guard_code=code,
+            code_ttl=ttl,
+            remaining=rem_str,
+        )
+        sent = await self._send_fp_chat(r.get("chat_id") or "", msg)
+        self._add_log(f"Отправлен код Steam Guard {code} для {acc['login']} в чат #{r.get('chat_id')}")
+        return {"ok": sent, "code": code, "ttl": ttl}
+
+    # --------------------------------------------------------------- Chat Commands
+    @staticmethod
+    def _parse_buyer_command(text: str, prefix: str) -> tuple[str, str]:
+        raw = (text or "").strip()
+        if not raw:
+            return "", ""
+        norm = re.sub(r"^([!/]+)\s+", r"\1", raw)
+        if not norm.startswith(("!", "/", prefix)):
+            return "", ""
+        body = norm[len(prefix) if norm.startswith(prefix) else 1 :].strip()
+        if not body:
+            return "", ""
+        parts = body.split(None, 1)
+        head = parts[0].strip(".,!?:;").lower()
+        args = parts[1].strip() if len(parts) > 1 else ""
+        return head, args
+
+    def _resolve_buyer_command(
+        self,
+        text: str,
+        chat_id: int | str,
+        buyer: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any] | None:
+        head, args = self._parse_buyer_command(text, self._prefix())
+        if not head:
+            return None
+
+        is_guard_cmd = head in ("код", "code", "guard", "g", "steam", "стим", "гвард")
+        is_time_cmd = head in ("время", "time", "статус", "status", "осталось")
+        is_acc_cmd = head in ("аккаунт", "аккаунты", "account", "accounts", "данные", "логин")
+        is_help_cmd = head in ("аренда", "rent", "помощь", "help", "команды")
+        if not (is_guard_cmd or is_time_cmd or is_acc_cmd or is_help_cmd):
+            return None
+
+        active = self._find_active_rentals_for_buyer(chat_id, buyer)
+        if not active:
+            if is_help_cmd and head not in ("аренда", "rent"):
+                return None  # Не мешаем AutoResponder !help в обычных чатах без аренды
+            # Проверяем, была ли у этого покупателя недавно истёкшая аренда
+            had_recent = any(
+                (str(r.get("chat_id") or "") == str(chat_id or "") or (buyer and str(r.get("buyer") or "").lower() == buyer.lower()))
+                and r.get("status") == "expired"
+                for r in self.rentals[-100:]
+            )
+            if had_recent and (is_guard_cmd or is_time_cmd or is_acc_cmd):
+                return {
+                    "kind": "expired_notice",
+                    "reply": "⌛ Срок вашей аренды уже истёк — доступ к Steam Guard и данным закрыт. Оформите новый заказ для продолжения.",
+                }
+            return None
+
+        if is_time_cmd or (is_help_cmd and active):
+            return {
+                "kind": "status_info",
+                "reply": self._render_tpl(
+                    "status_info",
+                    buyer=buyer,
+                    chat_id=chat_id,
+                    active_count=len(active),
+                    accounts_numbered=self._format_rentals_lines(active, with_passwords=False),
+                ),
+            }
+
+        if is_acc_cmd:
+            return {
+                "kind": "account_info",
+                "reply": self._render_tpl(
+                    "account_info",
+                    buyer=buyer,
+                    chat_id=chat_id,
+                    active_count=len(active),
+                    accounts_credentials=self._format_rentals_lines(active, with_passwords=True),
+                ),
+            }
+
+        # Команда !код [номер | логин]
+        chosen: dict[str, Any] | None = None
+        if len(active) == 1 and not args:
+            chosen = active[0]
+        elif args:
+            if args.isdigit():
+                idx = int(args) - 1
+                if 0 <= idx < len(active):
+                    chosen = active[idx]
+            else:
+                q = args.lower()
+                for r in active:
+                    if q in str(r.get("login") or "").lower() or q in str(r.get("account_label") or "").lower():
+                        chosen = r
+                        break
+        if chosen is None:
+            return {
+                "kind": "multi_prompt",
+                "reply": self._render_tpl(
+                    "multi_guard_prompt",
+                    buyer=buyer,
+                    chat_id=chat_id,
+                    active_count=len(active),
+                    accounts_numbered=self._format_rentals_lines(active, with_passwords=False),
+                    example_login=active[0].get("login") or "login",
+                ),
+            }
+
+        cd_sec = max(0.0, float(self.config.get("guard_cooldown_sec") or 0))
+        if not dry_run and cd_sec > 0:
+            last = self._guard_cooldowns.get(chosen["id"], 0.0)
+            if (time.time() - last) < cd_sec:
+                wait_left = max(1, int(cd_sec - (time.time() - last)))
+                return {"kind": "cooldown", "reply": f"⏱ Подождите {wait_left} сек. перед следующим запросом кода для {chosen['login']}."}
+
+        max_c = int(chosen.get("max_codes") or 0)
+        if max_c > 0 and int(chosen.get("codes_issued") or 0) >= max_c:
+            return {"kind": "limit", "reply": f"⚠️ Достигнут лимит выдачи кодов ({max_c}) для аккаунта {chosen['login']}."}
+
+        acc = next((a for a in self.accounts if a.get("id") == chosen.get("account_id")), None)
+        if not acc or not acc.get("shared_secret"):
+            return {"kind": "no_secret", "reply": f"⚠️ Для аккаунта {chosen['login']} не настроен Steam Guard (обратитесь к продавцу)."}
+
+        code, ttl = generate_steam_guard_code(str(acc["shared_secret"]))
+        if not dry_run:
+            self._guard_cooldowns[chosen["id"]] = time.time()
+            chosen["codes_issued"] = int(chosen.get("codes_issued") or 0) + 1
+            self._persist_all()
+
+        rem_str = format_duration_ru(max(0.0, float(chosen.get("expires_at") or 0) - time.time()))
+        return {
+            "kind": "guard_code",
+            "rental_id": chosen["id"],
+            "code": code,
+            "reply": self._render_tpl(
+                "guard_code",
+                buyer=buyer,
+                chat_id=chat_id,
+                order_id=chosen.get("order_id"),
+                group_name=chosen.get("group_name"),
+                login=acc["login"],
+                guard_code=code,
+                code_ttl=ttl,
+                remaining=rem_str,
+            ),
+        }
+
+    def simulate_command(self, text: str, chat_id: str = "", buyer: str = "Покупатель") -> dict[str, Any]:
+        res = self._resolve_buyer_command(text, chat_id, buyer, dry_run=True)
+        if not res:
+            return {"matched": False, "kind": "none", "reply": ""}
+        return {"matched": True, **res}
+
+    # --------------------------------------------------------------- Watcher & Events
+    async def _watcher_loop(self) -> None:
+        while True:
+            try:
+                if not self.config.get("enabled"):
+                    await asyncio.sleep(5)
+                    continue
+                now = time.time()
+                warn_sec = max(0, int(self.config.get("warn_before_minutes") or 0)) * 60
+                to_warn: list[dict[str, Any]] = []
+                to_expire: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+
+                async with self._lock:
+                    changed = False
+                    for r in self.rentals:
+                        if r.get("status") != "active":
+                            continue
+                        exp = float(r.get("expires_at") or 0)
+                        if now >= exp:
+                            r["status"] = "expired"
+                            acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+                            grp = None
+                            if acc:
+                                acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+                                acc["current_rent_id"] = ""
+                                acc["updated_at"] = now
+                                grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                            to_expire.append((dict(r), grp))
+                            changed = True
+                        elif warn_sec > 0 and not r.get("warned_expiring") and (exp - now) <= warn_sec:
+                            r["warned_expiring"] = True
+                            to_warn.append(dict(r))
+                            changed = True
+                    if changed:
+                        self._persist_all()
+
+                for r in to_warn:
+                    if r.get("chat_id"):
+                        exp_str = datetime.fromtimestamp(float(r["expires_at"])).strftime("%d.%m %H:%M")
+                        rem_str = format_duration_ru(float(r["expires_at"]) - time.time())
+                        msg = self._render_tpl(
+                            "expiring_soon",
+                            buyer=r.get("buyer"),
+                            chat_id=r.get("chat_id"),
+                            order_id=r.get("order_id"),
+                            group_name=r.get("group_name"),
+                            login=r.get("login"),
+                            expires_at=exp_str,
+                            remaining=rem_str,
+                        )
+                        await self._send_fp_chat(r["chat_id"], msg)
+
+                for r, grp in to_expire:
+                    if r.get("chat_id"):
+                        msg = self._render_tpl(
+                            "expired",
+                            buyer=r.get("buyer"),
+                            chat_id=r.get("chat_id"),
+                            order_id=r.get("order_id"),
+                            group_name=r.get("group_name"),
+                            login=r.get("login"),
+                        )
+                        await self._send_fp_chat(r["chat_id"], msg)
+                    auto_ret = bool(self.config.get("auto_return_to_sale"))
+                    self._add_log(
+                        f"Аренда {r.get('login')} ({r.get('buyer')}) завершена — "
+                        + ("аккаунт возвращён в продажу" if auto_ret else "ожидает проверки доступа"),
+                        "INFO" if auto_ret else "WARN",
+                    )
+                    if not auto_ret:
+                        await self._notify_tg(
+                            f"🔓 RentSteam: аренда {r.get('login')} ({r.get('buyer')}) истекла.\n"
+                            "Проверьте доступ / смените пароль и верните аккаунт в продажу в интерфейсе."
+                        )
+                    if grp:
+                        await self._sync_group_lots_visibility(grp)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._add_log(f"Ошибка фонового таймера: {exc}", "WARN")
+            await asyncio.sleep(20)
+
+    async def on_event(self, data: dict[str, Any]) -> None:
+        acc = data.get("account") or {}
+        if acc.get("golden_key"):
+            self._account_auth = {
+                "golden_key": acc["golden_key"],
+                "user_agent": acc.get("user_agent", ""),
+                "username": acc.get("username", ""),
+            }
+
+        if not self.config.get("enabled"):
+            return
+
+        etype = data.get("type")
+        if etype == "new_order":
+            order = data.get("order") or {}
+            if "PAID" in str(order.get("status") or "").upper():
+                await self._handle_paid_order(order)
+            return
+
+        if etype == "sync_paid_orders":
+            orders = data.get("orders") or []
+            if not self._initial_sync_done:
+                self._initial_sync_done = True
+                for o in orders:
+                    oid = str(o.get("order_id") or "").lstrip("#").strip()
+                    if oid:
+                        self._seeded_paid_orders.add(oid)
+                return
+            for o in orders:
+                oid = str(o.get("order_id") or "").lstrip("#").strip()
+                st = str(o.get("status") or "").upper()
+                if "REFUND" in st:
+                    await self._handle_refund_order(oid)
+                elif "PAID" in st and oid and oid not in self._seeded_paid_orders:
+                    self._seeded_paid_orders.add(oid)
+                    await self._handle_paid_order(o)
+            return
+
+        if etype == "order_refunded":
+            order = data.get("order") or data
+            await self._handle_refund_order(str(order.get("order_id") or ""))
+            return
+
+        if etype == "new_message":
+            ch = data.get("chat") or {}
+            cid = int(ch.get("chat_id") or 0)
+            text = str(ch.get("last_message") or "").strip()
+            author = str(ch.get("author") or ch.get("name") or "Покупатель")
+            if not cid or not text:
+                return
+            low_author = author.lower()
+            if "funpay" in low_author or low_author in ("система", "support"):
+                return
+            res = self._resolve_buyer_command(text, cid, author, dry_run=False)
+            if res and res.get("reply"):
+                if await self._send_fp_chat(cid, res["reply"]):
+                    self._add_log(f"Команда ({res.get('kind')}) от {author} → чат #{cid}")

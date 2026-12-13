@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { startPlugin, stopPlugin } from "../api/workerApi";
 import AutoRobuxView from "../components/plugins/AutoRobuxView";
 import AutoResponderView from "../components/plugins/AutoResponderView";
+import RentSteamView from "../components/plugins/RentSteamView";
 import { usePulse } from "../context/PulseContext";
 
 const CATEGORIES = [
@@ -40,6 +41,21 @@ const PLUGIN_META = {
     features: [
       { title: "🎮 Диалог в чате", desc: "Запрос ника, плейса и подтверждения + поддержка ссылок на GamePass." },
       { title: "📊 Мульти-мерчанты", desc: "Перебор ключей RBXCRATE от самого дешёвого курса до порога." },
+    ],
+  },
+  RentSteam: {
+    cat: "rent",
+    icon: "🔑",
+    badge: "Steam • Аренда",
+    shortDesc: "Аренда Steam-аккаунтов: группы лотов и Steam Guard",
+    subtitle: "Сдача собственных Steam-аккаунтов в аренду на FunPay",
+    description:
+      "Сдаёт собственные Steam-аккаунты в аренду: выдаёт реквизиты и коды Steam Guard (.maFile), учитывает время и продления, поддерживает несколько аккаунтов у покупателя и возвращает аккаунт в продажу после проверки.",
+    features: [
+      { title: "📦 Группы лотов", desc: "Привязка лотов FunPay к тарифам со сроком аренды, лимитом кодов и авто-скрытием при 0 свободных." },
+      { title: "🔐 Steam Guard из .maFile", desc: "Покупатель запрашивает код в любой момент до конца срока командой !код (или !код 1 / !код логин)." },
+      { title: "⏱ Таймеры и продления", desc: "Напоминание до окончания срока, автопродление повторным заказом и контроль возвратов." },
+      { title: "🔓 Возврат в продажу", desc: "После аренды статус «Нужна проверка доступа», генератор нового пароля и возврат в 1 клик." },
     ],
   },
   steam_rental: {
@@ -210,7 +226,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-[#18181B] border border-[#27272A] flex items-center justify-center text-lg">
-              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : "🔌"}
+              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : targetConfigPlugin.name === "RentSteam" ? "🔑" : "🔌"}
             </div>
             <div>
               <h1 className="text-lg font-bold text-white">{targetConfigPlugin.name}</h1>
@@ -331,6 +347,24 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
           </div>
         )}
       </div>
+    );
+  }
+
+  if (openedPlugin && (openedPlugin.name === "RentSteam" || openedPlugin.name === "steam_rental")) {
+    return (
+      <RentSteamView
+        plugin={openedPlugin}
+        onBack={() => setOpenedPlugin(null)}
+        onPluginToggled={(nextRunning) =>
+          setPlugins((prev) =>
+            prev.map((item) =>
+              item.name === openedPlugin.name
+                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
+                : item
+            )
+          )
+        }
+      />
     );
   }
 
@@ -493,6 +527,8 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                             className={`w-9 h-9 rounded-xl border flex items-center justify-center text-base shrink-0 ${
                               p.name === "AutoResponder"
                                 ? "bg-gradient-to-br from-cyan-500/20 to-violet-500/25 border-cyan-400/35 shadow-[0_0_16px_-6px_rgba(34,211,238,0.6)]"
+                                : p.name === "RentSteam" || p.name === "steam_rental"
+                                ? "bg-gradient-to-br from-sky-500/20 to-indigo-500/25 border-sky-400/35 shadow-[0_0_16px_-6px_rgba(56,189,248,0.5)]"
                                 : p.name === "AutoRobux API"
                                 ? "bg-gradient-to-br from-blue-500/20 to-indigo-500/25 border-blue-400/35"
                                 : "bg-[#18181B] border-[#27272A]"
@@ -543,10 +579,12 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#22C55E]/10 text-[#22C55E] border border-[#22C55E]/25 shrink-0 whitespace-nowrap">
                           {p.access || "Бесплатно"}
                         </span>
-                        <span className={`inline-flex items-center gap-1 whitespace-nowrap truncate ${active ? "text-[#22C55E]" : "text-zinc-400"}`}>
-                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${active ? "bg-[#22C55E]" : "bg-zinc-500"}`} />
-                          {active ? "Вкл" : "Выкл"}
-                        </span>
+                        {workspaceMode === "funpay" && (
+                          <span className={`inline-flex items-center gap-1 whitespace-nowrap truncate ${active ? "text-[#22C55E]" : "text-zinc-400"}`}>
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${active ? "bg-[#22C55E]" : "bg-zinc-500"}`} />
+                            {active ? "Вкл" : "Выкл"}
+                          </span>
+                        )}
                       </div>
                       <button
                         type="button"
@@ -556,7 +594,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                             setTargetConfigPlugin(p);
                             setTargetSubTab("overview");
                             setPickedAccount(false);
-                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder") {
+                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder" || p.name === "RentSteam" || p.name === "steam_rental") {
                             setOpenedPlugin(p);
                           } else {
                             setSelectedName(p.name);
@@ -586,6 +624,8 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                   className={`w-11 h-11 rounded-xl border flex items-center justify-center text-lg shrink-0 ${
                     selected.name === "AutoResponder"
                       ? "bg-gradient-to-br from-cyan-500/20 to-violet-500/25 border-cyan-400/35"
+                      : selected.name === "RentSteam" || selected.name === "steam_rental"
+                      ? "bg-gradient-to-br from-sky-500/20 to-indigo-500/25 border-sky-400/35"
                       : "bg-[#18181B] border-[#27272A]"
                   }`}
                 >
@@ -624,12 +664,14 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                     {selected.access || "Бесплатно"}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Состояние</span>
-                  <span className={selected.running || selected.enabled || selected.status === "running" ? "text-[#22C55E]" : "text-zinc-400"}>
-                    • {selected.running || selected.enabled || selected.status === "running" ? "Подключён" : "Выключен"}
-                  </span>
-                </div>
+                {workspaceMode === "funpay" && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-400">Состояние</span>
+                    <span className={selected.running || selected.enabled || selected.status === "running" ? "text-[#22C55E]" : "text-zinc-400"}>
+                      • {selected.running || selected.enabled || selected.status === "running" ? "Подключён" : "Выключен"}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {workspaceMode === "target" ? (
@@ -650,7 +692,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                     Выбрать аккаунт ({profile?.funpay_username || "FunPay"}) →
                   </button>
                 </div>
-              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" ? (
+              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" || selected.name === "RentSteam" || selected.name === "steam_rental" ? (
                 <button
                   type="button"
                   onClick={() => setOpenedPlugin(selected)}

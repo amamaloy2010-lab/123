@@ -16,6 +16,11 @@ import time
 from typing import Any
 
 from app.core.plugin_base import BasePlugin
+from app.core.template_vars import (
+    build_template_context,
+    render_template,
+    send_chat_sequence,
+)
 
 DATA_DIR = Path(
     os.environ.get("AUTORESPONDER_DATA_DIR")
@@ -48,6 +53,7 @@ DEFAULT_CONFIG = {
     "user_stopped": False,
     # --- Приветствия ---
     "greeting_enabled": False,
+    "greeting_ignore_system": True,
     "greeting_delay_sec": 2,
     "greeting_only_new": True,
     "greeting_cooldown_days": 0,
@@ -319,43 +325,32 @@ class AutoResponderPlugin(BasePlugin):
         return "", ""
 
     async def _send_fp_chat(self, chat_id: int | str, text: str) -> bool:
-        if not chat_id or not text:
+        if not chat_id or not str(text or "").strip():
             return False
         gk, ua = await self._get_fp_auth()
         if not gk:
             self._add_log("Нет авторизации FunPay — ответ не отправлен", "WARN")
             return False
         try:
-            from app.routers.chats import _send_chat_message_sync  # noqa: PLC0415
-
-            await asyncio.to_thread(_send_chat_message_sync, gk, ua, int(chat_id), text)
-            return True
+            return await send_chat_sequence(gk, ua, int(chat_id), str(text))
         except Exception as exc:
             self._add_log(f"Ошибка отправки в чат #{chat_id}: {exc}", "ERROR")
             return False
 
     @staticmethod
     def _render(template: str, ctx: dict[str, Any]) -> str:
-        out = template or ""
-        for k, v in ctx.items():
-            out = out.replace("{" + k + "}", str(v))
-        return out
+        return render_template(template, ctx)
 
     @staticmethod
     def _ctx(buyer_name: str, **extra: Any) -> dict[str, Any]:
-        now = datetime.now()
-        base = {
-            "buyer_name": buyer_name or "покупатель",
-            "order_title": "",
-            "order_price": "",
-            "time": now.strftime("%H:%M"),
-            "date": now.strftime("%d.%m.%Y"),
-            "rating": "",
-            "review_text": "",
-            "args": "",
-        }
-        base.update({k: v for k, v in extra.items() if v is not None})
-        return base
+        return build_template_context(
+            username=buyer_name or "покупатель",
+            message_text=str(extra.pop("message_text", "") or ""),
+            chat_id=extra.pop("chat_id", ""),
+            chat_name=str(extra.pop("chat_name", "") or buyer_name or "покупатель"),
+            order_id=str(extra.pop("order_id", "") or ""),
+            **extra,
+        )
 
     def _cooldown_ok(self, key: str, seconds: float) -> bool:
         now = time.time()
@@ -416,7 +411,12 @@ class AutoResponderPlugin(BasePlugin):
         if "funpay" in low_author or low_author in ("система", "support"):
             return
 
-        ctx = self._ctx(author)
+        ctx = self._ctx(
+            author,
+            message_text=text,
+            chat_id=cid,
+            chat_name=str(ch.get("name") or author),
+        )
 
         # 1. Команды (высший приоритет)
         if self.config.get("commands_enabled") and await self._try_commands(cid, text, ctx):
@@ -570,7 +570,21 @@ class AutoResponderPlugin(BasePlugin):
 
         self._reviewed.add(dedupe_key)
         self._save_state()
-        ctx = self._ctx(buyer, rating=rating, review_text=review_text)
+        ctx = self._ctx(
+            buyer,
+            chat_id=cid,
+            chat_name=str(rev.get("chat_name") or buyer),
+            order_id=order_id,
+            order_title=str(rev.get("order_title") or ""),
+            order_params=str(rev.get("order_params") or ""),
+            order_desc_and_params=str(rev.get("order_desc_and_params") or ""),
+            order_desc_or_params=str(rev.get("order_desc_or_params") or ""),
+            game=str(rev.get("game") or ""),
+            category=str(rev.get("category") or ""),
+            category_fullname=str(rev.get("category_fullname") or ""),
+            rating=rating,
+            review_text=review_text,
+        )
         delay = max(0, int(self.config.get("review_delay_sec") or 0))
 
         async def _send() -> None:
@@ -639,10 +653,30 @@ class AutoResponderPlugin(BasePlugin):
         ctx = self._ctx("Тестовый покупатель")
         if kind == "greeting":
             tpl = str(self.config.get("greeting_template") or "")
+            ctx = self._ctx(
+                "Тестовый покупатель",
+                message_text="Привет! Есть в наличии?",
+                chat_id=chat_id,
+                chat_name="Тестовый покупатель",
+            )
         elif kind == "review":
             rating = str(self.config.get("_test_rating") or "5")
             tpl = str((self.config.get("review_templates") or {}).get(rating) or "")
-            ctx = {**ctx, "rating": rating, "review_text": "Тестовый отзыв"}
+            ctx = {
+                **ctx,
+                "chat_id": str(chat_id),
+                "order_id": "TEST1234",
+                "order_link": "https://funpay.com/orders/TEST1234/",
+                "order_title": "1000 Robux",
+                "order_params": "Gamepass",
+                "order_desc_and_params": "1000 Robux, Gamepass",
+                "order_desc_or_params": "1000 Robux",
+                "game": "Roblox",
+                "category": "Робуксы",
+                "category_fullname": "Робуксы Roblox",
+                "rating": rating,
+                "review_text": "Тестовый отзыв",
+            }
         else:
             return {"ok": False, "error": "Неизвестный тип теста"}
         if not str(tpl).strip():
