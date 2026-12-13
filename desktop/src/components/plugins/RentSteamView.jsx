@@ -1271,232 +1271,283 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
       const rbOn = Boolean(cfg.review_bonus_enabled);
       const warnOn = cfg.warn_reminders_enabled !== false;
       const warnList = Array.isArray(cfg.warn_minutes_list) && cfg.warn_minutes_list.length > 0 ? cfg.warn_minutes_list : [15, 10, 5];
+      const extMode = cfg.multi_extend_mode || "ask_buyer";
+      const extModes = [
+        {
+          id: "ask_buyer",
+          title: "Спрашивать покупателя",
+          desc: "Бот напишет в чат и попросит выбрать: продлить конкретный аккаунт (!продлить 1), поделить время поровну (!продлить все) или выдать новый.",
+        },
+        {
+          id: "split_evenly",
+          title: "Делить поровну между всеми",
+          desc: "Оплаченное время автоматически делится равными долями на все активные аккаунты покупателя в этой подгруппе (напр. 1ч на 2 акк. = по +30м).",
+        },
+        {
+          id: "earliest_expiring",
+          title: "Продлевать с наименьшим остатком",
+          desc: "Всё оплаченное время сразу добавляется тому аккаунту покупателя, у которого раньше других истекает срок аренды.",
+        },
+      ];
       return (
         <div className="space-y-4">
-          {/* 1. +Время за отзыв */}
-          <div className={`${cardCls} space-y-3`}>
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-white">⭐ Бонус времени за отзыв (+время за отзыв)</h3>
-                <p className="text-[11px] text-zinc-400">
-                  Когда покупатель оставляет отзыв по заказу, система автоматически продлевает ему активную аренду и пишет в чат.
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Switch checked={rbOn} onChange={(v) => saveConfig({ ...cfg, review_bonus_enabled: v })} />
-              </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#111114] border border-[#1F1F24] rounded-2xl px-4 py-2.5">
+            <div className="text-xs text-zinc-400">
+              Команды всегда начинаются с <code className="text-cyan-300 font-semibold">!</code> (пробел после <code className="text-white">!</code> поддерживается). Автовыдача, ×шт. и автовозврат включены.
             </div>
-
-            <div className={`grid sm:grid-cols-3 gap-3 ${!rbOn ? "opacity-60" : ""}`}>
-              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
-                <div className="text-[11px] text-zinc-400">Бонус минут (по умолчанию)</div>
-                <input
-                  type="number"
-                  min={1}
-                  disabled={!rbOn}
-                  value={cfg.review_bonus_minutes ?? 60}
-                  onChange={(e) => setCfgField("review_bonus_minutes", Number(e.target.value || 60))}
-                  className={inputCls}
-                />
-                <div className="flex flex-wrap gap-1">
-                  {[15, 30, 60, 120, 180].map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      disabled={!rbOn}
-                      onClick={() => setCfgField("review_bonus_minutes", m)}
-                      className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300"
-                    >
-                      +{m >= 60 ? `${m / 60}ч` : `${m}м`}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
-                <div className="text-[11px] text-zinc-400">Минимальная оценка для бонуса</div>
-                <select
-                  disabled={!rbOn}
-                  value={cfg.review_bonus_min_stars ?? 5}
-                  onChange={(e) => setCfgField("review_bonus_min_stars", Number(e.target.value))}
-                  className={`${inputCls} [color-scheme:dark]`}
-                >
-                  <option value={5}>Только 5★</option>
-                  <option value={4}>От 4★ и выше (4★–5★)</option>
-                  <option value={3}>От 3★ и выше</option>
-                  <option value={1}>За любой отзыв (1★–5★)</option>
-                </select>
-                <div className="text-[10px] text-zinc-500">В группах лотов можно задать свой бонус</div>
-              </div>
-
-              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs font-medium text-white">1 раз на заказ</div>
-                  <div className="text-[10px] text-zinc-400">Не начислять повторно при правке отзыва</div>
-                </div>
-                <Switch
-                  disabled={!rbOn}
-                  checked={cfg.review_bonus_once_per_order !== false}
-                  onChange={(v) => setCfgField("review_bonus_once_per_order", v)}
-                />
-              </div>
-            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => saveConfig({ ...cfg, command_prefix: "!" })}
+              className="px-4 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 shrink-0"
+            >
+              💾 Сохранить настройки
+            </button>
           </div>
 
-          {/* 2. Напоминания до конца аренды (15 / 10 / 5 мин) */}
-          <div className={`${cardCls} space-y-3`}>
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-white">⏰ Напоминания об окончании аренды и продлении</h3>
-                <p className="text-[11px] text-zinc-400">
-                  Заранее предупреждает покупателя и предлагает <code className="text-cyan-300">!продлить</code>. Просьба подтвердить заказ отправляется уже после завершения аренды.
-                </p>
-              </div>
-              <Switch checked={warnOn} onChange={(v) => saveConfig({ ...cfg, warn_reminders_enabled: v })} />
-            </div>
-            <div className={`flex flex-wrap items-center gap-3 ${!warnOn ? "opacity-60" : ""}`}>
-              <span className="text-xs text-zinc-400">Напоминать за (минут до конца, через запятую):</span>
-              <input
-                type="text"
-                disabled={!warnOn}
-                value={warnList.join(", ")}
-                onChange={(e) => {
-                  const arr = e.target.value
-                    .split(/[^0-9]+/)
-                    .map((x) => Number(x))
-                    .filter((x) => x > 0);
-                  setCfgField("warn_minutes_list", arr);
-                }}
-                className="w-40 bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white font-mono"
-              />
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { label: "15, 10 и 5 мин", val: [15, 10, 5] },
-                  { label: "10 и 5 мин", val: [10, 5] },
-                  { label: "Только 5 мин", val: [5] },
-                ].map((p) => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    disabled={!warnOn}
-                    onClick={() => setCfgField("warn_minutes_list", p.val)}
-                    className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] hover:border-[#22C55E]/50 text-[10px] text-zinc-300"
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          {/* 3. Параметры выдачи, продлений и кулдауна */}
-          <div className={`${cardCls} space-y-3`}>
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-semibold text-white">⚙ Параметры выдачи и команд</h3>
-                <p className="text-[11px] text-zinc-400">
-                  Автовыдача после оплаты, умножение времени на кол-во шт., продление и автовозврат в продажу включены автоматически.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => saveConfig(cfg)}
-                className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 shrink-0"
-              >
-                💾 Сохранить всё
-              </button>
-            </div>
-            <div className="grid sm:grid-cols-3 gap-3">
-              <label className="text-[11px] text-zinc-400">
-                При продлении, если 2+ аккаунта
-                <select
-                  value={cfg.multi_extend_mode || "ask_buyer"}
-                  onChange={(e) => setCfgField("multi_extend_mode", e.target.value)}
-                  className={`${inputCls} mt-1 [color-scheme:dark]`}
-                >
-                  <option value="ask_buyer">Спрашивать покупателя (1 акк или поровну)</option>
-                  <option value="split_evenly">Делить поровну между всеми</option>
-                  <option value="earliest_expiring">Продлевать с наименьшим остатком</option>
-                </select>
-              </label>
-              <label className="text-[11px] text-zinc-400">
-                Префикс команд в чате
-                <input value={cfg.command_prefix ?? "!"} onChange={(e) => setCfgField("command_prefix", e.target.value)} className={`${inputCls} mt-1 font-mono`} />
-              </label>
-              <label className="text-[11px] text-zinc-400">
-                Кулдаун на !код для 1 аккаунта (сек, 180 = 3 мин.)
-                <div className="flex items-center gap-1.5 mt-1">
-                  <input type="number" min={0} value={cfg.guard_cooldown_sec ?? 180} onChange={(e) => setCfgField("guard_cooldown_sec", Number(e.target.value || 0))} className={inputCls} />
-                  {[60, 180, 300].map((s) => (
-                    <button key={s} type="button" onClick={() => setCfgField("guard_cooldown_sec", s)} className="px-2 py-2 rounded-xl bg-[#09090B] border border-[#23232A] hover:border-[#22C55E]/50 text-[10px] text-zinc-300 shrink-0">
-                      {s / 60}м
-                    </button>
-                  ))}
-                </div>
-              </label>
-            </div>
-          </div>
-
-          {/* 4. Чёрный список */}
-          <div className={`${cardCls} space-y-3`}>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-semibold text-white">⛔ Чёрный список аренды ({blacklist.length})</h3>
-                <p className="text-[11px] text-zinc-400">Покупателям из ЧС аккаунты автоматически не выдаются.</p>
-              </div>
-              <div className="flex items-center gap-2 text-xs text-zinc-300">
-                <span>Тихий отказ (без ответа в чат)</span>
-                <Switch checked={Boolean(cfg.blacklist_silent)} onChange={(v) => saveConfig({ ...cfg, blacklist_silent: v })} />
-              </div>
-            </div>
-            <div className="grid sm:grid-cols-12 gap-2">
-              <input value={blForm.buyer} onChange={(e) => setBlForm({ ...blForm, buyer: e.target.value })} placeholder="Ник покупателя" className={`${inputCls} sm:col-span-4`} />
-              <input value={blForm.chat_id} onChange={(e) => setBlForm({ ...blForm, chat_id: e.target.value })} placeholder="chat_id (необяз.)" className={`${inputCls} sm:col-span-3`} />
-              <input value={blForm.reason} onChange={(e) => setBlForm({ ...blForm, reason: e.target.value })} placeholder="Причина" className={`${inputCls} sm:col-span-3`} />
-              <button
-                type="button"
-                disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    const next = await addRentSteamBlacklist(blForm);
-                    applyNewState(next, "Добавлено в ЧС");
-                    setBlForm({ buyer: "", chat_id: "", reason: "" });
-                  } catch (e) {
-                    setNotice(formatWorkerError(e, "Ошибка ЧС"));
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-                className="sm:col-span-2 px-3 py-2 rounded-xl bg-rose-500/20 border border-rose-500/40 text-xs font-semibold text-rose-300"
-              >
-                + В ЧС
-              </button>
-            </div>
-            {blacklist.length > 0 && (
-              <div className="divide-y divide-[#1A1A20] max-h-48 overflow-y-auto">
-                {blacklist.map((b) => (
-                  <div key={b.id} className="py-2 flex items-center justify-between gap-2 text-xs">
-                    <div>
-                      <b className="text-white">{b.buyer || `#${b.chat_id}`}</b>{" "}
-                      {b.chat_id && b.buyer && <span className="text-zinc-500">(чат #{b.chat_id})</span>}
-                      <span className="text-zinc-400"> — {b.reason}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const next = await removeRentSteamBlacklist(b.id);
-                        applyNewState(next, "Удалено из ЧС");
-                      }}
-                      className="text-[11px] text-[#22C55E] hover:underline"
-                    >
-                      Убрать
-                    </button>
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+            {/* Левый столбец: Бонус за отзыв + Напоминания */}
+            <div className="space-y-4">
+              <div className={`${cardCls} space-y-3`}>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">⭐ Бонус времени за отзыв</h3>
+                    <p className="text-[11px] text-zinc-400">
+                      При отзыве автоматически продлевает активную аренду и пишет в чат.
+                    </p>
                   </div>
-                ))}
+                  <Switch checked={rbOn} onChange={(v) => saveConfig({ ...cfg, review_bonus_enabled: v })} />
+                </div>
+
+                <div className={`grid sm:grid-cols-2 gap-2.5 ${!rbOn ? "opacity-60" : ""}`}>
+                  <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
+                    <div className="text-[11px] text-zinc-400">Бонус минут (по умолч.)</div>
+                    <input
+                      type="number"
+                      min={1}
+                      disabled={!rbOn}
+                      value={cfg.review_bonus_minutes ?? 60}
+                      onChange={(e) => setCfgField("review_bonus_minutes", Number(e.target.value || 60))}
+                      className={inputCls}
+                    />
+                    <div className="flex flex-wrap gap-1">
+                      {[15, 30, 60, 120, 180].map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          disabled={!rbOn}
+                          onClick={() => setCfgField("review_bonus_minutes", m)}
+                          className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300"
+                        >
+                          +{m >= 60 ? `${m / 60}ч` : `${m}м`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5">
+                    <div className="text-[11px] text-zinc-400">Минимальная оценка</div>
+                    <select
+                      disabled={!rbOn}
+                      value={cfg.review_bonus_min_stars ?? 5}
+                      onChange={(e) => setCfgField("review_bonus_min_stars", Number(e.target.value))}
+                      className={`${inputCls} [color-scheme:dark]`}
+                    >
+                      <option value={5}>Только 5★</option>
+                      <option value={4}>От 4★ и выше (4★–5★)</option>
+                      <option value={3}>От 3★ и выше</option>
+                      <option value={1}>За любой отзыв (1★–5★)</option>
+                    </select>
+                    <div className="text-[10px] text-zinc-500">В лотах можно задать #Review:N</div>
+                  </div>
+                </div>
+
+                <div className={`bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 flex items-center justify-between gap-2 ${!rbOn ? "opacity-60" : ""}`}>
+                  <div>
+                    <div className="text-xs font-medium text-white">1 раз на заказ</div>
+                    <div className="text-[10px] text-zinc-400">Не начислять повторно при правке отзыва</div>
+                  </div>
+                  <Switch
+                    disabled={!rbOn}
+                    checked={cfg.review_bonus_once_per_order !== false}
+                    onChange={(v) => setCfgField("review_bonus_once_per_order", v)}
+                  />
+                </div>
               </div>
-            )}
+
+              <div className={`${cardCls} space-y-3`}>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">⏰ Напоминания до конца аренды</h3>
+                    <p className="text-[11px] text-zinc-400">
+                      Предупреждает перед концом и предлагает <code className="text-cyan-300">!продлить</code>. Подтверждение заказа — после завершения.
+                    </p>
+                  </div>
+                  <Switch checked={warnOn} onChange={(v) => saveConfig({ ...cfg, warn_reminders_enabled: v })} />
+                </div>
+                <div className={`flex flex-wrap items-center gap-2 ${!warnOn ? "opacity-60" : ""}`}>
+                  <span className="text-[11px] text-zinc-400">За сколько минут напоминать:</span>
+                  <input
+                    type="text"
+                    disabled={!warnOn}
+                    value={warnList.join(", ")}
+                    onChange={(e) => {
+                      const arr = e.target.value
+                        .split(/[^0-9]+/)
+                        .map((x) => Number(x))
+                        .filter((x) => x > 0);
+                      setCfgField("warn_minutes_list", arr);
+                    }}
+                    className="w-32 bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white font-mono"
+                  />
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      { label: "15, 10 и 5м", val: [15, 10, 5] },
+                      { label: "10 и 5м", val: [10, 5] },
+                      { label: "5м", val: [5] },
+                    ].map((p) => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        disabled={!warnOn}
+                        onClick={() => setCfgField("warn_minutes_list", p.val)}
+                        className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] hover:border-[#22C55E]/50 text-[10px] text-zinc-300"
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Правый столбец: Steam Guard + Продление 2+ акк + ЧС */}
+            <div className="space-y-4">
+              <div className={`${cardCls} space-y-3`}>
+                <h3 className="text-sm font-semibold text-white">⚙ Steam Guard и продление</h3>
+
+                <label className="block text-[11px] text-zinc-400">
+                  Кулдаун выдачи !код SteamGuard (сек. на 1 аккаунт)
+                  <div className="flex items-center gap-1.5 mt-1">
+                    <input
+                      type="number"
+                      min={0}
+                      value={cfg.guard_cooldown_sec ?? 180}
+                      onChange={(e) => setCfgField("guard_cooldown_sec", Number(e.target.value || 0))}
+                      className={inputCls}
+                    />
+                    {[60, 180, 300].map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => setCfgField("guard_cooldown_sec", s)}
+                        className={`px-2.5 py-2 rounded-xl border text-[10px] shrink-0 transition ${
+                          Number(cfg.guard_cooldown_sec ?? 180) === s
+                            ? "bg-[#22C55E]/15 border-[#22C55E]/50 text-[#22C55E]"
+                            : "bg-[#09090B] border-[#23232A] text-zinc-300 hover:border-zinc-500"
+                        }`}
+                      >
+                        {s / 60} мин
+                      </button>
+                    ))}
+                  </div>
+                </label>
+
+                <div className="space-y-2">
+                  <label className="block text-[11px] text-zinc-400">
+                    При продлении, если у покупателя 2+ аккаунта
+                    <select
+                      value={extMode}
+                      onChange={(e) => setCfgField("multi_extend_mode", e.target.value)}
+                      className={`${inputCls} mt-1 [color-scheme:dark]`}
+                    >
+                      {extModes.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.title}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="space-y-1.5 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-2.5">
+                    {extModes.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`text-[11px] leading-snug rounded-lg px-2 py-1.5 transition ${
+                          extMode === m.id
+                            ? "bg-[#22C55E]/10 border border-[#22C55E]/30 text-zinc-200"
+                            : "text-zinc-500"
+                        }`}
+                      >
+                        <span className={extMode === m.id ? "text-[#22C55E] font-semibold" : "text-zinc-400 font-medium"}>
+                          • {m.title}:
+                        </span>{" "}
+                        {m.desc}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className={`${cardCls} space-y-3`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">⛔ Чёрный список ({blacklist.length})</h3>
+                    <p className="text-[11px] text-zinc-400">Покупателям из ЧС аккаунты не выдаются.</p>
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px] text-zinc-300">
+                    <span>Тихий отказ</span>
+                    <Switch checked={Boolean(cfg.blacklist_silent)} onChange={(v) => saveConfig({ ...cfg, blacklist_silent: v })} />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input value={blForm.buyer} onChange={(e) => setBlForm({ ...blForm, buyer: e.target.value })} placeholder="Ник" className={`${inputCls} sm:col-span-4`} />
+                  <input value={blForm.chat_id} onChange={(e) => setBlForm({ ...blForm, chat_id: e.target.value })} placeholder="chat_id" className={`${inputCls} sm:col-span-3`} />
+                  <input value={blForm.reason} onChange={(e) => setBlForm({ ...blForm, reason: e.target.value })} placeholder="Причина" className={`${inputCls} sm:col-span-3`} />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const next = await addRentSteamBlacklist(blForm);
+                        applyNewState(next, "Добавлено в ЧС");
+                        setBlForm({ buyer: "", chat_id: "", reason: "" });
+                      } catch (e) {
+                        setNotice(formatWorkerError(e, "Ошибка ЧС"));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="sm:col-span-2 px-3 py-2 rounded-xl bg-rose-500/20 border border-rose-500/40 text-xs font-semibold text-rose-300"
+                  >
+                    + В ЧС
+                  </button>
+                </div>
+                {blacklist.length > 0 && (
+                  <div className="divide-y divide-[#1A1A20] max-h-40 overflow-y-auto">
+                    {blacklist.map((b) => (
+                      <div key={b.id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+                        <div className="truncate">
+                          <b className="text-white">{b.buyer || `#${b.chat_id}`}</b>{" "}
+                          {b.chat_id && b.buyer && <span className="text-zinc-500">(#{b.chat_id})</span>}
+                          <span className="text-zinc-400"> — {b.reason}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = await removeRentSteamBlacklist(b.id);
+                            applyNewState(next, "Удалено из ЧС");
+                          }}
+                          className="text-[11px] text-[#22C55E] hover:underline shrink-0"
+                        >
+                          Убрать
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       );

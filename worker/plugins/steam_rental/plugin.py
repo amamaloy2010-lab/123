@@ -983,7 +983,7 @@ class SteamRentalPlugin(BasePlugin):
 
     # --------------------------------------------------------------- formatting & matching
     def _prefix(self) -> str:
-        return str(self.config.get("command_prefix") or "!").strip() or "!"
+        return "!"
 
     def _warn_thresholds(self) -> list[int]:
         """Возвращает отсортированный по убыванию список минут до конца для напоминаний (напр. [15, 10, 5])."""
