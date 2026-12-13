@@ -140,12 +140,6 @@ const TEMPLATE_META = [
     vars: ["{rating}", "{order_id}", "{added_time}", "{login}", "{expires_at}", "{remaining}"],
   },
   {
-    key: "followup",
-    title: "Follow-up просьба подтвердить и оставить отзыв",
-    rows: 3,
-    vars: ["{username}", "{login}", "{order_id}", "{review_bonus_hint}"],
-  },
-  {
     key: "guard_code",
     title: "Выдача кода Steam Guard (!код)",
     rows: 3,
@@ -164,21 +158,27 @@ const TEMPLATE_META = [
     vars: ["{active_count}", "{accounts_numbered}"],
   },
   {
+    key: "catalog_info",
+    title: "Ответ на !аккаунты (наличие игр и свободных мест)",
+    rows: 3,
+    vars: ["{games_availability}"],
+  },
+  {
     key: "account_info",
-    title: "Ответ на !аккаунты / !данные",
+    title: "Ответ на !данные / !логин (текущие логины и пароли)",
     rows: 3,
     vars: ["{active_count}", "{accounts_credentials}"],
   },
   {
     key: "expiring_soon",
-    title: "Предупреждение до окончания аренды",
+    title: "Напоминания до конца аренды (15 / 10 / 5 мин., с !продлить)",
     rows: 2,
     vars: ["{login}", "{remaining}", "{expires_at}"],
   },
   {
     key: "expired",
-    title: "Уведомление об окончании срока",
-    rows: 2,
+    title: "После окончания аренды (просьба подтвердить заказ)",
+    rows: 3,
     vars: ["{login}", "{order_id}", "{group_name}"],
   },
   {
@@ -1269,7 +1269,8 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
     if (tab === "autopilot") {
       const rbOn = Boolean(cfg.review_bonus_enabled);
-      const fuOn = Boolean(cfg.followup_enabled);
+      const warnOn = cfg.warn_reminders_enabled !== false;
+      const warnList = Array.isArray(cfg.warn_minutes_list) && cfg.warn_minutes_list.length > 0 ? cfg.warn_minutes_list : [15, 10, 5];
       return (
         <div className="space-y-4">
           {/* 1. +Время за отзыв */}
@@ -1342,77 +1343,71 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             </div>
           </div>
 
-          {/* 2. Напоминание (Follow-up) */}
+          {/* 2. Напоминания до конца аренды (15 / 10 / 5 мин) */}
           <div className={`${cardCls} space-y-3`}>
             <div className="flex items-center justify-between gap-3">
               <div>
-                <h3 className="text-sm font-semibold text-white">📩 Follow-up после выдачи аккаунта</h3>
+                <h3 className="text-sm font-semibold text-white">⏰ Напоминания об окончании аренды и продлении</h3>
                 <p className="text-[11px] text-zinc-400">
-                  Через N минут уточняет, всё ли ок со входом, просит подтвердить заказ и напоминает про бонус за отзыв.
+                  Заранее предупреждает покупателя и предлагает <code className="text-cyan-300">!продлить</code>. Просьба подтвердить заказ отправляется уже после завершения аренды.
                 </p>
               </div>
-              <Switch checked={fuOn} onChange={(v) => saveConfig({ ...cfg, followup_enabled: v })} />
+              <Switch checked={warnOn} onChange={(v) => saveConfig({ ...cfg, warn_reminders_enabled: v })} />
             </div>
-            <div className={`flex flex-wrap items-center gap-3 ${!fuOn ? "opacity-60" : ""}`}>
-              <span className="text-xs text-zinc-400">Отправлять через (минут после выдачи):</span>
+            <div className={`flex flex-wrap items-center gap-3 ${!warnOn ? "opacity-60" : ""}`}>
+              <span className="text-xs text-zinc-400">Напоминать за (минут до конца, через запятую):</span>
               <input
-                type="number"
-                min={1}
-                disabled={!fuOn}
-                value={cfg.followup_delay_minutes ?? 10}
-                onChange={(e) => setCfgField("followup_delay_minutes", Number(e.target.value || 10))}
-                className="w-24 bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white"
+                type="text"
+                disabled={!warnOn}
+                value={warnList.join(", ")}
+                onChange={(e) => {
+                  const arr = e.target.value
+                    .split(/[^0-9]+/)
+                    .map((x) => Number(x))
+                    .filter((x) => x > 0);
+                  setCfgField("warn_minutes_list", arr);
+                }}
+                className="w-40 bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white font-mono"
               />
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { label: "15, 10 и 5 мин", val: [15, 10, 5] },
+                  { label: "10 и 5 мин", val: [10, 5] },
+                  { label: "Только 5 мин", val: [5] },
+                ].map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    disabled={!warnOn}
+                    onClick={() => setCfgField("warn_minutes_list", p.val)}
+                    className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] hover:border-[#22C55E]/50 text-[10px] text-zinc-300"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
-          {/* 3. Логика аренды и сохранения */}
+          {/* 3. Параметры выдачи, продлений и кулдауна */}
           <div className={`${cardCls} space-y-3`}>
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">⚙ Логика выдачи, продлений и возврата</h3>
+              <div>
+                <h3 className="text-sm font-semibold text-white">⚙ Параметры выдачи и команд</h3>
+                <p className="text-[11px] text-zinc-400">
+                  Автовыдача после оплаты, умножение времени на кол-во шт., продление и автовозврат в продажу включены автоматически.
+                </p>
+              </div>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => saveConfig(cfg)}
-                className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200"
+                className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 shrink-0"
               >
                 💾 Сохранить всё
               </button>
             </div>
-            <div className="grid sm:grid-cols-2 gap-3 text-xs">
-              <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
-                <div>
-                  <div className="text-white font-medium">Автовыдача после оплаты</div>
-                  <div className="text-[11px] text-zinc-400">Мгновенно выдаёт свободный аккаунт из группы</div>
-                </div>
-                <Switch checked={cfg.auto_issue !== false} onChange={(v) => setCfgField("auto_issue", v)} />
-              </div>
-              <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
-                <div>
-                  <div className="text-white font-medium">Умножать срок на кол-во шт.</div>
-                  <div className="text-[11px] text-zinc-400">Например: лот 1ч × 3 шт. = 3 часа</div>
-                </div>
-                <Switch checked={cfg.scale_by_amount !== false} onChange={(v) => setCfgField("scale_by_amount", v)} />
-              </div>
-              <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
-                <div>
-                  <div className="text-white font-medium">Продление при повторном заказе</div>
-                  <div className="text-[11px] text-zinc-400">Продлевает текущий аккаунт покупателя в этой группе</div>
-                </div>
-                <Switch
-                  checked={(cfg.extension_mode || "extend_active") === "extend_active"}
-                  onChange={(v) => setCfgField("extension_mode", v ? "extend_active" : "new_account")}
-                />
-              </div>
-              <div className="flex items-center justify-between bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3.5 py-2.5">
-                <div>
-                  <div className="text-white font-medium">Автовозврат в продажу без проверки</div>
-                  <div className="text-[11px] text-zinc-400">Если выкл — после конца аренды ждёт проверки пароля</div>
-                </div>
-                <Switch checked={Boolean(cfg.auto_return_to_sale)} onChange={(v) => setCfgField("auto_return_to_sale", v)} />
-              </div>
-            </div>
-            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid sm:grid-cols-3 gap-3">
               <label className="text-[11px] text-zinc-400">
                 При продлении, если 2+ аккаунта
                 <select
@@ -1428,10 +1423,6 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               <label className="text-[11px] text-zinc-400">
                 Префикс команд в чате
                 <input value={cfg.command_prefix ?? "!"} onChange={(e) => setCfgField("command_prefix", e.target.value)} className={`${inputCls} mt-1 font-mono`} />
-              </label>
-              <label className="text-[11px] text-zinc-400">
-                Предупреждение до конца (мин, 0=выкл)
-                <input type="number" min={0} value={cfg.warn_before_minutes ?? 10} onChange={(e) => setCfgField("warn_before_minutes", Number(e.target.value || 0))} className={`${inputCls} mt-1`} />
               </label>
               <label className="text-[11px] text-zinc-400">
                 Кулдаун на !код для 1 аккаунта (сек, 180 = 3 мин.)
@@ -1723,10 +1714,16 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               </div>
             </div>
           </div>
-          <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 text-[11px] text-zinc-400">
-            <span className="text-white font-medium">Пример:</span> лот CS2 с <code className="text-emerald-300">#Hours:2</code> и{" "}
-            <code className="text-amber-300">#Review:1</code>. Покупатель оплачивает <b className="text-zinc-200">3 шт.</b> — бот
-            выдаёт свободный аккаунт сразу на <b className="text-[#22C55E]">6 часов</b>, а после отзыва добавляет ещё <b className="text-amber-300">+1 час</b>.
+          <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 text-[11px] text-zinc-400 space-y-1">
+            <div>
+              <span className="text-white font-medium">Пример (срок):</span> лот CS2 с <code className="text-emerald-300">#Hours:2</code> и{" "}
+              <code className="text-amber-300">#Review:1</code>. Покупатель оплачивает <b className="text-zinc-200">3 шт.</b> — бот
+              выдаёт свободный аккаунт сразу на <b className="text-[#22C55E]">6 часов</b>, а после отзыва добавляет ещё <b className="text-amber-300">+1 час</b>.
+            </div>
+            <div>
+              <span className="text-white font-medium">Как купить 2+ аккаунта:</span> один заказ (даже на 2+ шт.) выдаёт{" "}
+              <b className="text-zinc-200">1 аккаунт</b>. Если покупателю нужны <b className="text-cyan-300">2 аккаунта по 2 часа</b> — сначала оплачивается лот на 2 часа, а затем <b className="text-zinc-200">отдельно ещё один заказ</b> (бот спросит: выдать «новый» или «продлить» текущий).
+            </div>
           </div>
         </div>
 
@@ -1739,7 +1736,10 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 <code className="text-cyan-300">!код 1</code> / <code className="text-cyan-300">!код логин</code> — выдать 2FA Steam Guard код без ограничения количества, но с кулдауном (по умолч. <b className="text-zinc-200">1 раз в 3 минуты</b> для каждого аккаунта отдельно). Пробел после <code className="text-white">!</code> допустим во всех командах.
               </li>
               <li>
-                • <code className="text-cyan-300">!аккаунты</code> — список всех активных аренд покупателя с номерами, логинами и остатком времени.
+                • <code className="text-cyan-300">!аккаунты</code> — показывает игры и наличие каждого аккаунта (🟢 свободен / 🔴 занят) без раскрытия логинов и паролей. Работает даже до покупки!
+              </li>
+              <li>
+                • <code className="text-cyan-300">!данные</code> — логины, пароли и остаток времени по активным арендам покупателя.
               </li>
               <li>
                 • <code className="text-cyan-300">!время</code> — точный остаток времени и информация о бонусе за отзыв.
@@ -1786,7 +1786,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             <li>Покупатель оплачивает привязанный лот — плагин сверяет теги <code className="text-emerald-300">#Hours</code>/<code className="text-amber-300">#Review</code>, проверяет лимит на 1 покупателя и ЧС.</li>
             <li>Если у покупателя нет активного аккаунта в этой группе — выдаётся свободный аккаунт и запускается таймер (или заказ встаёт в очередь).</li>
             <li>Если активный аккаунт 1 — время автоматически продлевается; если 2+ — бот просит выбрать аккаунт (<code className="text-cyan-300">!продлить 1</code> или <code className="text-cyan-300">!продлить все</code>).</li>
-            <li>За 15 минут до конца (настраивается) бот отправляет напоминание о продлении, а при 5★ отзыве — начисляет бонус <code className="text-amber-300">#Review</code> даже при включённом автоответе на отзывы.</li>
+            <li>За 15, 10 и 5 минут до конца бот напоминает о завершении аренды и предлагает <code className="text-cyan-300">!продлить</code>; после окончания просит подтвердить заказ, а при 5★ отзыве — начисляет бонус <code className="text-amber-300">#Review</code>.</li>
             <li>По истечении срока аккаунт переходит в статус «На проверке» (чтобы вы сменили пароль при необходимости) или сразу возвращается в продажу в 1 клик.</li>
           </ol>
         </div>
