@@ -161,22 +161,22 @@ export default function DashboardLayout({
           collapsed ? "w-16" : "w-56"
         } shrink-0 m-2 mr-0 rounded-2xl bg-[rgba(12,14,34,0.72)] backdrop-blur-xl border border-[rgba(129,140,248,0.14)] flex flex-col justify-between p-3 transition-all duration-300`}
       >
-        <div className="space-y-5 overflow-y-auto">
-          <div className="flex items-center gap-2.5 px-1.5 pt-1">
-            <div className="ft-logo-tile w-9 h-9 rounded-xl flex items-center justify-center text-white font-black italic text-lg shrink-0">
-              F
-            </div>
-            {!collapsed && (
-              <div>
-                <div className="text-sm font-bold text-white leading-tight">FunPay Target</div>
-                <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                  <span className={`w-1.5 h-1.5 rounded-full ${socketConnected ? "bg-cyan-400 ft-live-dot" : "bg-amber-400"}`} />
-                  {socketConnected ? "Онлайн" : "Подключение..."}
-                </div>
-              </div>
-            )}
+        <div className="flex items-center gap-2.5 px-1.5 pt-1 pb-4 shrink-0">
+          <div className="ft-logo-tile w-9 h-9 rounded-xl flex items-center justify-center text-white font-black italic text-lg shrink-0">
+            F
           </div>
+          {!collapsed && (
+            <div>
+              <div className="text-sm font-bold text-white leading-tight">FunPay Target</div>
+              <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                <span className={`w-1.5 h-1.5 rounded-full ${socketConnected ? "bg-cyan-400 ft-live-dot" : "bg-amber-400"}`} />
+                {socketConnected ? "Онлайн" : "Подключение..."}
+              </div>
+            </div>
+          )}
+        </div>
 
+        <div className="flex-1 min-h-0 space-y-5 overflow-y-auto pr-0.5">
           <div className="space-y-1">{mainNav.map(renderNavBtn)}</div>
 
           <div className="space-y-1">

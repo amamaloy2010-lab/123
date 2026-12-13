@@ -138,6 +138,7 @@ export default function Dashboard() {
           <FinancialsPage
             workspaceMode={workspaceMode}
             onOpenAccountMode={() => setWorkspaceMode("funpay")}
+            onNavigate={setActiveTab}
           />
         );
       case "autodelivery":

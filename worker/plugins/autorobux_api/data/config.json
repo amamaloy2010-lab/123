@@ -1,7 +1,9 @@
 {
     "enabled":  false,
+    "user_stopped":  true,
     "require_start_command":  true,
     "api_key":  "",
+    "templates_version":  2,
     "merchants":  [
 
                   ],
@@ -35,20 +37,20 @@
 
                           ],
     "templates":  {
-                      "ask_start_cmd":  "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\nℹ️ Режим выдачи: {calc_mode_label}\n\n📋 Что нужно сделать для успешной выдачи:\n1️⃣ Создайте GamePass ровно на {provider_robux} R$ (вам придёт {ordered_robux} R$) и отключите Regional Pricing.\n2️⃣ Сделайте ваш плейс (игру) публичным (Public).\n3️⃣ Подготовьте ссылку именно на страницу игры (плейс) вида https://www.roblox.com/games/1234567890/ (НЕ ссылку на сам GamePass!).\n\n▶️ Когда будете готовы, напишите команду: !выдать\n\n📌 Команды: !выдать — начать выдачу | !гайд — подробная инструкция | !режим — как считается комиссия",
+                      "ask_start_cmd":  "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\nℹ️ Режим выдачи: {calc_mode_label}\n\n📋 Что нужно сделать для успешной выдачи:\n1️⃣ Создайте GamePass ровно на {provider_robux} R$ (вам придёт {ordered_robux} R$) и отключите Regional Pricing.\n2️⃣ Сделайте ваш плейс (игру) публичным (Public).\n3️⃣ Подготовьте ОДНУ из трёх ссылок:\n   • ссылку на игру — https://www.roblox.com/games/1234567890/\n   • ссылку на GamePass — https://www.roblox.com/game-pass/123456789/\n   • ссылку из режима разработчика — https://create.roblox.com/dashboard/creations/experiences/123456789/overview\n\n▶️ Когда будете готовы, напишите команду: !выдать\n\n📌 Команды: !выдать — начать выдачу | !гайд — подробная инструкция | !режим — как считается комиссия",
                       "ask_username":  "💎 Заказ #{order_id} на {ordered_robux} Robux принят!\nℹ️ Режим выдачи: {calc_mode_label}\n\n1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).\n\n📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия",
                       "continue_order":  "💎 Заказ #{order_id} на {ordered_robux} Robux в работе.\n{next_step_hint}\n\n📌 Команды: !гайд | !режим | !старт — показать это сообщение заново",
                       "continue_default_hint":  "ℹ️ Продолжаем оформление — просто ответьте на сообщение выше, или отправьте !старт, чтобы получить инструкцию заново.",
                       "continue_need_username":  "1️⃣ Отправьте ваш Roblox username (никнейм, например: Builderman).",
-                      "continue_need_place_id":  "2️⃣ Отправьте Place ID игры или ссылку вида https://www.roblox.com/games/1234567890/ (ник: {roblox_username}).",
+                      "continue_need_place_id":  "2️⃣ Отправьте одну из трёх ссылок: 🎮 на игру (roblox.com/games/...), 🎫 на GamePass (roblox.com/game-pass/...) или 🛠 из режима разработчика (create.roblox.com/.../experiences/...) — я сам найду игру и проверю цену (ник: {roblox_username}).",
                       "continue_need_confirm":  "📋 Данные приняты (ник {roblox_username}, Place ID {place_id}). Напишите + для запуска выдачи или - чтобы заполнить заново.",
                       "continue_await_fix":  "⚠️ Нужно поправить данные заказа. Отправьте - чтобы ввести ник заново или + чтобы повторить отправку.",
                       "continue_in_progress":  "⏳ Заказ уже передан поставщику ({roblox_username}, {provider_robux} R$) и выполняется автоматически.",
                       "continue_completed":  "✅ Заказ #{order_id} уже выполнен. Если нужен новый заказ — просто оформите его на FunPay.",
                       "no_active_order":  "ℹ️ У вас нет активного заказа в работе.\n\nЕсли вы только что оплатили лот — подождите пару секунд, заказ подхватится автоматически.\nЕсли вы хотите сделать заказ — оформите его на FunPay, и я сразу напишу инструкцию.\n\n📌 Команды: !гайд — как создать игру и GamePass | !режим — как считается комиссия",
                       "invalid_username":  "⚠️ Не удалось распознать Roblox username. Используйте 3–20 латинских букв, цифр или _.",
-                      "ask_place_id":  "✅ Ник принят: {roblox_username}.\n\n2️⃣ Отправьте Place ID игры или ссылку вида https://www.roblox.com/games/1234567890/\n(Чтобы изменить ник — отправьте -)",
-                      "invalid_place_id":  "⚠️ Не удалось распознать Place ID. Отправьте только число или ссылку на игру Roblox (или - для сброса).",
+                      "ask_place_id":  "✅ Ник принят: {roblox_username}.\n\n2️⃣ Отправьте ОДНУ из трёх ссылок:\n\n🎮 Ссылку на игру (плейс):\nhttps://www.roblox.com/games/1234567890/\n\n🎫 Или ссылку на GamePass:\nhttps://www.roblox.com/game-pass/123456789/\n\n🛠 Или ссылку из режима разработчика (Studio):\nhttps://create.roblox.com/dashboard/creations/experiences/123456789/overview\n\n💎 GamePass должен стоить ровно {provider_robux} R$.\n(Чтобы изменить ник — отправьте -)",
+                      "invalid_place_id":  "⚠️ Не удалось распознать ссылку. Отправьте ОДНУ из трёх:\n🎮 ссылку на игру (roblox.com/games/...),\n🎫 ссылку на GamePass (roblox.com/game-pass/...) или\n🛠 ссылку из режима разработчика (create.roblox.com/.../experiences/...).\nЧтобы изменить ник — отправьте -.",
                       "confirm_data":  "📋 Проверьте данные заказа #{order_id}:\n\n👤 Roblox: {roblox_username}\n🎮 Place ID: {place_id}\n💎 К выдаче: {provider_robux} Robux\n\nНапишите +, чтобы подтвердить, или -, чтобы заполнить заново.",
                       "confirm_hint":  "ℹ️ Для запуска выдачи по заказу #{order_id} отправьте +, или - чтобы ввести данные заново.",
                       "order_accepted":  "⏳ Данные подтверждены. Заказ #{order_id} передан поставщику RBXCRATE. Статус проверяется автоматически.",
@@ -59,9 +61,9 @@
                       "user_not_found":  "⚠️ Игрок {roblox_username} не найден или владелец Game Pass не совпадает. Отправьте - чтобы ввести ник заново.",
                       "owner_called":  "⏳ По заказу #{order_id} сейчас недостаточно средств у поставщика. Мы уже позвали владельца в этот чат!",
                       "rate_too_high":  "⏳ Заказ #{order_id} поставлен на проверку администратору (высокий курс поставщика). Скоро всё проверим!",
-                      "cmd_guide":  "📘 Как создать игру и GamePass в Roblox:\n\n1️⃣ Откройте create.roblox.com и выберите публичную игру (Public).\n2️⃣ Перейдите в Monetization → Passes → Create a Pass.\n3️⃣ Откройте созданный пасс → Sales → включите «Item for Sale».\n4️⃣ Укажите точную цену в Robux, отключите Regional Pricing и нажмите Save Changes.\n5️⃣ Откройте страницу игры на roblox.com и отправьте ссылку вида https://www.roblox.com/games/1234567890/",
+                      "cmd_guide":  "📘 Как создать игру и GamePass в Roblox:\n\n1️⃣ Откройте create.roblox.com и выберите публичную игру (Public).\n2️⃣ Перейдите в Monetization → Passes → Create a Pass.\n3️⃣ Откройте созданный пасс → Sales → включите «Item for Sale».\n4️⃣ Укажите точную цену в Robux, отключите Regional Pricing и нажмите Save Changes.\n5️⃣ Пришлите мне одну из трёх ссылок:\n   • на игру — https://www.roblox.com/games/1234567890/\n   • на GamePass — https://www.roblox.com/game-pass/123456789/\n   • из режима разработчика — https://create.roblox.com/dashboard/creations/experiences/123456789/overview",
                       "cmd_mode":  "ℹ️ Режим выдачи Robux: {calc_mode_label}\n\nЕсли хотите уточнить расчёт по конкретному лоту — скиньте ссылку на лот!",
                       "paused_to_cmd":  "⏸ Похоже, вы сейчас общаетесь в чате. Автовыдача по заказу #{order_id} приостановлена, чтобы не мешать.\nКогда будете готовы продолжить — напишите команду: !выдать",
-                      "robux_changed":  "✏️ Продавец изменил количество выдачи по заказу #{order_id}:\n🎫 Создайте GamePass ровно на: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n🌍 Убедитесь, что плейс публичный (Public), и подготовьте ссылку именно на игру.\n\n▶️ Напишите команду !выдать, чтобы встать на выдачу товара!"
+                      "robux_changed":  "✏️ Продавец изменил количество выдачи по заказу #{order_id}:\n🎫 Создайте GamePass ровно на: {provider_robux} R$ (вам придёт {ordered_robux} R$)\n🌍 Убедитесь, что плейс публичный (Public), и подготовьте одну из трёх ссылок (на игру, на GamePass или из режима разработчика).\n\n▶️ Напишите команду !выдать, чтобы встать на выдачу товара!"
                   }
 }

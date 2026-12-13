@@ -251,6 +251,12 @@ export async function deleteAutoDeliveryRule(id) {
 }
 
 // Stats, Plugins, Settings
+export async function getFinanceOverview({ period = "week", start, end } = {}) {
+  const params = start ? { start, end: end || start } : { period };
+  const { data } = await createClient().get("/api/stats/finance", { params, timeout: 30000 });
+  return data;
+}
+
 export async function getStatsSummary(period = "week") {
   const { data } = await createClient().get("/api/stats/summary", { params: { period } });
   return data;
