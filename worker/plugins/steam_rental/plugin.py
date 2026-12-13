@@ -331,6 +331,7 @@ class SteamRentalPlugin(BasePlugin):
     async def on_start(self) -> None:
         self.config["enabled"] = True
         self.config["user_stopped"] = False
+        self._initial_sync_done = False
         self._save_json(CONFIG_PATH, self.config)
         if self._watcher_task is None or self._watcher_task.done():
             self._watcher_task = asyncio.create_task(self._watcher_loop())
@@ -482,18 +483,32 @@ class SteamRentalPlugin(BasePlugin):
             from app.cache import get_cache  # noqa: PLC0415
 
             cached_lots = get_cache("lots") or {}
-            if isinstance(cached_lots.get("lots"), list):
-                available_lots = [
-                    {
-                        "id": str(l.get("id") or ""),
-                        "title": str(l.get("title") or l.get("description") or ""),
-                        "subcategory": str(l.get("subcategory") or ""),
-                        "price": float(l.get("price") or 0.0),
-                        "active": bool(l.get("active")),
-                    }
-                    for l in cached_lots["lots"]
-                    if l.get("id")
-                ]
+            raw_list = cached_lots.get("lots") if isinstance(cached_lots.get("lots"), list) else []
+            if not raw_list:
+                # Fallback: читаем сохранённый профиль лотов с диска (lots_store_*.json)
+                worker_data_dir = DATA_DIR.parent
+                for store_file in sorted(worker_data_dir.glob("lots_store_*.json")):
+                    try:
+                        store_data = json.loads(store_file.read_text(encoding="utf-8"))
+                        lbs = store_data.get("lots_by_subcat") or {}
+                        for cat_lots in lbs.values():
+                            if isinstance(cat_lots, list):
+                                raw_list.extend(cat_lots)
+                        if raw_list:
+                            break
+                    except Exception:
+                        pass
+            available_lots = [
+                {
+                    "id": str(l.get("id") or ""),
+                    "title": str(l.get("title") or l.get("description") or ""),
+                    "subcategory": str(l.get("subcategory") or ""),
+                    "price": float(l.get("price") or 0.0),
+                    "active": bool(l.get("active")),
+                }
+                for l in raw_list
+                if isinstance(l, dict) and l.get("id")
+            ]
         except Exception:
             pass
 
@@ -1126,6 +1141,18 @@ class SteamRentalPlugin(BasePlugin):
         chat_id = order.get("buyer_chat_id") or ""
         if not chat_id and buyer:
             try:
+                from app.cache import get_cache  # noqa: PLC0415
+
+                cached_chats = get_cache("chats") or []
+                b_low = buyer.strip().lower()
+                for c in cached_chats:
+                    if str(c.get("name") or "").strip().lower() == b_low and c.get("chat_id"):
+                        chat_id = c["chat_id"]
+                        break
+            except Exception:
+                pass
+        if not chat_id and buyer:
+            try:
                 from app.routers.chats import _find_chat_by_username_sync  # noqa: PLC0415
 
                 gk, ua = await self._get_fp_auth()
@@ -1133,6 +1160,7 @@ class SteamRentalPlugin(BasePlugin):
                     chat_id = await asyncio.to_thread(_find_chat_by_username_sync, gk, ua, buyer) or ""
             except Exception:
                 pass
+        self._seeded_paid_orders.add(oid)
 
         # Проверка чёрного списка
         bl_hit = self._is_blacklisted(buyer, chat_id)
@@ -1221,6 +1249,7 @@ class SteamRentalPlugin(BasePlugin):
                         "status": "active",
                         "warned_expiring": False,
                         "delivered_at": now,
+                        "delivered_sent": False,
                     }
                     acc["status"] = "rented"
                     acc["current_rent_id"] = rental["id"]
@@ -1279,7 +1308,14 @@ class SteamRentalPlugin(BasePlugin):
                 review_bonus_block=bonus_block,
                 group_notes_block=notes_block,
             )
-            await self._send_fp_chat(chat_id, msg)
+            if await self._send_fp_chat(chat_id, msg):
+                rental["delivered_sent"] = True
+                self._persist_all()
+        else:
+            self._add_log(
+                f"Заказ #{oid}: чат покупателя {buyer} пока не найден, реквизиты отправятся при первом сообщении в чат",
+                "WARN",
+            )
         self._add_log(f"Автовыдача {acc['login']} для {buyer} (заказ #{oid}, {add_minutes} мин.)")
         await self._sync_group_lots_visibility(grp)
 
@@ -1715,10 +1751,24 @@ class SteamRentalPlugin(BasePlugin):
             orders = data.get("orders") or []
             if not self._initial_sync_done:
                 self._initial_sync_done = True
+                now_utc_ts = time.time()
                 for o in orders:
                     oid = str(o.get("order_id") or "").lstrip("#").strip()
-                    if oid:
-                        self._seeded_paid_orders.add(oid)
+                    if not oid:
+                        continue
+                    self._seeded_paid_orders.add(oid)
+                    st = str(o.get("status") or "").upper()
+                    if "PAID" in st and oid not in set(self.config.get("processed_orders") or []):
+                        # Если заказ оплачен в последние 15 минут (например, во время перезапуска воркера), обрабатываем его
+                        is_fresh = False
+                        if o.get("date_iso"):
+                            try:
+                                odt = datetime.fromisoformat(str(o["date_iso"]))
+                                is_fresh = (now_utc_ts - odt.timestamp()) <= 900
+                            except Exception:
+                                is_fresh = False
+                        if is_fresh:
+                            await self._handle_paid_order(o)
                 return
             for o in orders:
                 oid = str(o.get("order_id") or "").lstrip("#").strip()
@@ -1759,6 +1809,35 @@ class SteamRentalPlugin(BasePlugin):
             low_author = author.lower()
             if "funpay" in low_author or low_author in ("система", "support"):
                 return
+            # Если заказ выдался до определения chat_id — подхватываем chat_id из первого сообщения покупателя
+            for r in self._find_active_rentals_for_buyer(cid, author):
+                if not r.get("chat_id"):
+                    r["chat_id"] = str(cid)
+                    if not r.get("delivered_sent"):
+                        acc_obj = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+                        if acc_obj:
+                            exp_str = datetime.fromtimestamp(float(r["expires_at"])).strftime("%d.%m %H:%M")
+                            rem_str = format_duration_ru(max(0.0, float(r["expires_at"]) - time.time()))
+                            grp_obj = next((g for g in self.groups if g.get("id") == r.get("group_id")), None)
+                            notes = str((grp_obj or {}).get("notes") or "").strip()
+                            notes_block = f"\n\n📝 Примечание: {notes}" if notes else ""
+                            bonus_block, _ = self._review_bonus_blocks(str(r.get("group_id") or ""))
+                            deliv_msg = self._render_tpl(
+                                "delivered",
+                                buyer=author,
+                                chat_id=cid,
+                                order_id=r.get("order_id"),
+                                group_name=r.get("group_name"),
+                                login=acc_obj["login"],
+                                password=acc_obj["password"],
+                                expires_at=exp_str,
+                                remaining=rem_str,
+                                review_bonus_block=bonus_block,
+                                group_notes_block=notes_block,
+                            )
+                            if await self._send_fp_chat(cid, deliv_msg):
+                                r["delivered_sent"] = True
+                    self._persist_all()
             res = self._resolve_buyer_command(text, cid, author, dry_run=False)
             if res:
                 if res.get("notify_tg"):

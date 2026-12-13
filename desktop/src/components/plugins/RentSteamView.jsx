@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   addRentSteamBlacklist,
   bulkImportRentSteamAccounts,
@@ -21,7 +22,25 @@ import {
   updateRentSteamConfig,
   updateRentSteamGroup,
 } from "../../api/pluginsApi";
-import { formatWorkerError } from "../../api/workerApi";
+import { createClient, formatWorkerError } from "../../api/workerApi";
+import { usePulse } from "../../context/PulseContext";
+
+function Modal({ onClose, maxWidth = "max-w-xl", children }) {
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 sm:p-6 overflow-y-auto"
+      onClick={onClose}
+    >
+      <div
+        className={`w-full ${maxWidth} bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3 max-h-[85vh] overflow-y-auto my-auto shadow-2xl`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {children}
+      </div>
+    </div>,
+    document.body
+  );
+}
 
 const TABS = [
   { id: "rentals", label: "Аренды", icon: "⏱" },
@@ -227,14 +246,40 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     return () => clearInterval(t);
   }, []);
 
+  const { lotsData, setLotsData } = usePulse();
+  const [loadingLots, setLoadingLots] = useState(false);
+
   const cfg = draftCfg || state?.config || {};
   const enabled = Boolean(state?.config?.enabled ?? cfg.enabled);
   const groups = state?.groups || [];
   const accounts = state?.accounts || [];
   const rentals = state?.rentals || [];
   const blacklist = state?.blacklist || [];
-  const availableLots = state?.available_lots || [];
+  const availableLots = useMemo(() => {
+    const sLots = state?.available_lots || [];
+    if (sLots.length > 0) return sLots;
+    return (lotsData?.lots || []).map((l) => ({
+      id: String(l.id || ""),
+      title: String(l.title || l.description || ""),
+      subcategory: String(l.subcategory || ""),
+      price: Number(l.price || 0),
+      active: Boolean(l.active),
+    })).filter((l) => l.id);
+  }, [state?.available_lots, lotsData?.lots]);
   const stats = state?.stats || {};
+
+  const refreshFunPayLots = async () => {
+    setLoadingLots(true);
+    try {
+      const { data } = await createClient().get("/api/lots", { params: { refresh: true }, timeout: 25000 });
+      if (data?.lots) setLotsData?.(data);
+      await load(true);
+    } catch (e) {
+      setNotice(formatWorkerError(e, "Не удалось загрузить лоты FunPay"));
+    } finally {
+      setLoadingLots(false);
+    }
+  };
 
   const applyNewState = (next, msg = "") => {
     if (next) {
@@ -1401,8 +1446,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
       {/* Модал группы лотов */}
       {grpModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setGrpModal(null)}>
-          <div className="w-full max-w-xl bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <Modal onClose={() => setGrpModal(null)} maxWidth="max-w-xl">
             <div className="flex items-center justify-between">
               <div className="text-sm font-bold text-white">
                 {grpModal.id ? "Редактировать группу лотов" : "Новая группа лотов"}
@@ -1449,11 +1493,23 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
             </div>
 
             <div className="space-y-1.5">
-              <div className="text-[11px] text-zinc-400">Привязанные лоты FunPay (выбрано: {(grpModal.lot_ids || []).length})</div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-zinc-400">Привязанные лоты FunPay (выбрано: {(grpModal.lot_ids || []).length})</span>
+                <button
+                  type="button"
+                  disabled={loadingLots}
+                  onClick={refreshFunPayLots}
+                  className="text-[11px] text-cyan-300 hover:underline disabled:opacity-50"
+                >
+                  {loadingLots ? "Загрузка..." : "🔄 Загрузить лоты FunPay"}
+                </button>
+              </div>
               <input value={lotSearch} onChange={(e) => setLotSearch(e.target.value)} placeholder="Поиск по вашим лотам..." className={inputCls} />
               <div className="max-h-36 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
                 {availableLots.length === 0 ? (
-                  <div className="text-[11px] text-zinc-500 py-2 text-center">Лоты не загружены — используйте ключевые слова ниже</div>
+                  <div className="text-[11px] text-zinc-500 py-2 text-center">
+                    Нажмите «🔄 Загрузить лоты FunPay» или укажите ключевые слова ниже
+                  </div>
                 ) : (
                   availableLots
                     .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
@@ -1513,14 +1569,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 Сохранить группу
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Модал одного аккаунта */}
       {accModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setAccModal(null)}>
-          <div className="w-full max-w-lg bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <Modal onClose={() => setAccModal(null)} maxWidth="max-w-lg">
             <div className="flex items-center justify-between">
               <div className="text-sm font-bold text-white">{accModal.id ? "Редактировать аккаунт" : "Добавить Steam-аккаунт"}</div>
               <button type="button" onClick={() => setAccModal(null)} className="text-zinc-400 hover:text-white">✕</button>
@@ -1579,14 +1633,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 Сохранить аккаунт
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Модал массового импорта */}
       {bulkModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setBulkModal(null)}>
-          <div className="w-full max-w-xl bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+        <Modal onClose={() => setBulkModal(null)} maxWidth="max-w-xl">
             <div className="flex items-center justify-between">
               <div className="text-sm font-bold text-white">📥 Массовый импорт аккаунтов Steam</div>
               <button type="button" onClick={() => setBulkModal(null)} className="text-zinc-400 hover:text-white">✕</button>
@@ -1657,14 +1709,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 Импортировать
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Модал возврата в продажу */}
       {releaseModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setReleaseModal(null)}>
-          <div className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3" onClick={(e) => e.stopPropagation()}>
+        <Modal onClose={() => setReleaseModal(null)} maxWidth="max-w-md">
             <div className="text-sm font-bold text-white">🔓 Вернуть {releaseModal.account.login} в продажу</div>
             <p className="text-xs text-zinc-400">Укажите новый пароль после проверки доступа (или сгенерируйте случайный).</p>
             <input
@@ -1703,14 +1753,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 Подтвердить и вернуть
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Модал ручной выдачи */}
       {manualModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setManualModal(null)}>
-          <div className="w-full max-w-md bg-[#111114] border border-[#27272A] rounded-2xl p-5 space-y-3" onClick={(e) => e.stopPropagation()}>
+        <Modal onClose={() => setManualModal(null)} maxWidth="max-w-md">
             <div className="text-sm font-bold text-white">Выдать аккаунт вручную</div>
             <label className="text-[11px] text-zinc-400 block">
               Группа лотов
@@ -1757,8 +1805,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 Выдать
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   );
