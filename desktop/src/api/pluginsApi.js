@@ -184,6 +184,11 @@ export async function deleteRentSteamGroup(groupId) {
   return data;
 }
 
+export async function inspectRentSteamGroupLots(groupId) {
+  const { data } = await getClient().post(`/api/rentsteam/groups/${encodeURIComponent(groupId)}/inspect-lots`);
+  return data;
+}
+
 export async function parseRentSteamMaFile(raw) {
   const { data } = await getClient().post("/api/rentsteam/parse-mafile", { raw });
   return data;
@@ -266,5 +271,60 @@ export async function addRentSteamBlacklist(payload) {
 
 export async function removeRentSteamBlacklist(entryId) {
   const { data } = await getClient().delete(`/api/rentsteam/blacklist/${encodeURIComponent(entryId)}`);
+  return data;
+}
+
+export async function applyRentSteamPendingExtension(pendingId, selector, notifyChat = true) {
+  const { data } = await getClient().post(`/api/rentsteam/pending-extensions/${encodeURIComponent(pendingId)}/apply`, {
+    selector: String(selector || ""),
+    notify_chat: notifyChat,
+  });
+  return data;
+}
+
+export async function syncRentSteamOrders() {
+  const { data } = await getClient().post("/api/rentsteam/sync-orders", {}, { timeout: 35000 });
+  return data;
+}
+
+export async function resendRentSteamCredentials(rentalId) {
+  const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/resend`);
+  return data;
+}
+
+export async function editRentSteamRental(rentalId, payload) {
+  const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/edit`, payload);
+  return data;
+}
+
+export async function pauseRentSteamRental(rentalId, paused = null) {
+  const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/pause`, { paused });
+  return data;
+}
+
+export async function resetRentSteamRental(rentalId, minutes = null, notifyChat = true) {
+  const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/reset`, {
+    minutes,
+    notify_chat: notifyChat,
+  });
+  return data;
+}
+
+export async function fulfillWaitingRentSteam(rentalId, accountId = "", minutes = null, notifyChat = true) {
+  const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/fulfill`, {
+    account_id: accountId,
+    minutes,
+    notify_chat: notifyChat,
+  });
+  return data;
+}
+
+export async function sendCustomRentSteamMessage(rentalId, text) {
+  const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/message`, { text });
+  return data;
+}
+
+export async function clearRentSteamRentals(mode = "finished", rentalIds = []) {
+  const { data } = await getClient().post("/api/rentsteam/rentals/clear", { mode, rental_ids: rentalIds });
   return data;
 }

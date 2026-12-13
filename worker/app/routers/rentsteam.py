@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -51,6 +52,45 @@ class GrantBonusReq(BaseModel):
     add_minutes: int | None = None
     rating: int = 5
     notify_chat: bool = True
+
+
+class ApplyPendingExtReq(BaseModel):
+    selector: str
+    notify_chat: bool = True
+
+
+class EditRentalReq(BaseModel):
+    remaining_minutes: int | None = None
+    add_minutes: int | None = None
+    max_codes: int | None = None
+    buyer: str | None = None
+    chat_id: str | None = None
+    account_id: str | None = None
+    notify_chat: bool = True
+
+
+class PauseRentalReq(BaseModel):
+    paused: bool | None = None
+
+
+class ResetRentalReq(BaseModel):
+    minutes: int | None = None
+    notify_chat: bool = True
+
+
+class FulfillWaitingReq(BaseModel):
+    account_id: str = ""
+    minutes: int | None = None
+    notify_chat: bool = True
+
+
+class CustomMsgReq(BaseModel):
+    text: str
+
+
+class ClearRentalsReq(BaseModel):
+    mode: str = "finished"
+    rental_ids: list[str] = []
 
 
 class BlacklistReq(BaseModel):
@@ -131,7 +171,11 @@ async def rentsteam_reset_templates(request: Request) -> dict[str, Any]:
 async def rentsteam_create_group(req: GroupReq, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
     try:
-        p.create_group(req.model_dump())
+        grp = p.create_group(req.model_dump())
+        try:
+            await p.inspect_group_lots_tags(grp["id"])
+        except Exception:
+            pass
         return p.get_state()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -142,6 +186,20 @@ async def rentsteam_update_group(group_id: str, req: GroupReq, request: Request)
     p = _get_plugin(request)
     try:
         p.update_group(group_id, req.model_dump())
+        try:
+            await p.inspect_group_lots_tags(group_id)
+        except Exception:
+            pass
+        return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/groups/{group_id}/inspect-lots")
+async def rentsteam_inspect_group_lots(group_id: str, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        await p.inspect_group_lots_tags(group_id)
         return p.get_state()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -307,6 +365,117 @@ async def rentsteam_grant_bonus(
     if res is None:
         raise HTTPException(status_code=400, detail="Не удалось начислить бонус (проверьте минуты и статус аренды)")
     return p.get_state()
+
+
+@router.post("/rentals/{rental_id}/resend")
+async def rentsteam_resend_credentials(rental_id: str, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        res = await p.resend_credentials(rental_id)
+        return {**res, "state": p.get_state()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rentals/{rental_id}/edit")
+async def rentsteam_edit_rental(rental_id: str, req: EditRentalReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        await p.edit_rental_manual(
+            rental_id,
+            remaining_minutes=req.remaining_minutes,
+            add_minutes=req.add_minutes,
+            max_codes=req.max_codes,
+            buyer=req.buyer,
+            chat_id=req.chat_id,
+            account_id=req.account_id,
+            notify_chat=req.notify_chat,
+        )
+        return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rentals/{rental_id}/pause")
+async def rentsteam_pause_rental(rental_id: str, req: PauseRentalReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        await p.toggle_pause_rental(rental_id, paused=req.paused)
+        return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rentals/{rental_id}/reset")
+async def rentsteam_reset_rental(rental_id: str, req: ResetRentalReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        await p.reset_rental(rental_id, minutes=req.minutes, notify_chat=req.notify_chat)
+        return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rentals/{rental_id}/fulfill")
+async def rentsteam_fulfill_waiting(rental_id: str, req: FulfillWaitingReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        await p.fulfill_waiting_rental(
+            rental_id, account_id=req.account_id, minutes=req.minutes, notify_chat=req.notify_chat
+        )
+        return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rentals/{rental_id}/message")
+async def rentsteam_send_custom_msg(rental_id: str, req: CustomMsgReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        res = await p.send_custom_chat_message(rental_id, req.text)
+        return {**res, "state": p.get_state()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rentals/clear")
+async def rentsteam_clear_rentals(req: ClearRentalsReq, request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    res = p.clear_rentals(mode=req.mode, rental_ids=req.rental_ids)
+    return {**res, "state": p.get_state()}
+
+
+@router.post("/sync-orders")
+async def rentsteam_sync_orders(request: Request) -> dict[str, Any]:
+    from sqlalchemy import select  # noqa: PLC0415
+    from app.database import async_session_factory  # noqa: PLC0415
+    from app.models import FunPayAccount  # noqa: PLC0415
+    from app.routers.orders import _fetch_orders_sync  # noqa: PLC0415
+
+    p = _get_plugin(request)
+    async with async_session_factory() as db:
+        acc = (await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))).scalar_one_or_none()
+    if not acc:
+        raise HTTPException(status_code=404, detail="Активный аккаунт FunPay не подключён")
+    orders = await asyncio.to_thread(_fetch_orders_sync, acc.golden_key, acc.user_agent)
+    checked = 0
+    for o in orders:
+        if "PAID" in str(o.get("status") or "").upper():
+            await p._handle_paid_order(o)
+            checked += 1
+    return {"checked": checked, "state": p.get_state()}
+
+
+@router.post("/pending-extensions/{pending_id}/apply")
+async def rentsteam_apply_pending_ext(
+    pending_id: str, req: ApplyPendingExtReq, request: Request
+) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        res = await p.apply_pending_extension(pending_id, req.selector, notify_chat=req.notify_chat)
+        return {**res, "state": p.get_state()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/blacklist")

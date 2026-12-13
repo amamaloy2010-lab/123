@@ -163,6 +163,7 @@ def parse_order_html_details(
     return {
         "stars": stars,
         "order_title": order_title,
+        "order_full_desc": full_desc,
         "order_params": order_params,
         "order_desc_and_params": order_desc_and_params,
         "order_desc_or_params": order_desc_or_params,
