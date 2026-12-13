@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { formatWorkerError, getFinanceOverview, getFinanceSyncStatus, syncAllFinanceHistory } from "../api/workerApi";
+import { formatWorkerError, getFinanceOverview } from "../api/workerApi";
 import { usePulse } from "../context/PulseContext";
 
 /* ---------------- helpers ---------------- */
@@ -239,7 +239,6 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   const [platformFilter, setPlatformFilter] = useState("all");
   const [showAll, setShowAll] = useState(false);
   const [notice, setNotice] = useState("");
-  const [syncLive, setSyncLive] = useState(null);
   const reqId = useRef(0);
 
   const load = useCallback(
@@ -280,40 +279,6 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
     const t = setInterval(() => load(true), 60000);
     return () => clearInterval(t);
   }, [load]);
-
-  const syncInfo = syncLive || data?.sync_status || {};
-  const isSyncing = Boolean(syncInfo.running);
-
-  useEffect(() => {
-    if (!isSyncing) return undefined;
-    const t = setInterval(async () => {
-      try {
-        const st = await getFinanceSyncStatus();
-        setSyncLive(st);
-        if (!st.running) {
-          setNotice(
-            st.error
-              ? `Ошибка синхронизации: ${st.error}`
-              : `Вся история FunPay собрана: ${st.synced} заказов (новых: ${st.added})`
-          );
-          load(true);
-        }
-      } catch {
-        // ignore poll error
-      }
-    }, 1200);
-    return () => clearInterval(t);
-  }, [isSyncing, load]);
-
-  const startFullSync = async () => {
-    try {
-      const st = await syncAllFinanceHistory();
-      setSyncLive(st);
-      setNotice("Сбор всей истории заказов FunPay запущен...");
-    } catch (e) {
-      setNotice(formatWorkerError(e, "Не удалось запустить синхронизацию"));
-    }
-  };
 
   const cur = data?.current;
   const deltas = data?.deltas || {};
@@ -377,7 +342,6 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   ];
 
   const topProducts = data?.top_products || [];
-  const topBuyers = data?.top_buyers || [];
   const maxTopRev = Math.max(...topProducts.map((t) => Number(t.revenue || 0)), 1);
 
   return (
@@ -477,17 +441,6 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           </div>
           <button
             type="button"
-            disabled={isSyncing}
-            onClick={startFullSync}
-            title="Выгрузить все страницы истории продаж с FunPay (как в FP Tools)"
-            className={`${card} h-10 px-3.5 text-xs font-medium text-cyan-300 hover:text-white hover:border-cyan-400/50 disabled:opacity-60`}
-          >
-            {isSyncing
-              ? `↻ Сбор: ${syncInfo.pages || 0} стр. (${syncInfo.synced || 0})`
-              : "🔄 Вся история FunPay"}
-          </button>
-          <button
-            type="button"
             disabled={!data}
             onClick={exportCsv}
             className={`${card} h-10 px-4 text-xs font-medium text-zinc-200 hover:text-white hover:border-violet-400/50 disabled:opacity-40`}
@@ -537,30 +490,6 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
         <StatCard icon="🧾" label="Средний чек" value={money(cur?.average_check)} delta={deltas.average_check} loading={loading && !data} hint="По завершённым заказам" />
       </div>
 
-      {/* ---------- FP Tools-style summary strip ---------- */}
-      {data && (
-        <div className={`${card} px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs`}>
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
-            <span className="text-zinc-400">
-              ✓ Завершено: <b className="text-emerald-300">{cur?.completed_orders ?? 0}</b> ({money(cur?.revenue)})
-            </span>
-            <span className="text-zinc-400">
-              ↻ В обработке: <b className="text-sky-300">{cur?.processing_orders ?? 0}</b> ({money(cur?.pending_amount)})
-            </span>
-            <span className="text-zinc-400">
-              ↩ Возвраты: <b className="text-rose-300">{cur?.refunds_count ?? 0}</b> ({money(cur?.refunds_amount)})
-            </span>
-            <span className="text-zinc-400">
-              ∑ Оборот: <b className="text-white">{money(cur?.gross_turnover)}</b>
-            </span>
-          </div>
-          <div className="text-[11px] text-zinc-400">
-            В базе: <b className="text-zinc-200">{syncInfo.total_in_db ?? 0}</b> зак.
-            {syncInfo.oldest_order_date ? ` • с ${new Date(syncInfo.oldest_order_date).toLocaleDateString("ru-RU")}` : ""}
-          </div>
-        </div>
-      )}
-
       {/* ---------- Chart + Donut ---------- */}
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)] gap-3">
         <div className={`${card} p-5 min-w-0`}>
@@ -568,9 +497,7 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
             <div className="text-sm font-semibold text-white flex items-center gap-2">
               <span className="text-violet-300">▤</span> График выручки
             </div>
-            <div className="text-[11px] text-zinc-500">
-              {periodLabel} • {data?.chart_granularity === "month" ? "по месяцам" : "по дням"} • завершённые заказы
-            </div>
+            <div className="text-[11px] text-zinc-500">{periodLabel} • завершённые заказы</div>
           </div>
           {loading && !data ? (
             <Skel className="h-[230px] w-full" />
@@ -888,19 +815,6 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
             Вывод и пополнение выполняются на стороне площадки — приложение открывает её официальный раздел баланса и не проводит
             платежи само.
           </div>
-          {isAccountMode && topBuyers.length > 0 && (
-            <div className="mt-4 pt-3 border-t border-white/10 space-y-1.5">
-              <div className="text-[11px] font-semibold text-zinc-300">👥 Топ покупателей ({periodLabel})</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {topBuyers.slice(0, 4).map((b) => (
-                  <div key={b.buyer} className="flex items-center justify-between gap-2 bg-white/[0.03] border border-white/5 rounded-lg px-2.5 py-1 text-[11px]">
-                    <span className="text-zinc-200 truncate">{b.buyer}</span>
-                    <span className="text-cyan-300 font-semibold shrink-0">{moneyShort(b.revenue)} ₽ ({b.count})</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

@@ -304,6 +304,20 @@ async def get_finance_overview(
     from app.models import FunPayAccount  # noqa: PLC0415
 
     now = datetime.now(timezone.utc)
+    if period == "all":
+        active_accs = (
+            await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+        ).scalars().all()
+        if active_accs:
+            done_keys = {
+                s.key
+                for s in (
+                    await db.execute(select(Setting).where(Setting.key.like("finance_full_sync_done_%")))
+                ).scalars().all()
+            }
+            missing = [a for a in active_accs if f"finance_full_sync_done_{a.id}" not in done_keys]
+            if missing and not _SYNC_STATE["running"]:
+                await sync_all_funpay_history_bg()
     all_rows = (await db.execute(select(OrderRecord))).scalars().all()
 
     range_start: datetime | None
