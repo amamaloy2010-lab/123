@@ -1300,7 +1300,7 @@ class SteamRentalPlugin(BasePlugin):
             if rental is None:
                 return None
 
-            if self.config.get("review_bonus_once_per_order", True) and rental.get("review_bonus_granted") and not rental_id:
+            if rental.get("review_bonus_granted") and not rental_id:
                 return None
 
             if add_minutes is not None:

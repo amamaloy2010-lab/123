@@ -241,6 +241,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
   const [simBuyer, setSimBuyer] = useState("");
   const [simChatId, setSimChatId] = useState("");
   const [simResult, setSimResult] = useState(null);
+  const [warnText, setWarnText] = useState("15, 10, 5");
 
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -305,6 +306,10 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     if (next) {
       setState(next);
       setDraftCfg(JSON.parse(JSON.stringify(next.config || {})));
+      const wl = Array.isArray(next?.config?.warn_minutes_list) && next.config.warn_minutes_list.length > 0
+        ? next.config.warn_minutes_list
+        : [15, 10, 5];
+      setWarnText(wl.join(", "));
       if (typeof next?.config?.enabled === "boolean") {
         onPluginToggled?.(next.config.enabled);
       }
@@ -316,7 +321,23 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     setBusy(true);
     setNotice("");
     try {
-      const next = await updateRentSteamConfig(patch || cfg);
+      const payload = { ...(patch || cfg) };
+      if (payload.review_bonus_minutes === "" || payload.review_bonus_minutes === undefined) {
+        payload.review_bonus_minutes = 60;
+      }
+      if (payload.guard_cooldown_sec === "" || payload.guard_cooldown_sec === undefined) {
+        payload.guard_cooldown_sec = 180;
+      }
+      const parsedWarn = String(warnText || "")
+        .split(/[^0-9]+/)
+        .map((x) => Number(x))
+        .filter((x) => x > 0);
+      if (parsedWarn.length > 0) {
+        payload.warn_minutes_list = parsedWarn;
+      } else if (!Array.isArray(payload.warn_minutes_list) || payload.warn_minutes_list.length === 0) {
+        payload.warn_minutes_list = [15, 10, 5];
+      }
+      const next = await updateRentSteamConfig(payload);
       applyNewState(next, okMsg);
     } catch (e) {
       setNotice(formatWorkerError(e, "Не удалось сохранить настройки"));
@@ -1327,7 +1348,10 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                       min={1}
                       disabled={!rbOn}
                       value={cfg.review_bonus_minutes ?? 60}
-                      onChange={(e) => setCfgField("review_bonus_minutes", Number(e.target.value || 60))}
+                      onChange={(e) => setCfgField("review_bonus_minutes", e.target.value === "" ? "" : Number(e.target.value))}
+                      onBlur={(e) => {
+                        if (e.target.value === "") setCfgField("review_bonus_minutes", 60);
+                      }}
                       className={inputCls}
                     />
                     <div className="flex flex-wrap gap-1">
@@ -1361,18 +1385,6 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                     <div className="text-[10px] text-zinc-500">В лотах можно задать #Review:N</div>
                   </div>
                 </div>
-
-                <div className={`bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-2 flex items-center justify-between gap-2 ${!rbOn ? "opacity-60" : ""}`}>
-                  <div>
-                    <div className="text-xs font-medium text-white">1 раз на заказ</div>
-                    <div className="text-[10px] text-zinc-400">Не начислять повторно при правке отзыва</div>
-                  </div>
-                  <Switch
-                    disabled={!rbOn}
-                    checked={cfg.review_bonus_once_per_order !== false}
-                    onChange={(v) => setCfgField("review_bonus_once_per_order", v)}
-                  />
-                </div>
               </div>
 
               <div className={`${cardCls} space-y-3`}>
@@ -1385,24 +1397,41 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                   </div>
                   <Switch checked={warnOn} onChange={(v) => saveConfig({ ...cfg, warn_reminders_enabled: v })} />
                 </div>
-                <div className={`flex flex-wrap items-center gap-2 ${!warnOn ? "opacity-60" : ""}`}>
-                  <span className="text-[11px] text-zinc-400">За сколько минут напоминать:</span>
-                  <input
-                    type="text"
-                    disabled={!warnOn}
-                    value={warnList.join(", ")}
-                    onChange={(e) => {
-                      const arr = e.target.value
-                        .split(/[^0-9]+/)
-                        .map((x) => Number(x))
-                        .filter((x) => x > 0);
-                      setCfgField("warn_minutes_list", arr);
-                    }}
-                    className="w-32 bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white font-mono"
-                  />
-                  <div className="flex flex-wrap gap-1">
+                <div className={`space-y-2 ${!warnOn ? "opacity-60" : ""}`}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      disabled={!warnOn}
+                      placeholder="15, 10, 5"
+                      value={warnText}
+                      onChange={(e) => setWarnText(e.target.value)}
+                      onBlur={() => {
+                        const arr = String(warnText || "")
+                          .split(/[^0-9]+/)
+                          .map((x) => Number(x))
+                          .filter((x) => x > 0);
+                        const finalArr = arr.length > 0 ? arr : [15, 10, 5];
+                        setWarnText(finalArr.join(", "));
+                        setCfgField("warn_minutes_list", finalArr);
+                      }}
+                      className="w-36 bg-[#09090B] border border-[#23232A] focus:border-[#22C55E] outline-none rounded-xl px-3 py-1.5 text-xs text-white font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={!warnOn}
+                      onClick={() => {
+                        setWarnText("15, 10, 5");
+                        setCfgField("warn_minutes_list", [15, 10, 5]);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[10px] transition ${
+                        warnList.join(",") === "15,10,5"
+                          ? "bg-[#22C55E]/15 border-[#22C55E]/50 text-[#22C55E]"
+                          : "bg-[#18181B] border-[#27272A] text-zinc-300 hover:border-[#22C55E]/50"
+                      }`}
+                    >
+                      ↺ По умолчанию (15, 10, 5)
+                    </button>
                     {[
-                      { label: "15, 10 и 5м", val: [15, 10, 5] },
                       { label: "10 и 5м", val: [10, 5] },
                       { label: "5м", val: [5] },
                     ].map((p) => (
@@ -1410,12 +1439,18 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                         key={p.label}
                         type="button"
                         disabled={!warnOn}
-                        onClick={() => setCfgField("warn_minutes_list", p.val)}
-                        className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] hover:border-[#22C55E]/50 text-[10px] text-zinc-300"
+                        onClick={() => {
+                          setWarnText(p.val.join(", "));
+                          setCfgField("warn_minutes_list", p.val);
+                        }}
+                        className="px-2 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] hover:border-[#22C55E]/50 text-[10px] text-zinc-300"
                       >
                         {p.label}
                       </button>
                     ))}
+                  </div>
+                  <div className="text-[10px] text-zinc-500">
+                    Укажите минуты до конца аренды через запятую или пробел (например: <code className="text-zinc-300">30, 15, 5</code> или <code className="text-zinc-300">20 10 3</code>).
                   </div>
                 </div>
               </div>
@@ -1433,7 +1468,10 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                       type="number"
                       min={0}
                       value={cfg.guard_cooldown_sec ?? 180}
-                      onChange={(e) => setCfgField("guard_cooldown_sec", Number(e.target.value || 0))}
+                      onChange={(e) => setCfgField("guard_cooldown_sec", e.target.value === "" ? "" : Number(e.target.value))}
+                      onBlur={(e) => {
+                        if (e.target.value === "") setCfgField("guard_cooldown_sec", 180);
+                      }}
                       className={inputCls}
                     />
                     {[60, 180, 300].map((s) => (
@@ -1962,7 +2000,16 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               </label>
               <label className="text-[11px] text-zinc-400">
                 Срок по умолч. (мин., если нет #Hours:)
-                <input type="number" min={1} value={grpModal.rent_minutes} onChange={(e) => setGrpModal({ ...grpModal, rent_minutes: Number(e.target.value || 60) })} className={`${inputCls} mt-1`} />
+                <input
+                  type="number"
+                  min={1}
+                  value={grpModal.rent_minutes ?? 60}
+                  onChange={(e) => setGrpModal({ ...grpModal, rent_minutes: e.target.value === "" ? "" : Number(e.target.value) })}
+                  onBlur={(e) => {
+                    if (e.target.value === "") setGrpModal({ ...grpModal, rent_minutes: 60 });
+                  }}
+                  className={`${inputCls} mt-1`}
+                />
                 <div className="flex flex-wrap gap-1 mt-1">
                   {[30, 60, 180, 360, 720, 1440].map((m) => (
                     <button key={m} type="button" onClick={() => setGrpModal({ ...grpModal, rent_minutes: m })} className="px-1.5 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300">
@@ -1973,11 +2020,29 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               </label>
               <label className="text-[11px] text-zinc-400">
                 Бонус по умолч. (мин: 0=общий, если нет #Review:)
-                <input type="number" min={-1} value={grpModal.review_bonus_minutes ?? 0} onChange={(e) => setGrpModal({ ...grpModal, review_bonus_minutes: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
+                <input
+                  type="number"
+                  min={-1}
+                  value={grpModal.review_bonus_minutes ?? 0}
+                  onChange={(e) => setGrpModal({ ...grpModal, review_bonus_minutes: e.target.value === "" ? "" : Number(e.target.value) })}
+                  onBlur={(e) => {
+                    if (e.target.value === "") setGrpModal({ ...grpModal, review_bonus_minutes: 0 });
+                  }}
+                  className={`${inputCls} mt-1`}
+                />
               </label>
               <label className="text-[11px] text-zinc-400 sm:col-span-2">
                 Макс. аккаунтов на 1 покупателя (0 = ∞)
-                <input type="number" min={0} value={grpModal.max_active_per_buyer ?? 0} onChange={(e) => setGrpModal({ ...grpModal, max_active_per_buyer: Number(e.target.value || 0) })} className={`${inputCls} mt-1`} />
+                <input
+                  type="number"
+                  min={0}
+                  value={grpModal.max_active_per_buyer ?? 0}
+                  onChange={(e) => setGrpModal({ ...grpModal, max_active_per_buyer: e.target.value === "" ? "" : Number(e.target.value) })}
+                  onBlur={(e) => {
+                    if (e.target.value === "") setGrpModal({ ...grpModal, max_active_per_buyer: 0 });
+                  }}
+                  className={`${inputCls} mt-1`}
+                />
               </label>
             </div>
 
@@ -2308,7 +2373,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               <label className="text-[11px] text-zinc-400">Ник покупателя<input value={manualForm.buyer} onChange={(e) => setManualForm({ ...manualForm, buyer: e.target.value })} className={`${inputCls} mt-1`} /></label>
               <label className="text-[11px] text-zinc-400">chat_id FunPay<input value={manualForm.chat_id} onChange={(e) => setManualForm({ ...manualForm, chat_id: e.target.value })} className={`${inputCls} mt-1`} /></label>
               <label className="text-[11px] text-zinc-400">ID заказа<input value={manualForm.order_id} onChange={(e) => setManualForm({ ...manualForm, order_id: e.target.value })} className={`${inputCls} mt-1`} /></label>
-              <label className="text-[11px] text-zinc-400">Срок (мин.)<input type="number" min={1} value={manualForm.minutes} onChange={(e) => setManualForm({ ...manualForm, minutes: Number(e.target.value || 60) })} className={`${inputCls} mt-1`} /></label>
+              <label className="text-[11px] text-zinc-400">Срок (мин.)<input type="number" min={1} value={manualForm.minutes} onChange={(e) => setManualForm({ ...manualForm, minutes: e.target.value === "" ? "" : Number(e.target.value) })} onBlur={(e) => { if (e.target.value === "") setManualForm({ ...manualForm, minutes: 60 }); }} className={`${inputCls} mt-1`} /></label>
             </div>
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
               <input type="checkbox" checked={manualForm.notify_chat} onChange={(e) => setManualForm({ ...manualForm, notify_chat: e.target.checked })} />
@@ -2355,7 +2420,10 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 type="number"
                 min={1}
                 value={editModal.remaining_minutes}
-                onChange={(e) => setEditModal({ ...editModal, remaining_minutes: Number(e.target.value || 1) })}
+                onChange={(e) => setEditModal({ ...editModal, remaining_minutes: e.target.value === "" ? "" : Number(e.target.value) })}
+                onBlur={(e) => {
+                  if (e.target.value === "") setEditModal({ ...editModal, remaining_minutes: 1 });
+                }}
                 className={`${inputCls} mt-1`}
               />
             </label>
