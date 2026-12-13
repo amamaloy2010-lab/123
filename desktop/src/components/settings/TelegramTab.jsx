@@ -119,28 +119,7 @@ export default function TelegramTab({ onStatusChange }) {
         </div>
         <div className="flex items-center gap-2.5 bg-[#111114] border border-[#1F1F24] rounded-xl px-3 py-1.5">
           <span className="text-xs text-zinc-300">Telegram бот</span>
-          <Switch
-            checked={cfg.enabled}
-            onChange={(v) =>
-              patchCfg(
-                v
-                  ? { enabled: true }
-                  : {
-                      enabled: false,
-                      notify_general: false,
-                      notify_messages: false,
-                      notify_orders: false,
-                      notify_order_status: false,
-                      notify_reviews: false,
-                      notify_key_errors: false,
-                      call_seller_enabled: false,
-                      quiet_enabled: false,
-                      smart_filter: false,
-                      bad_reviews_always: false,
-                    }
-              )
-            }
-          />
+          <Switch checked={cfg.enabled} onChange={(v) => patchCfg({ enabled: v })} />
         </div>
       </div>
 
@@ -247,9 +226,7 @@ export default function TelegramTab({ onStatusChange }) {
               <Switch
                 disabled={!cfg.enabled}
                 checked={Boolean(cfg.enabled && cfg.quiet_enabled)}
-                onChange={(v) =>
-                  patchCfg(v ? { quiet_enabled: true } : { quiet_enabled: false, bad_reviews_always: false })
-                }
+                onChange={(v) => patchCfg({ quiet_enabled: v })}
               />
             </div>
             <div className="grid grid-cols-2 gap-3">

@@ -389,24 +389,7 @@ export default function SettingsPage() {
                   </div>
                   <ToggleSwitch
                     checked={localNotify.notifyEnabled}
-                    onChange={(v) =>
-                      setLocalNotify((s) =>
-                        v
-                          ? { ...s, notifyEnabled: true }
-                          : {
-                              ...s,
-                              notifyEnabled: false,
-                              notifyMessages: false,
-                              notifyOrders: false,
-                              notifyReviews: false,
-                              notifyOrderConfirmed: false,
-                              notifyOrderRefund: false,
-                              notifyLotsRaised: false,
-                              notifyErrors: false,
-                              notifyQuietEnabled: false,
-                            }
-                      )
-                    }
+                    onChange={(v) => setLocalNotify((s) => ({ ...s, notifyEnabled: v }))}
                   />
                 </div>
                 {[

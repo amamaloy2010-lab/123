@@ -54,6 +54,32 @@ async def save_setting(
 
     await db.commit()
     await db.refresh(setting)
+
+    if body.key == "cardinal_features":
+        try:
+            import json  # noqa: PLC0415
+            from plugins.auto_responder.plugin import get_autoresponder_plugin  # noqa: PLC0415
+
+            cfg = json.loads(body.value or "{}")
+            revs = cfg.get("reviews") if isinstance(cfg, dict) else None
+            pl = get_autoresponder_plugin()
+            if pl is not None and isinstance(revs, dict):
+                tpls: dict[str, str] = {}
+                any_on = False
+                for s in ("1", "2", "3", "4", "5"):
+                    item = revs.get(s) or {}
+                    if isinstance(item, dict):
+                        if "text" in item:
+                            tpls[s] = str(item.get("text") or "")
+                        if item.get("enabled"):
+                            any_on = True
+                patch: dict = {"reviews_enabled": any_on}
+                if tpls:
+                    patch["review_templates"] = tpls
+                pl.update_config(patch)
+        except Exception:
+            pass
+
     return SettingSchema(key=setting.key, value=setting.value)
 
 

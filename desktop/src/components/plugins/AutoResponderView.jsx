@@ -387,7 +387,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
               <Switch
                 disabled={!enabled}
                 checked={Boolean(enabled && cfg.greeting_enabled)}
-                onChange={(v) => setDraft((p) => ({ ...(p || {}), greeting_enabled: v, ...(v ? {} : { greeting_only_new: false }) }))}
+                onChange={(v) => setField("greeting_enabled", v)}
               />
             </div>
           </div>
@@ -458,7 +458,7 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
               <Switch
                 disabled={!enabled}
                 checked={Boolean(enabled && cfg.reviews_enabled)}
-                onChange={(v) => setDraft((p) => ({ ...(p || {}), reviews_enabled: v, ...(v ? {} : { review_skip_empty: false }) }))}
+                onChange={(v) => setField("reviews_enabled", v)}
               />
             </div>
           </div>

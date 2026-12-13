@@ -53,7 +53,40 @@ async def autoresponder_update_config(req: ConfigPatchReq, request: Request) -> 
             await mgr.start_plugin("AutoResponder")
         else:
             await mgr.stop_plugin("AutoResponder")
-    return p.update_config(req.patch)
+    state = p.update_config(req.patch)
+
+    if "review_templates" in req.patch or "reviews_enabled" in req.patch:
+        try:
+            import json  # noqa: PLC0415
+            from app.database import async_session_factory  # noqa: PLC0415
+            from app.models import Setting  # noqa: PLC0415
+
+            async with async_session_factory() as db:
+                row = await db.get(Setting, "cardinal_features")
+                cfg = json.loads(row.value) if row and row.value else {}
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                revs = cfg.get("reviews") if isinstance(cfg.get("reviews"), dict) else {}
+                rt = (state.get("config") or {}).get("review_templates") or {}
+                rev_on = bool((state.get("config") or {}).get("reviews_enabled"))
+                for s in ("1", "2", "3", "4", "5"):
+                    cur_item = revs.get(s) if isinstance(revs.get(s), dict) else {}
+                    txt = str(rt.get(s) if s in rt else cur_item.get("text") or "")
+                    revs[s] = {
+                        "enabled": bool(rev_on and txt.strip()) if "reviews_enabled" in req.patch else bool(cur_item.get("enabled", False)),
+                        "text": txt,
+                    }
+                cfg["reviews"] = revs
+                raw_val = json.dumps(cfg, ensure_ascii=False)
+                if row is None:
+                    db.add(Setting(key="cardinal_features", value=raw_val))
+                else:
+                    row.value = raw_val
+                await db.commit()
+        except Exception:
+            pass
+
+    return state
 
 
 @router.post("/simulate")

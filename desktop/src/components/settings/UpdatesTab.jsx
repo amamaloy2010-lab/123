@@ -209,11 +209,7 @@ export default function UpdatesTab() {
           <span className="text-xs text-zinc-200">Автоматически устанавливать обновления</span>
           <button
             type="button"
-            onClick={() => {
-              const next = !autoUpdate;
-              setAutoUpdate(next);
-              if (!next) setScheduledOnly(false);
-            }}
+            onClick={() => setAutoUpdate((v) => !v)}
             className={`w-10 h-5 rounded-full transition relative ${autoUpdate ? "bg-[#22C55E]" : "bg-zinc-700"}`}
           >
             <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${autoUpdate ? "left-5" : "left-0.5"}`} />

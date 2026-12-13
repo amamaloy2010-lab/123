@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   bulkUpdateLots,
   connectFunPay,
@@ -916,19 +916,7 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const next = !cardinalCfg.greeting_enabled;
-                    saveCardinalCfg(
-                      next
-                        ? { ...cardinalCfg, greeting_enabled: true }
-                        : {
-                            ...cardinalCfg,
-                            greeting_enabled: false,
-                            greeting_ignore_system: false,
-                            greeting_only_new: false,
-                          }
-                    );
-                  }}
+                  onClick={() => saveCardinalCfg({ ...cardinalCfg, greeting_enabled: !cardinalCfg.greeting_enabled })}
                   className={`w-10 h-5 rounded-full transition relative ${cardinalCfg.greeting_enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
                 >
                   <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${cardinalCfg.greeting_enabled ? "left-5" : "left-0.5"}`} />
@@ -1010,12 +998,7 @@ export default function AccountsPage({ onOpenChat, workspaceMode = "funpay", onO
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const next = !cardinalCfg.confirm_enabled;
-                    saveCardinalCfg(
-                      next ? { ...cardinalCfg, confirm_enabled: true } : { ...cardinalCfg, confirm_enabled: false, confirm_watermark: false }
-                    );
-                  }}
+                  onClick={() => saveCardinalCfg({ ...cardinalCfg, confirm_enabled: !cardinalCfg.confirm_enabled })}
                   className={`w-10 h-5 rounded-full transition relative ${cardinalCfg.confirm_enabled ? "bg-[#22C55E]" : "bg-zinc-700"}`}
                 >
                   <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition ${cardinalCfg.confirm_enabled ? "left-5" : "left-0.5"}`} />
