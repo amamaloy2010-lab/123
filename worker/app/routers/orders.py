@@ -233,6 +233,15 @@ async def list_orders(
         rows = (await db.execute(select(OrderRecord).where(OrderRecord.order_id.in_(oids)))).scalars().all()
         existing_map = {r.order_id: r for r in rows}
     for o in orders:
+        order_dt = now
+        has_real_dt = False
+        if o.get("date_iso"):
+            try:
+                parsed_dt = datetime.fromisoformat(o["date_iso"])
+                order_dt = parsed_dt if parsed_dt.tzinfo else parsed_dt.replace(tzinfo=timezone.utc)
+                has_real_dt = True
+            except Exception:
+                pass
         rec = existing_map.get(o["order_id"])
         if rec is None:
             db.add(
@@ -243,12 +252,15 @@ async def list_orders(
                     buyer=o["buyer"],
                     buyer_chat_id=o["buyer_chat_id"],
                     status=o["status"],
-                    updated_at=now,
+                    updated_at=order_dt,
                 )
             )
         else:
-            rec.status = o["status"]
-            rec.updated_at = now
+            rec_dt = rec.updated_at if rec.updated_at.tzinfo else rec.updated_at.replace(tzinfo=timezone.utc)
+            if rec.status != o["status"]:
+                rec.status = o["status"]
+            if has_real_dt and abs((rec_dt - order_dt).total_seconds()) > 60:
+                rec.updated_at = order_dt
     await db.commit()
     set_cache("orders", orders)
     return orders

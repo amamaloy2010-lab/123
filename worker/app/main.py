@@ -56,7 +56,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.68"
+WORKER_VERSION = "1.0.69"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -504,6 +504,13 @@ async def chats_sync_loop() -> None:
 
                     is_initial_seed = acc.id not in seeded_accounts
                     if is_initial_seed:
+                        flag_key = f"finance_full_sync_done_{acc.id}"
+                        has_full = (await db.execute(select(Setting).where(Setting.key == flag_key))).scalar_one_or_none()
+                        if not has_full:
+                            from app.routers.stats import sync_all_funpay_history_bg  # noqa: PLC0415
+
+                            asyncio.create_task(sync_all_funpay_history_bg(acc.id))
+                    if is_initial_seed:
                         for ch in chats:
                             cid_i = ch["chat_id"]
                             if not ch.get("unread"):
@@ -772,6 +779,13 @@ async def orders_sync_loop() -> None:
                     await sio.emit("orders_update", {"orders": orders})
 
                     is_initial_seed = acc.id not in seeded_accounts
+                    if is_initial_seed:
+                        flag_key = f"finance_full_sync_done_{acc.id}"
+                        has_full = (await db.execute(select(Setting).where(Setting.key == flag_key))).scalar_one_or_none()
+                        if not has_full:
+                            from app.routers.stats import sync_all_funpay_history_bg  # noqa: PLC0415
+
+                            asyncio.create_task(sync_all_funpay_history_bg(acc.id))
                     for o in orders:
                         oid = o["order_id"]
                         order_dt = datetime.now(timezone.utc)

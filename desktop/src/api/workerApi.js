@@ -257,6 +257,16 @@ export async function getFinanceOverview({ period = "week", start, end } = {}) {
   return data;
 }
 
+export async function syncAllFinanceHistory() {
+  const { data } = await createClient().post("/api/stats/sync-all", null, { timeout: 15000 });
+  return data;
+}
+
+export async function getFinanceSyncStatus() {
+  const { data } = await createClient().get("/api/stats/sync-status", { timeout: 10000 });
+  return data;
+}
+
 export async function getStatsSummary(period = "week") {
   const { data } = await createClient().get("/api/stats/summary", { params: { period } });
   return data;

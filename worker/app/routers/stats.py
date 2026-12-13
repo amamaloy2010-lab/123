@@ -1,12 +1,13 @@
+import asyncio
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.models import OrderRecord
+from app.database import async_session_factory, get_db
+from app.models import FunPayAccount, OrderRecord, Setting
 from app.security import require_worker_auth
 from app.sockets import sio
 
@@ -71,18 +72,6 @@ async def compute_stats_summary(db: AsyncSession, period: str = "week") -> dict:
         )[:10]
     ]
 
-    prod_map: dict[str, dict[str, float | int]] = defaultdict(lambda: {"count": 0, "revenue": 0.0})
-    for r in cur_rows:
-        if _op_status(r.status) != "completed":
-            continue
-        t = (r.description or "Без названия").strip()[:80]
-        prod_map[t]["count"] = int(prod_map[t]["count"]) + 1
-        prod_map[t]["revenue"] = round(float(prod_map[t]["revenue"]) + float(r.price or 0.0), 2)
-    top_products = [
-        {"title": t, "count": v["count"], "revenue": v["revenue"]}
-        for t, v in sorted(prod_map.items(), key=lambda x: (x[1]["revenue"], x[1]["count"]), reverse=True)[:6]
-    ]
-
     return {
         "period": period,
         "total_orders": total_orders,
@@ -119,6 +108,9 @@ def _aware(dt: datetime) -> datetime:
 def _metrics(rows: list) -> dict:
     by_cur: dict[str, float] = defaultdict(float)
     completed = 0
+    processing = 0
+    refunds_count = 0
+    cancelled_count = 0
     active = 0
     refunds = 0.0
     pending = 0.0
@@ -129,9 +121,13 @@ def _metrics(rows: list) -> dict:
             completed += 1
             by_cur["RUB"] += price
         elif st == "processing":
+            processing += 1
             pending += price
         elif st == "refund":
+            refunds_count += 1
             refunds += price
+        elif st == "cancelled":
+            cancelled_count += 1
         if st in ("completed", "processing"):
             active += 1
     revenue = round(by_cur.get("RUB", 0.0), 2)
@@ -140,10 +136,154 @@ def _metrics(rows: list) -> dict:
         "revenue_by_currency": {k: round(v, 2) for k, v in by_cur.items()},
         "orders": active,
         "completed_orders": completed,
+        "processing_orders": processing,
+        "refunds_count": refunds_count,
+        "cancelled_count": cancelled_count,
+        "total_all_statuses": len(rows),
         "average_check": round(revenue / completed, 2) if completed else 0.0,
         "pending_amount": round(pending, 2),
         "refunds_amount": round(refunds, 2),
+        "gross_turnover": round(revenue + pending, 2),
     }
+
+
+_SYNC_STATE: dict = {
+    "running": False,
+    "pages": 0,
+    "synced": 0,
+    "added": 0,
+    "error": None,
+    "last_sync_at": None,
+}
+_SYNC_TASK: asyncio.Task | None = None
+
+
+def _fetch_sells_page_sync(golden_key: str, user_agent: str, start_from: str | None) -> tuple[str | None, list[dict]]:
+    from app.routers.funpay import get_fp_account  # noqa: PLC0415
+
+    account = get_fp_account(golden_key, user_agent)
+    next_id, sells = account.get_sells(start_from=start_from)
+    items: list[dict] = []
+    for s in sells or []:
+        oid = str(getattr(s, "id", "") or "").strip()
+        if not oid:
+            continue
+        dt = getattr(s, "date", None)
+        date_iso = dt.isoformat() if hasattr(dt, "isoformat") else None
+        items.append({
+            "order_id": oid,
+            "description": str(getattr(s, "description", "") or ""),
+            "price": float(getattr(s, "price", 0.0) or 0.0),
+            "buyer": str(getattr(s, "buyer_username", "") or ""),
+            "buyer_chat_id": int(getattr(s, "chat_id", None) or getattr(s, "buyer_id", 0) or 0),
+            "status": str(getattr(getattr(s, "status", ""), "name", getattr(s, "status", "PAID"))),
+            "date_iso": date_iso,
+        })
+    return (str(next_id) if next_id else None), items
+
+
+async def sync_all_funpay_history_bg(account_id: int | None = None) -> None:
+    """Постранично выгружает ВСЮ историю продаж с FunPay (как расширение FP Tools) в OrderRecord."""
+    if _SYNC_STATE["running"]:
+        return
+    _SYNC_STATE.update({"running": True, "pages": 0, "synced": 0, "added": 0, "error": None})
+    try:
+        async with async_session_factory() as db:
+            q = select(FunPayAccount).where(FunPayAccount.is_active.is_(True))
+            if account_id is not None:
+                q = select(FunPayAccount).where(FunPayAccount.id == account_id)
+            accounts = (await db.execute(q)).scalars().all()
+            if not accounts:
+                _SYNC_STATE["error"] = "Нет активного аккаунта FunPay"
+                return
+
+            for acc in accounts:
+                start_from: str | None = None
+                seen_cursors: set[str] = set()
+                for _ in range(500):
+                    next_id, items = await asyncio.to_thread(
+                        _fetch_sells_page_sync, acc.golden_key, acc.user_agent or "", start_from
+                    )
+                    if not items:
+                        break
+                    _SYNC_STATE["pages"] += 1
+                    _SYNC_STATE["synced"] += len(items)
+
+                    oids = [it["order_id"] for it in items]
+                    existing_rows = (
+                        await db.execute(select(OrderRecord).where(OrderRecord.order_id.in_(oids)))
+                    ).scalars().all()
+                    existing_map = {r.order_id: r for r in existing_rows}
+                    now_dt = datetime.now(timezone.utc)
+
+                    for it in items:
+                        order_dt = now_dt
+                        has_real_dt = False
+                        if it.get("date_iso"):
+                            try:
+                                parsed = datetime.fromisoformat(it["date_iso"])
+                                order_dt = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+                                has_real_dt = True
+                            except Exception:
+                                pass
+                        rec = existing_map.get(it["order_id"])
+                        if rec is None:
+                            db.add(
+                                OrderRecord(
+                                    order_id=it["order_id"],
+                                    description=it["description"],
+                                    price=it["price"],
+                                    buyer=it["buyer"],
+                                    buyer_chat_id=it["buyer_chat_id"],
+                                    status=it["status"],
+                                    delivered=True,
+                                    updated_at=order_dt,
+                                )
+                            )
+                            _SYNC_STATE["added"] += 1
+                        else:
+                            rec_dt = rec.updated_at if rec.updated_at.tzinfo else rec.updated_at.replace(tzinfo=timezone.utc)
+                            if rec.status != it["status"]:
+                                rec.status = it["status"]
+                            if float(rec.price or 0.0) != float(it["price"] or 0.0):
+                                rec.price = it["price"]
+                            if has_real_dt and abs((rec_dt - order_dt).total_seconds()) > 60:
+                                rec.updated_at = order_dt
+                    await db.commit()
+
+                    if not next_id or next_id == start_from or next_id in seen_cursors:
+                        break
+                    seen_cursors.add(next_id)
+                    start_from = next_id
+                    await asyncio.sleep(0.25)
+
+                flag_key = f"finance_full_sync_done_{acc.id}"
+                flag = (await db.execute(select(Setting).where(Setting.key == flag_key))).scalar_one_or_none()
+                now_iso = datetime.now(timezone.utc).isoformat()
+                if flag:
+                    flag.value = now_iso
+                else:
+                    db.add(Setting(key=flag_key, value=now_iso))
+                await db.commit()
+        _SYNC_STATE["last_sync_at"] = datetime.now(timezone.utc).isoformat()
+    except Exception as exc:
+        _SYNC_STATE["error"] = str(exc)
+    finally:
+        _SYNC_STATE["running"] = False
+
+
+@router.post("/sync-all")
+async def trigger_full_finance_sync() -> dict:
+    """Запускает полную выгрузку всей истории заказов FunPay в фоне."""
+    global _SYNC_TASK
+    if not _SYNC_STATE["running"]:
+        _SYNC_TASK = asyncio.create_task(sync_all_funpay_history_bg())
+    return dict(_SYNC_STATE)
+
+
+@router.get("/sync-status")
+async def get_full_finance_sync_status() -> dict:
+    return dict(_SYNC_STATE)
 
 
 def _delta(cur: float, prev: float) -> float | None:
@@ -192,24 +332,45 @@ async def get_finance_overview(
         prev_rows = [r for r in all_rows if in_range(r, range_start - span, range_start)]
         prev = _metrics(prev_rows)
 
-    # График: выручка по дням (только завершённые)
+    # График: выручка по дням (или по месяцам, если диапазон > 120 дней — например, "Всё время")
     if range_start is None:
         first = min((_aware(r.updated_at) for r in cur_rows), default=now)
-        chart_start = max(first, now - timedelta(days=365))
+        chart_start = first
     else:
         chart_start = range_start
+    span_days = max(1, (range_end.date() - chart_start.date()).days + 1)
+    use_monthly = span_days > 120
     day_map: dict[str, dict] = {}
-    d = chart_start.date()
-    while d <= (range_end - timedelta(seconds=1)).date():
-        day_map[d.isoformat()] = {"date": d.isoformat(), "revenue": 0.0, "orders": 0}
-        d += timedelta(days=1)
-    for r in cur_rows:
-        if _op_status(r.status) != "completed":
-            continue
-        k = _aware(r.updated_at).date().isoformat()
-        if k in day_map:
-            day_map[k]["revenue"] = round(day_map[k]["revenue"] + float(r.price or 0.0), 2)
-            day_map[k]["orders"] += 1
+    if use_monthly:
+        y, m = chart_start.year, chart_start.month
+        end_dt = range_end - timedelta(seconds=1)
+        while (y, m) <= (end_dt.year, end_dt.month):
+            mk = f"{y:04d}-{m:02d}"
+            day_map[mk] = {"date": mk, "revenue": 0.0, "orders": 0}
+            m += 1
+            if m > 12:
+                m = 1
+                y += 1
+        for r in cur_rows:
+            if _op_status(r.status) != "completed":
+                continue
+            dt_r = _aware(r.updated_at)
+            mk = f"{dt_r.year:04d}-{dt_r.month:02d}"
+            if mk in day_map:
+                day_map[mk]["revenue"] = round(day_map[mk]["revenue"] + float(r.price or 0.0), 2)
+                day_map[mk]["orders"] += 1
+    else:
+        d = chart_start.date()
+        while d <= (range_end - timedelta(seconds=1)).date():
+            day_map[d.isoformat()] = {"date": d.isoformat(), "revenue": 0.0, "orders": 0}
+            d += timedelta(days=1)
+        for r in cur_rows:
+            if _op_status(r.status) != "completed":
+                continue
+            k = _aware(r.updated_at).date().isoformat()
+            if k in day_map:
+                day_map[k]["revenue"] = round(day_map[k]["revenue"] + float(r.price or 0.0), 2)
+                day_map[k]["orders"] += 1
 
     accounts = (
         await db.execute(select(FunPayAccount).where(FunPayAccount.worker_key == settings.worker_key))
@@ -254,19 +415,41 @@ async def get_finance_overview(
     ]
 
     prod_map: dict[str, dict[str, float | int]] = defaultdict(lambda: {"count": 0, "revenue": 0.0})
+    buyer_map: dict[str, dict[str, float | int]] = defaultdict(lambda: {"count": 0, "revenue": 0.0})
     for r in cur_rows:
         if _op_status(r.status) != "completed":
             continue
         t = (r.description or "Без названия").strip()[:80]
         prod_map[t]["count"] = int(prod_map[t]["count"]) + 1
         prod_map[t]["revenue"] = round(float(prod_map[t]["revenue"]) + float(r.price or 0.0), 2)
+        b = (r.buyer or "").strip()
+        if b:
+            buyer_map[b]["count"] = int(buyer_map[b]["count"]) + 1
+            buyer_map[b]["revenue"] = round(float(buyer_map[b]["revenue"]) + float(r.price or 0.0), 2)
+
     top_products = [
         {"title": t, "count": v["count"], "revenue": v["revenue"]}
-        for t, v in sorted(prod_map.items(), key=lambda x: (x[1]["revenue"], x[1]["count"]), reverse=True)[:6]
+        for t, v in sorted(prod_map.items(), key=lambda x: (x[1]["revenue"], x[1]["count"]), reverse=True)[:8]
     ]
+    top_buyers = [
+        {"buyer": b, "count": v["count"], "revenue": v["revenue"]}
+        for b, v in sorted(buyer_map.items(), key=lambda x: (x[1]["revenue"], x[1]["count"]), reverse=True)[:6]
+    ]
+
+    oldest_dt = min((_aware(r.updated_at) for r in all_rows), default=None)
+    done_flags = (
+        await db.execute(select(Setting).where(Setting.key.like("finance_full_sync_done_%")))
+    ).scalars().all()
+    sync_status = {
+        **_SYNC_STATE,
+        "total_in_db": len(all_rows),
+        "oldest_order_date": oldest_dt.isoformat() if oldest_dt else None,
+        "full_sync_done": bool(done_flags),
+    }
 
     return {
         "period": period,
+        "chart_granularity": "month" if use_monthly else "day",
         "range": {"start": range_start.isoformat() if range_start else None, "end": range_end.isoformat()},
         "balance": {"total": fp_balance, "currency": "RUB"},
         "current": cur,
@@ -279,6 +462,9 @@ async def get_finance_overview(
         "chart": list(day_map.values()),
         "platforms": platforms,
         "top_products": top_products,
+        "top_buyers": top_buyers,
+        "total_operations_count": len(cur_rows),
+        "sync_status": sync_status,
         "operations": operations,
         "generated_at": now.isoformat(),
     }
