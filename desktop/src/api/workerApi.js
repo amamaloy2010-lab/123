@@ -90,6 +90,11 @@ export async function getBotInfo(baseUrl) {
   return data;
 }
 
+export async function miniappLogin(initData, baseUrl) {
+  const { data } = await createClient(baseUrl, "").post("/api/auth/miniapp-login", { init_data: initData }, { timeout: 15000 });
+  return data;
+}
+
 export async function requestTelegramCode(baseUrl) {
   const { data } = await createClient(baseUrl, "").post("/api/auth/generate-code");
   return data;

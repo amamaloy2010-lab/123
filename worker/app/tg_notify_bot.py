@@ -531,6 +531,15 @@ async def _handle_command(
     cmd = parts[0].split("@")[0].lower() if parts else ""
 
     if cmd == "/start":
+        mini_url = str(cfg.get("miniapp_url") or os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("PUBLIC_URL") or "").strip().rstrip("/")
+        kb_start = None
+        if mini_url.startswith("https://"):
+            target_mini = mini_url if mini_url.endswith("/miniapp") or mini_url.endswith("/miniapp/") else f"{mini_url}/miniapp/"
+            kb_start = {
+                "inline_keyboard": [
+                    [{"text": "📱 Открыть панель (Mini App)", "web_app": {"url": target_mini}}],
+                ]
+            }
         await _send_or_edit(
             client,
             tok,
@@ -546,6 +555,7 @@ async def _handle_command(
             "• /quiet — Тихие часы\n"
             "• /sync — Синхронизация чатов с темами Telegram\n"
             "• /help — Справка по командам",
+            kb_start,
         )
     elif cmd == "/help":
         await _send_or_edit(

@@ -220,7 +220,7 @@ export default function InboxPage({ initialChatId }) {
       {/* 3-Column Pulse Chat Layout */}
       <div className="flex-1 flex gap-3 min-h-0">
         {/* Left Chat List */}
-        <div className="w-72 shrink-0 bg-[#111114] border border-[#1F1F24] rounded-2xl flex flex-col overflow-hidden">
+        <div className={`w-full md:w-72 shrink-0 bg-[#111114] border border-[#1F1F24] rounded-2xl flex-col overflow-hidden ${activeChat ? "hidden md:flex" : "flex"}`}>
           <div className="p-3 border-b border-[#1F1F24] space-y-2">
             <div className="flex items-center gap-1.5">
               <input
@@ -297,13 +297,20 @@ export default function InboxPage({ initialChatId }) {
         </div>
 
         {/* Center Message Thread with Date Dividers & Timestamps */}
-        <div className="flex-1 bg-[#111114] border border-[#1F1F24] rounded-2xl flex flex-col overflow-hidden min-w-0">
+        <div className={`flex-1 bg-[#111114] border border-[#1F1F24] rounded-2xl flex-col overflow-hidden min-w-0 ${activeChat ? "flex" : "hidden md:flex"}`}>
           {!activeChat ? (
             <div className="flex-1 flex items-center justify-center text-xs text-zinc-500">Выберите чат</div>
           ) : (
             <>
-              <div className="px-4 py-3 border-b border-[#1F1F24] flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
+              <div className="px-3 sm:px-4 py-3 border-b border-[#1F1F24] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(null)}
+                    className="md:hidden px-2 py-1 rounded-lg bg-[#18181D] border border-[#27272E] text-xs text-zinc-300 shrink-0"
+                  >
+                    ←
+                  </button>
                   <div className="w-8 h-8 rounded-full bg-[#1C1C22] flex items-center justify-center text-xs font-bold text-white">
                     {(activeChat.name || "?")[0].toUpperCase()}
                   </div>
@@ -424,7 +431,7 @@ export default function InboxPage({ initialChatId }) {
         </div>
 
         {/* Right Buyer Orders Sidebar (matching Pulse Image 2) */}
-        <div className="w-64 shrink-0 bg-[#111114] border border-[#1F1F24] rounded-2xl p-3.5 flex flex-col overflow-y-auto">
+        <div className="hidden xl:flex w-64 shrink-0 bg-[#111114] border border-[#1F1F24] rounded-2xl p-3.5 flex-col overflow-y-auto">
           <div className="text-xs font-semibold text-white mb-3">🧾 Заказы диалога</div>
           {buyerOrders.length === 0 ? (
             <div className="text-[11px] text-zinc-500">В загруженной истории нет заказов для этого покупателя.</div>

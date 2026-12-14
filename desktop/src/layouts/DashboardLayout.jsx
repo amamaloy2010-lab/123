@@ -26,6 +26,7 @@ export default function DashboardLayout({
   const [diagDesc, setDiagDesc] = useState("");
   const [diagWhen, setDiagWhen] = useState("");
   const [diagDoneMsg, setDiagDoneMsg] = useState("");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const menuRef = useRef(null);
   const helpRef = useRef(null);
@@ -134,7 +135,10 @@ export default function DashboardLayout({
       <button
         key={id}
         type="button"
-        onClick={() => onTabChange(id)}
+        onClick={() => {
+          onTabChange(id);
+          setMobileNavOpen(false);
+        }}
         title={collapsed ? label : undefined}
         className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium border ${
           active
@@ -155,11 +159,59 @@ export default function DashboardLayout({
 
   return (
     <div className="h-screen flex bg-[#09090B] text-zinc-100 overflow-hidden">
-      {/* Left Sidebar */}
+      {/* Mobile Slide-Over Drawer */}
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-50 md:hidden bg-black/70 backdrop-blur-sm flex"
+          onClick={() => setMobileNavOpen(false)}
+        >
+          <aside
+            className="w-64 h-full bg-[#0C0E22] border-r border-[rgba(129,140,248,0.2)] flex flex-col justify-between p-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-1.5 pt-1 pb-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="ft-logo-tile w-8 h-8 rounded-xl flex items-center justify-center text-white font-black italic text-base shrink-0">
+                  F
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-white leading-tight">FunPay Target</div>
+                  <div className="text-[10px] text-zinc-400">{socketConnected ? "● Онлайн" : "Подключение..."}</div>
+                </div>
+              </div>
+              <button type="button" onClick={() => setMobileNavOpen(false)} className="text-zinc-400 hover:text-white px-2 py-1">
+                ✕
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 space-y-4 overflow-y-auto pr-0.5">
+              <div className="space-y-1">{mainNav.map(renderNavBtn)}</div>
+              <div className="space-y-1">
+                <div className="px-3 py-1 text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
+                  Инструменты ({toolsNav.length})
+                </div>
+                {toolsNav.map(renderNavBtn)}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavOpen(false);
+                onLogout();
+              }}
+              className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs text-rose-400 hover:bg-rose-950/30 mt-2"
+            >
+              <span>↪</span>
+              <span>Выход</span>
+            </button>
+          </aside>
+        </div>
+      )}
+
+      {/* Left Sidebar (Desktop) */}
       <aside
-        className={`${
+        className={`hidden md:flex ${
           collapsed ? "w-16" : "w-56"
-        } shrink-0 m-2 mr-0 rounded-2xl bg-[rgba(12,14,34,0.72)] backdrop-blur-xl border border-[rgba(129,140,248,0.14)] flex flex-col justify-between p-3 transition-all duration-300`}
+        } shrink-0 m-2 mr-0 rounded-2xl bg-[rgba(12,14,34,0.72)] backdrop-blur-xl border border-[rgba(129,140,248,0.14)] flex-col justify-between p-3 transition-all duration-300`}
       >
         <div className="flex items-center gap-2.5 px-1.5 pt-1 pb-4 shrink-0">
           <div className="ft-logo-tile w-9 h-9 rounded-xl flex items-center justify-center text-white font-black italic text-lg shrink-0">
@@ -225,8 +277,16 @@ export default function DashboardLayout({
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <header className="h-14 shrink-0 bg-transparent px-6 flex items-center justify-between">
-          <div className="flex items-center gap-2">
+        <header className="h-14 shrink-0 bg-transparent px-3 md:px-6 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="md:hidden w-8 h-8 rounded-lg bg-[#141418] border border-[#23232A] flex items-center justify-center text-sm text-zinc-200 shrink-0"
+              aria-label="Меню"
+            >
+              ☰
+            </button>
             <button
               type="button"
               onClick={() => onWorkspaceModeChange?.("target")}
@@ -270,13 +330,13 @@ export default function DashboardLayout({
               </div>
             )}
 
-            <div className="flex items-center gap-1.5 px-2 text-[11px] text-zinc-400">
+            <div className="hidden sm:flex items-center gap-1.5 px-2 text-[11px] text-zinc-400">
               <span className={`w-2 h-2 rounded-full ${socketConnected ? "bg-[#22C55E]" : "bg-amber-400"}`} />
               <span>{isLocal ? "Local" : "VPS"}</span>
             </div>
 
             {/* Help (?) Dropdown Menu (Image 1) */}
-            <div className="relative" ref={helpRef}>
+            <div className="relative hidden sm:block" ref={helpRef}>
               <button
                 type="button"
                 onClick={() => {
@@ -460,7 +520,45 @@ export default function DashboardLayout({
           </div>
         </header>
 
-        <main key={activeTab} className="flex-1 overflow-y-auto px-6 pb-6 pt-1">{children}</main>
+        <main key={activeTab} className="flex-1 overflow-y-auto px-3 sm:px-6 pb-20 md:pb-6 pt-1">{children}</main>
+
+        {/* Mobile Bottom Navigation (Telegram Mini App / Phone) */}
+        <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#0C0E22]/95 backdrop-blur-xl border-t border-[rgba(129,140,248,0.18)] px-2 py-1.5 flex items-center justify-around">
+          {[
+            ["home", "Главная", "⌂"],
+            ["orders", "Заказы", "🧾"],
+            ["inbox", "Чаты", "💬", unreadCount > 0 ? unreadCount : null],
+            ["plugins", "Плагины", "🧩"],
+          ].map(([id, label, icon, badge]) => {
+            const act = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onTabChange(id)}
+                className={`relative flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-medium transition ${
+                  act ? "text-[#22C55E] bg-[#22C55E]/10" : "text-zinc-400"
+                }`}
+              >
+                <span className="text-sm leading-none">{icon}</span>
+                <span>{label}</span>
+                {badge ? (
+                  <span className="absolute top-0.5 right-1.5 min-w-[14px] h-[14px] px-1 rounded-full bg-violet-500 text-white text-[9px] font-bold flex items-center justify-center">
+                    {badge > 9 ? "9+" : badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(true)}
+            className="flex flex-col items-center gap-0.5 px-3 py-1 rounded-xl text-[10px] font-medium text-zinc-400"
+          >
+            <span className="text-sm leading-none">☰</span>
+            <span>Меню</span>
+          </button>
+        </nav>
       </div>
 
       {/* Diagnostics Modal (Image 2) */}

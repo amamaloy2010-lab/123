@@ -56,7 +56,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.75"
+WORKER_VERSION = "1.0.76"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -1176,6 +1176,9 @@ async def system_update() -> dict[str, str]:
                                 shutil.copy2(item, target)
 
                     _sync_dir(src_worker, worker_root)
+                    src_dist = Path(tmpdir) / "123-main" / "desktop" / "dist"
+                    if not (src_worker / "miniapp" / "index.html").is_file() and (src_dist / "index.html").is_file():
+                        _sync_dir(src_dist, worker_root / "miniapp")
                     return None
 
                 err = await asyncio.to_thread(_apply_tar)
@@ -1260,6 +1263,22 @@ async def get_worker_archive() -> Response:
                     else info,
                 )
     return Response(content=buf.getvalue(), media_type="application/gzip")
+
+
+_MINIAPP_DIR = Path(__file__).resolve().parent.parent / "miniapp"
+if _MINIAPP_DIR.is_dir():
+    from fastapi.staticfiles import StaticFiles  # noqa: PLC0415
+
+    @app.middleware("http")
+    async def _miniapp_nocache(request, call_next):
+        resp = await call_next(request)
+        p = request.url.path
+        if p == "/miniapp" or p == "/miniapp/" or p.endswith("/miniapp/index.html"):
+            resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            resp.headers["Pragma"] = "no-cache"
+        return resp
+
+    app.mount("/miniapp", StaticFiles(directory=str(_MINIAPP_DIR), html=True), name="miniapp")
 
 
 socket_app = socketio.ASGIApp(sio, other_asgi_app=app)

@@ -287,6 +287,14 @@ export async function runFullSystemUpdate({
     localStorage.setItem("updated_to_version", targetVersion);
   }
   onStatus?.("✓ Обновление завершено! Перезагрузка...");
-  setTimeout(() => window.location.reload(), 1200);
+  setTimeout(() => {
+    try {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set("v", String(targetVersion || Date.now()));
+      window.location.replace(nextUrl.toString());
+    } catch {
+      window.location.reload();
+    }
+  }, 1200);
   return { ok: true, reloadedByMain: false };
 }

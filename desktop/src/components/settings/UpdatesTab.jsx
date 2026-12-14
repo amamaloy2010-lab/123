@@ -58,7 +58,11 @@ export default function UpdatesTab() {
     setBusy(true);
     setModalOpen(false);
     try {
-      const updateWorker = forceAll || verInfo.workerNeedsUpdate || !verInfo.workerVer;
+      const updateWorker =
+        forceAll ||
+        verInfo.workerNeedsUpdate ||
+        (!window.electronAPI?.updateDesktopUI && verInfo.uiNeedsUpdate) ||
+        !verInfo.workerVer;
       const updateUi = forceAll || verInfo.uiNeedsUpdate;
       await runFullSystemUpdate({
         workerUrl,

@@ -6,7 +6,9 @@ import {
   connectWorker,
   DEFAULT_LOCAL_URL,
   DEFAULT_REMOTE_URL,
+  formatWorkerError,
   getBotInfo,
+  miniappLogin,
   requestTelegramCode,
 } from "../api/workerApi";
 import { usePulse } from "../context/PulseContext";
@@ -31,9 +33,36 @@ export default function ConnectScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
+  const [miniAppMode, setMiniAppMode] = useState(() => Boolean(window.Telegram?.WebApp?.initData));
+  const [miniAppState, setMiniAppState] = useState("checking"); // checking | unlinked | error
   const pollRef = useRef(null);
 
   useEffect(() => {
+    const tg = window.Telegram?.WebApp;
+    if (tg?.initData) {
+      tg.ready?.();
+      tg.expand?.();
+      tg.setHeaderColor?.("#09090B");
+      tg.setBackgroundColor?.("#09090B");
+      const originBase = window.location.origin.replace(/\/+$/, "");
+      setMiniAppMode(true);
+      setMiniAppState("checking");
+      miniappLogin(tg.initData, originBase)
+        .then((res) => {
+          localStorage.setItem("tg_verified", "true");
+          if (res?.telegram_username) localStorage.setItem("tg_username", res.telegram_username);
+          updateAuth(originBase, res.access_token);
+          navigate("/dashboard", { replace: true });
+        })
+        .catch((err) => {
+          setError(formatWorkerError(err, "Не удалось войти через Telegram Mini App"));
+          setMiniAppState(err?.response?.status === 403 ? "unlinked" : "error");
+        });
+      return () => {
+        if (pollRef.current) clearInterval(pollRef.current);
+      };
+    }
+
     localStorage.removeItem("vps_host");
     if (localStorage.getItem("worker_token") && localStorage.getItem("worker_url")) {
       navigate("/dashboard", { replace: true });
@@ -41,7 +70,7 @@ export default function ConnectScreen() {
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
     };
-  }, [navigate]);
+  }, [navigate, updateAuth]);
 
   useEffect(() => {
     if (step !== 1) return;
@@ -193,6 +222,40 @@ export default function ConnectScreen() {
       setStatusMsg("");
     }
   };
+
+  if (miniAppMode) {
+    return (
+      <div className="min-h-screen bg-[#09090B] text-zinc-100 flex items-center justify-center p-4">
+        <div className="w-full max-w-sm bg-[#111114] border border-[#1F1F24] rounded-2xl p-6 text-center space-y-4">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-gradient-to-br from-blue-500/25 to-violet-500/25 border border-indigo-400/30 flex items-center justify-center text-white font-black italic text-xl">
+            F
+          </div>
+          {miniAppState === "checking" ? (
+            <>
+              <div className="text-base font-bold text-white">FunPay Target Mini App</div>
+              <div className="text-xs text-zinc-400">Проверяем привязку Telegram-аккаунта и синхронизируемся...</div>
+            </>
+          ) : (
+            <>
+              <div className="text-base font-bold text-white">
+                {miniAppState === "unlinked" ? "Telegram не привязан" : "Ошибка подключения"}
+              </div>
+              <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl p-3">
+                {error || "Сначала привяжите этот Telegram аккаунт в ПК-приложении."}
+              </div>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full py-2.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold"
+              >
+                Повторить вход
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#09090B] text-zinc-100 flex flex-col">
