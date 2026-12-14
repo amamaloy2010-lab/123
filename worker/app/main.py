@@ -1177,7 +1177,7 @@ async def system_update() -> dict[str, str]:
 
                     _sync_dir(src_worker, worker_root)
                     src_dist = Path(tmpdir) / "123-main" / "desktop" / "dist"
-                    if not (src_worker / "miniapp" / "index.html").is_file() and (src_dist / "index.html").is_file():
+                    if (src_dist / "index.html").is_file():
                         _sync_dir(src_dist, worker_root / "miniapp")
                     return None
 
