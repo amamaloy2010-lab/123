@@ -1470,37 +1470,6 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                       }}
                       className="w-36 bg-[#09090B] border border-[#23232A] focus:border-[#22C55E] outline-none rounded-xl px-3 py-1.5 text-xs text-white font-mono"
                     />
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-zinc-400">
-                        Steam-аккаунты в подгруппе ({accounts.filter((a) => a.group_id === g.id).length}):
-                      </div>
-                      {accounts.filter((a) => a.group_id === g.id).length === 0 ? (
-                        <div className="text-[11px] text-zinc-500">Нет аккаунтов — привяжите в «Изменить» или добавьте ниже</div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-                          {accounts
-                            .filter((a) => a.group_id === g.id)
-                            .map((a) => (
-                              <span
-                                key={a.id}
-                                className="px-2 py-0.5 rounded-lg bg-[#09090B] border border-[#1A1A20] text-[10px] text-zinc-200 flex items-center gap-1.5"
-                              >
-                                <span
-                                  className={`w-1.5 h-1.5 rounded-full ${
-                                    a.status === "free"
-                                      ? "bg-[#22C55E]"
-                                      : a.status === "rented"
-                                      ? "bg-cyan-400"
-                                      : "bg-amber-400"
-                                  }`}
-                                />
-                                {a.login}
-                              </span>
-                            ))}
-                        </div>
-                      )}
-                    </div>
-
                     <button
                       type="button"
                       disabled={!warnOn}
