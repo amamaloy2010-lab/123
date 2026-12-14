@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import appPkg from "../../package.json";
-import { createClient, formatWorkerError, getWorkerBaseUrl } from "../api/workerApi";
+import { createClient, DEFAULT_REMOTE_URL, formatWorkerError, getWorkerBaseUrl } from "../api/workerApi";
 import ProxiesTab from "../components/settings/ProxiesTab";
 import { usePulse } from "../context/PulseContext";
 import { fetchRemotePackageJson, isNewerVersion, runFullSystemUpdate } from "../utils/updater";
@@ -100,6 +100,30 @@ export default function Dashboard() {
       navigate("/", { replace: true });
     }
   }, [token, workerUrl, navigate]);
+
+  // Авто-поддержка привязки Telegram + VPS на Render (на free-плане Render база сбрасывается при редеплое)
+  useEffect(() => {
+    if (!token || !workerUrl || workerUrl.includes("/api/vps-proxy/")) return undefined;
+    const syncTgLink = () => {
+      const tgId = Number(localStorage.getItem("tg_user_id") || 0);
+      if (!tgId) return;
+      const tgUser = localStorage.getItem("tg_username") || "";
+      const rawTok = localStorage.getItem("worker_raw_token") || "";
+      const isLocal = workerUrl.includes("127.0.0.1") || workerUrl.includes("localhost");
+      if (!isLocal && rawTok && !workerUrl.includes("onrender.com")) {
+        createClient(DEFAULT_REMOTE_URL, "")
+          .post("/api/auth/link-vps", { telegram_id: tgId, vps_url: workerUrl, worker_token: rawTok }, { timeout: 10000 })
+          .catch(() => {});
+      } else {
+        createClient(DEFAULT_REMOTE_URL, "")
+          .post("/api/auth/link-tg", { telegram_id: tgId, telegram_username: tgUser }, { timeout: 10000 })
+          .catch(() => {});
+      }
+    };
+    syncTgLink();
+    const timer = setInterval(syncTgLink, 5 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [token, workerUrl]);
 
   const handleLogout = () => {
     logout();

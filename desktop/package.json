@@ -1,7 +1,17 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.77",
+  "version": "1.0.78",
   "releases": [
+    {
+      "version": "1.0.78",
+      "channel": "Stable",
+      "date": "2026-12-14T16:45:00Z",
+      "title": "Desktop и Worker 1.0.78",
+      "heading": "Авто-восстановление привязки Telegram и VPS для Mini App после редеплоя Render",
+      "changelog": [
+        "ПК-приложение автоматически поддерживает привязку вашего Telegram-аккаунта и VPS на Render (/api/auth/link-tg и /api/auth/link-vps), чтобы Mini App в @target_funpaybot не пропадал после редеплоя Render"
+      ]
+    },
     {
       "version": "1.0.77",
       "channel": "Stable",

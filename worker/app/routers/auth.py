@@ -323,6 +323,43 @@ class LinkVpsRequest(BaseModel):
     worker_token: str
 
 
+class LinkTgRequest(BaseModel):
+    telegram_id: int
+    telegram_username: str | None = None
+
+
+@router.post("/auth/link-tg")
+async def link_tg_account(
+    body: LinkTgRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Поддерживает привязку Telegram-аккаунта на Render после редеплоя."""
+    if not body.telegram_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="telegram_id обязателен")
+    row = await db.get(Setting, "linked_tg_accounts")
+    items: list[dict] = []
+    if row and row.value:
+        try:
+            parsed = json.loads(row.value)
+            if isinstance(parsed, list):
+                items = parsed
+        except Exception:
+            items = []
+    items = [x for x in items if int(x.get("telegram_id") or 0) != int(body.telegram_id)]
+    items.append({
+        "telegram_id": int(body.telegram_id),
+        "telegram_username": body.telegram_username or "",
+        "linked_at": time.time(),
+    })
+    val = json.dumps(items, ensure_ascii=False)
+    if row:
+        row.value = val
+    else:
+        db.add(Setting(key="linked_tg_accounts", value=val))
+    await db.commit()
+    return {"ok": True}
+
+
 @router.post("/auth/link-vps")
 async def link_vps_to_telegram(
     body: LinkVpsRequest,
