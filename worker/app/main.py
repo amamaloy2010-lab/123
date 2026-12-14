@@ -11,7 +11,7 @@ import tarfile
 import httpx
 import socketio
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy import select
@@ -56,7 +56,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.76"
+WORKER_VERSION = "1.0.77"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -1265,7 +1265,57 @@ async def get_worker_archive() -> Response:
     return Response(content=buf.getvalue(), media_type="application/gzip")
 
 
+@app.api_route(
+    "/api/vps-proxy/{node_id}/{subpath:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+)
+async def proxy_to_vps_node(node_id: int, subpath: str, request: Request) -> Response:
+    """Прозрачно проксирует HTTPS-запросы из Telegram Mini App к привязанному VPS Worker."""
+    from app.models import VpsNode  # noqa: PLC0415
+
+    clean_path = subpath.lstrip("/")
+    auth_hdr = request.headers.get("authorization", "")
+    if clean_path not in ("health", "api/auth") and not auth_hdr.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Требуется авторизация")
+
+    async with async_session_factory() as db:
+        node = await db.get(VpsNode, node_id)
+    if node is None or not node.ip or node.ip in ("127.0.0.1", "localhost", "0.0.0.0"):
+        raise HTTPException(status_code=404, detail="Привязанный VPS-сервер не найден")
+
+    target_url = f"http://{node.ip}:{node.port}/{clean_path}"
+    if request.url.query:
+        target_url = f"{target_url}?{request.url.query}"
+
+    fwd_headers: dict[str, str] = {}
+    for h in ("authorization", "content-type", "accept"):
+        val = request.headers.get(h)
+        if val:
+            fwd_headers[h] = val
+    body_bytes = await request.body()
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            r = await client.request(
+                method=request.method,
+                url=target_url,
+                headers=fwd_headers,
+                content=body_bytes if body_bytes else None,
+            )
+        resp_headers = {}
+        ct = r.headers.get("content-type")
+        if ct:
+            resp_headers["content-type"] = ct
+        return Response(content=r.content, status_code=r.status_code, headers=resp_headers)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"VPS Worker недоступен: {exc}") from exc
+
+
 _MINIAPP_DIR = Path(__file__).resolve().parent.parent / "miniapp"
+if not (_MINIAPP_DIR / "index.html").is_file():
+    _ALT_DIST = Path(__file__).resolve().parent.parent.parent / "desktop" / "dist"
+    if (_ALT_DIST / "index.html").is_file():
+        _MINIAPP_DIR = _ALT_DIST
 if _MINIAPP_DIR.is_dir():
     from fastapi.staticfiles import StaticFiles  # noqa: PLC0415
 

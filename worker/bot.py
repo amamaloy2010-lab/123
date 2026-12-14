@@ -12,7 +12,9 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonWebApp,
     Message,
+    WebAppInfo,
 )
 from dotenv import load_dotenv
 
@@ -31,17 +33,65 @@ _bot_username_cache: str = ""
 _registered_with_backend: bool = False
 
 
-def main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def _miniapp_url() -> str:
+    if PUBLIC_URL.startswith("https://"):
+        return f"{PUBLIC_URL.rstrip('/')}/miniapp/"
+    return ""
+
+
+def main_menu_keyboard(include_miniapp: bool = False) -> InlineKeyboardMarkup:
+    rows = []
+    mini_url = _miniapp_url() if include_miniapp else ""
+    if mini_url:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="🖥 Установить Worker на VPS",
-                    callback_data="vps_menu",
+                    text="📱 Открыть панель (Mini App)",
+                    web_app=WebAppInfo(url=mini_url),
                 )
-            ],
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🖥 Установить Worker на VPS",
+                callback_data="vps_menu",
+            )
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _check_miniapp_linked(tg_id: int) -> bool:
+    if not tg_id:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(
+                f"{BACKEND_URL}/api/auth/miniapp-check",
+                params={"telegram_id": tg_id},
+            )
+            if resp.status_code == 200:
+                return bool(resp.json().get("linked"))
+    except httpx.RequestError:
+        pass
+    return False
+
+
+async def _sync_user_menu_button(bot: Bot, chat_id: int, linked: bool) -> None:
+    mini_url = _miniapp_url()
+    if not linked or not mini_url:
+        return
+    try:
+        await bot.set_chat_menu_button(
+            chat_id=chat_id,
+            menu_button=MenuButtonWebApp(
+                text="📱 Панель",
+                web_app=WebAppInfo(url=mini_url),
+            ),
+        )
+    except Exception as exc:
+        logger.debug("set_chat_menu_button skipped for %s: %s", chat_id, exc)
 
 
 def auth_confirm_keyboard(code: str) -> InlineKeyboardMarkup:
@@ -197,7 +247,30 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
         await message.answer(_vps_intro_text(), reply_markup=vps_menu_keyboard())
         return
 
-    await message.answer(_welcome_text(), reply_markup=main_menu_keyboard())
+    uid = message.from_user.id if message.from_user else 0
+    linked = await _check_miniapp_linked(uid)
+    if linked and message.bot and uid:
+        await _sync_user_menu_button(message.bot, uid, True)
+    await message.answer(_welcome_text(), reply_markup=main_menu_keyboard(include_miniapp=linked))
+
+
+@dp.message(Command("app", "panel", "miniapp"))
+async def cmd_miniapp(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else 0
+    linked = await _check_miniapp_linked(uid)
+    mini_url = _miniapp_url()
+    if not linked or not mini_url:
+        await message.answer(
+            "🔗 Сначала войдите через этот Telegram-аккаунт в ПК-приложении <b>FunPay Target</b> — "
+            "после привязки здесь сразу появится кнопка Mini App."
+        )
+        return
+    if message.bot and uid:
+        await _sync_user_menu_button(message.bot, uid, True)
+    await message.answer(
+        "📱 Нажмите кнопку ниже, чтобы открыть панель управления (полностью синхронизирована с ПК):",
+        reply_markup=main_menu_keyboard(include_miniapp=True),
+    )
 
 
 @dp.message(Command("vps"))
@@ -291,12 +364,15 @@ async def cb_confirm_auth(callback: CallbackQuery) -> None:
 
     if resp.status_code == 200:
         await callback.answer("Вход подтверждён!")
+        if callback.bot and user:
+            await _sync_user_menu_button(callback.bot, user.id, True)
         if callback.message:
             await callback.message.edit_text(
                 "✅ <b>Вход подтверждён!</b>\n\n"
                 "Возвращайтесь в приложение <b>My FunPay Target</b> — "
-                "экран обновится автоматически.",
-                reply_markup=main_menu_keyboard(),
+                "экран обновится автоматически.\n\n"
+                "📱 Также вы можете управлять ботом и плагинами прямо с телефона через <b>Mini App</b> ниже:",
+                reply_markup=main_menu_keyboard(include_miniapp=True),
             )
     else:
         await callback.answer("Код истёк или уже использован", show_alert=True)
@@ -329,10 +405,14 @@ async def cb_cancel_auth(callback: CallbackQuery) -> None:
 @dp.callback_query(F.data == "main_menu")
 async def cb_main_menu(callback: CallbackQuery) -> None:
     await callback.answer()
+    uid = callback.from_user.id if callback.from_user else 0
+    linked = await _check_miniapp_linked(uid)
+    if linked and callback.bot and uid:
+        await _sync_user_menu_button(callback.bot, uid, True)
     if callback.message:
         await callback.message.edit_text(
             _welcome_text(),
-            reply_markup=main_menu_keyboard(),
+            reply_markup=main_menu_keyboard(include_miniapp=linked),
         )
 
 

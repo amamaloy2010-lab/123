@@ -150,11 +150,17 @@ export function PulseProvider({ children }) {
             writeJson("cache_license", d);
             setWorkerOnline(true);
             setWorkerError("");
+            if (curUrl.includes("/api/vps-proxy/")) setSocketConnected(true);
           })
           .catch((err) => {
-            if (!err?.response) {
+          if (err?.response) {
+              setWorkerOnline(true);
+              setWorkerError("");
+              if (curUrl.includes("/api/vps-proxy/")) setSocketConnected(true);
+            } else {
               setWorkerOnline(false);
               setWorkerError(formatWorkerError(err));
+              if (curUrl.includes("/api/vps-proxy/")) setSocketConnected(false);
             }
           }),
         getSetting("auto_bump").then((d) => {
@@ -290,6 +296,13 @@ export function PulseProvider({ children }) {
 
       syncAll(false);
       intervalId = setInterval(() => syncAll(false), 4000);
+
+      if (workerUrl.includes("/api/vps-proxy/")) {
+        setSocketConnected(true);
+        return () => {
+          clearInterval(intervalId);
+        };
+      }
 
       const wsUrl = workerUrl.replace(/^http/i, "ws");
       socket = io(wsUrl, {

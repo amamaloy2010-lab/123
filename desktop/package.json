@@ -1,7 +1,18 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.76",
+  "version": "1.0.77",
   "releases": [
+    {
+      "version": "1.0.77",
+      "channel": "Stable",
+      "date": "2026-12-14T08:25:00Z",
+      "title": "Desktop и Worker 1.0.77",
+      "heading": "Telegram-бот @target_funpaybot: встроенная кнопка Mini App и синхронизация с VPS",
+      "changelog": [
+        "В @target_funpaybot (worker/bot.py) добавлены кнопка «📱 Открыть панель (Mini App)», команда /app и кнопка меню бота — автоматически появляются после привязки Telegram в ПК-приложении",
+        "Добавлено прозрачное HTTPS-проксирование (/api/vps-proxy/{node_id}) и привязка VPS к Telegram (/api/auth/link-vps), чтобы Mini App в Telegram работал и полностью синхронизировался даже с обычным HTTP VPS по IP-адресу"
+      ]
+    },
     {
       "version": "1.0.76",
       "channel": "Stable",

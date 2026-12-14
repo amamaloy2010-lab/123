@@ -76,6 +76,7 @@ class CheckStatusResponse(BaseModel):
     status: str
     access_token: str | None = None
     token_type: str | None = None
+    telegram_id: int | None = None
     telegram_username: str | None = None
 
 
@@ -230,12 +231,14 @@ async def check_auth_code_status(code: str) -> CheckStatusResponse:
 
     if entry["status"] == "verified":
         token = entry["access_token"]
+        tg_id = entry.get("telegram_id")
         tg_username = entry.get("telegram_username")
         auth_codes.pop(cleaned_code, None)
         return CheckStatusResponse(
             status="verified",
             access_token=token,
             token_type="bearer",
+            telegram_id=tg_id,
             telegram_username=tg_username,
         )
 
@@ -314,6 +317,62 @@ class MiniAppLoginRequest(BaseModel):
     init_data: str
 
 
+class LinkVpsRequest(BaseModel):
+    telegram_id: int
+    vps_url: str
+    worker_token: str
+
+
+@router.post("/auth/link-vps")
+async def link_vps_to_telegram(
+    body: LinkVpsRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Связывает VPS Worker (IP:порт + worker_token) с Telegram-аккаунтом для доступа из Mini App."""
+    from urllib.parse import urlparse  # noqa: PLC0415
+    import httpx  # noqa: PLC0415
+
+    if not body.telegram_id or not body.worker_token.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="telegram_id и worker_token обязательны")
+    parsed = urlparse(body.vps_url.strip())
+    host = (parsed.hostname or "").strip()
+    port = int(parsed.port or (443 if parsed.scheme == "https" else 8000))
+    if not host or host in ("127.0.0.1", "localhost", "0.0.0.0"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Некорректный адрес VPS")
+
+    # Проверяем токен на самом VPS перед сохранением
+    tok = body.worker_token.strip()
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.post(f"http://{host}:{port}/api/auth", json={"worker_key": tok})
+            if r.status_code != 200:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="VPS не принял токен")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"VPS недоступен: {exc}") from exc
+
+    res = await db.execute(select(VpsNode).where(VpsNode.ip == host, VpsNode.port == port))
+    node = res.scalar_one_or_none()
+    if node is None:
+        node = VpsNode(
+            ip=host,
+            port=port,
+            worker_token=tok,
+            telegram_id=int(body.telegram_id),
+            os_info="Desktop Linked VPS",
+            status="ready",
+        )
+        db.add(node)
+    else:
+        node.worker_token = tok
+        node.telegram_id = int(body.telegram_id)
+        node.status = "ready"
+    await db.commit()
+    await db.refresh(node)
+    return {"ok": True, "node_id": node.id}
+
+
 @router.get("/auth/miniapp-check")
 async def miniapp_check(
     telegram_id: int = Query(...),
@@ -333,7 +392,9 @@ async def miniapp_login(
     body: MiniAppLoginRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Авторизует Telegram Mini App по initData, если Telegram аккаунт привязан к Worker/VPS."""
+    """Авторизует Telegram Mini App по initData, включая прозрачное проксирование на привязанный VPS."""
+    import httpx  # noqa: PLC0415
+
     tokens = await _collect_bot_tokens(db)
     user_obj, sig_ok = _verify_telegram_init_data(body.init_data, tokens)
     if not user_obj:
@@ -348,10 +409,39 @@ async def miniapp_login(
             detail="Этот Telegram аккаунт не привязан. Сначала войдите в ПК-приложение и привяжите Telegram.",
         )
 
+    # Проверяем, привязан ли к этому Telegram отдельный VPS Worker
+    vps_nodes = (
+        await db.execute(select(VpsNode).where(VpsNode.telegram_id == tg_id).order_by(VpsNode.id.desc()))
+    ).scalars().all()
+    for node in vps_nodes:
+        if not node.ip or node.ip in ("127.0.0.1", "localhost", "0.0.0.0"):
+            continue
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.post(
+                    f"http://{node.ip}:{node.port}/api/auth",
+                    json={"worker_key": node.worker_token},
+                )
+                if r.status_code == 200:
+                    vps_tok = (r.json() or {}).get("access_token")
+                    if vps_tok:
+                        return {
+                            "access_token": vps_tok,
+                            "token_type": "bearer",
+                            "telegram_id": tg_id,
+                            "telegram_username": user_obj.get("username") or user_obj.get("first_name") or "",
+                            "worker_path": f"/api/vps-proxy/{node.id}",
+                            "mode": "vps",
+                        }
+        except Exception:
+            continue
+
     access_token = create_access_token(subject=f"tg:{tg_id}")
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "telegram_id": tg_id,
         "telegram_username": user_obj.get("username") or user_obj.get("first_name") or "",
+        "worker_path": "",
+        "mode": "cloud",
     }

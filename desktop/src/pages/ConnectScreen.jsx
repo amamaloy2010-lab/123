@@ -51,7 +51,8 @@ export default function ConnectScreen() {
         .then((res) => {
           localStorage.setItem("tg_verified", "true");
           if (res?.telegram_username) localStorage.setItem("tg_username", res.telegram_username);
-          updateAuth(originBase, res.access_token);
+          const targetWorkerUrl = res?.worker_path ? `${originBase}${res.worker_path}` : originBase;
+          updateAuth(targetWorkerUrl, res.access_token);
           navigate("/dashboard", { replace: true });
         })
         .catch((err) => {
@@ -99,6 +100,8 @@ export default function ConnectScreen() {
               if (st?.verified || st?.status === "verified") {
                 clearInterval(pollRef.current);
                 localStorage.setItem("tg_verified", "true");
+                if (st.telegram_id) localStorage.setItem("tg_user_id", String(st.telegram_id));
+                if (st.telegram_username) localStorage.setItem("tg_username", st.telegram_username);
                 if (st.username) localStorage.setItem("tg_username", st.username);
                 setStep(2);
               }
@@ -213,6 +216,12 @@ export default function ConnectScreen() {
       }
 
       localStorage.setItem("worker_raw_token", tok);
+      const tgId = Number(localStorage.getItem("tg_user_id") || 0);
+      if (tgId) {
+        createClient(DEFAULT_REMOTE_URL, "")
+          .post("/api/auth/link-vps", { telegram_id: tgId, vps_url: finalUrl, worker_token: tok }, { timeout: 10000 })
+          .catch(() => {});
+      }
       updateAuth(finalUrl, finalToken);
       navigate("/dashboard", { replace: true });
     } catch (err) {
