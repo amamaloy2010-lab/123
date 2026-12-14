@@ -29,6 +29,8 @@ export default function Dashboard() {
   const [workspaceMode, setWorkspaceMode] = useState("target");
   const [activeChatId, setActiveChatId] = useState(null);
   const [updateVersion, setUpdateVersion] = useState("");
+  const [updateNeedsWorker, setUpdateNeedsWorker] = useState(false);
+  const [updateNeedsUi, setUpdateNeedsUi] = useState(false);
   const [updateNotes, setUpdateNotes] = useState([]);
   const [updateDismissed, setUpdateDismissed] = useState(false);
 
@@ -69,8 +71,18 @@ export default function Dashboard() {
         }
 
         // Отдельно запоминаем «эту версию уже видел», чтобы не спамить бесконечно
+        const isWeb = !window.electronAPI?.updateDesktopUI;
+        const reloadedFor = (() => {
+          try {
+            return sessionStorage.getItem("miniapp_reloaded_for") || "";
+          } catch {
+            return "";
+          }
+        })();
+        // В Mini App после одной cache-bust перезагрузки больше не спамим модалкой из-за uiNeeds, если Worker уже обновлён
+        const effectiveUiNeeds = isWeb && reloadedFor === pkg.version ? false : uiNeeds;
         const dismissedFor = localStorage.getItem("update_dismissed_for");
-        if ((uiNeeds || workerNeeds) && dismissedFor !== pkg.version) {
+        if ((effectiveUiNeeds || workerNeeds) && dismissedFor !== pkg.version) {
           const latestRel = Array.isArray(pkg?.releases) ? pkg.releases[0] : null;
           const notes =
             Array.isArray(latestRel?.changelog) && latestRel.changelog.length
@@ -79,8 +91,10 @@ export default function Dashboard() {
               ? pkg.changelog
               : [];
           setUpdateVersion(pkg.version);
+          setUpdateNeedsWorker(workerNeeds);
+          setUpdateNeedsUi(effectiveUiNeeds);
           setUpdateNotes(notes);
-        } else if (!uiNeeds && !workerNeeds) {
+        } else if (!effectiveUiNeeds && !workerNeeds) {
           setUpdateVersion("");
         }
       } catch {
@@ -273,11 +287,17 @@ export default function Dashboard() {
                   setUpdating(true);
                   setUpdateMsg("Запуск обновления...");
                   try {
-                    await runFullSystemUpdate({
+                    const res = await runFullSystemUpdate({
                       workerUrl,
                       targetVersion: updateVersion,
+                      updateWorker: updateNeedsWorker,
+                      updateUi: updateNeedsUi,
                       onStatus: setUpdateMsg,
                     });
+                    if (res?.noReloadNeeded) {
+                      setUpdateVersion("");
+                      setUpdating(false);
+                    }
                   } catch (e) {
                     setUpdateMsg(formatWorkerError(e, "Не удалось запустить обновление"));
                     setUpdating(false);

@@ -1326,6 +1326,8 @@ if _MINIAPP_DIR.is_dir():
         if p == "/miniapp" or p == "/miniapp/" or p.endswith("/miniapp/index.html"):
             resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+            resp.headers["Surrogate-Control"] = "no-store"
         return resp
 
     app.mount("/miniapp", StaticFiles(directory=str(_MINIAPP_DIR), html=True), name="miniapp")

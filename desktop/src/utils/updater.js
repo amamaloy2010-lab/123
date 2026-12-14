@@ -125,8 +125,9 @@ export async function fetchRemotePackageJson() {
   return await res.json();
 }
 
-async function waitForWorkerBack(url, targetVersion, client, onStatus) {
+async function waitForWorkerBack(url, targetVersion, client, onStatus, forceUpdate = false) {
   let sawRestarting = false;
+  let lastVersion = "";
   await new Promise((r) => setTimeout(r, 1500));
   for (let i = 0; i < 45; i += 1) {
     try {
@@ -157,20 +158,34 @@ async function waitForWorkerBack(url, targetVersion, client, onStatus) {
 
       const hRes = await client.get("/health", { timeout: 5000 });
       const wVer = hRes?.data?.version || "";
+      if (wVer) lastVersion = wVer;
       if (targetVersion && wVer && !isNewerVersion(targetVersion, wVer)) {
         return true;
       }
-      if (sawRestarting || !st) {
+      if (sawRestarting) {
+        if (!forceUpdate && targetVersion && wVer && isNewerVersion(targetVersion, wVer)) {
+          throw new Error(
+            `VPS Worker перезапустился, но осталась версия v${wVer} (ожидалась v${targetVersion}). Проверьте, что новая версия залита в GitHub.`
+          );
+        }
+        return true;
+      }
+      // После перезапуска старых версий state сбрасывается в idle/пусто
+      if (!st && !targetVersion) {
         return true;
       }
     } catch (e) {
-      if (e?.message?.includes("Ошибка")) throw e;
+      if (e?.message?.includes("Ошибка") || e?.message?.includes("осталась версия")) throw e;
       sawRestarting = true;
       onStatus?.("Ожидаем перезапуск VPS Worker...");
     }
     await new Promise((r) => setTimeout(r, 1500));
   }
-  return false;
+  throw new Error(
+    lastVersion
+      ? `VPS Worker не обновился до v${targetVersion || "?"} (текущая: v${lastVersion}).`
+      : "Превышено время ожидания перезапуска VPS Worker. Проверьте службу funpay-worker на сервере."
+  );
 }
 
 async function isLegacyUpdaterOnVps(client) {
@@ -224,10 +239,12 @@ export async function runFullSystemUpdate({
   targetVersion,
   updateWorker = true,
   updateUi = true,
+  forceWorker = false,
   onStatus,
 }) {
   const url = (workerUrl || getWorkerBaseUrl() || "").replace(/\/+$/, "");
   const isLocal = url.includes("127.0.0.1") || url.includes("localhost");
+  const isMiniApp = Boolean(window.Telegram?.WebApp?.initData) || !window.electronAPI?.updateDesktopUI;
   const client = createClient(url);
 
   if (updateWorker && url) {
@@ -265,7 +282,7 @@ export async function runFullSystemUpdate({
       await window.electronAPI.startLocalWorker();
     } else {
       onStatus?.("Ожидаем обновление и перезапуск VPS Worker...");
-      await waitForWorkerBack(url, targetVersion, client, onStatus);
+      await waitForWorkerBack(url, targetVersion, client, onStatus, forceWorker);
     }
   }
 
@@ -285,16 +302,30 @@ export async function runFullSystemUpdate({
 
   if (targetVersion) {
     localStorage.setItem("updated_to_version", targetVersion);
+    if (isMiniApp) {
+      try {
+        sessionStorage.setItem("miniapp_reloaded_for", targetVersion);
+      } catch {
+        /* ignore */
+      }
+    }
   }
-  onStatus?.("✓ Обновление завершено! Перезагрузка...");
+
+  if (!updateUi && updateWorker) {
+    onStatus?.(`✓ VPS Worker обновлён до v${targetVersion || ""}!`);
+    return { ok: true, reloadedByMain: false, noReloadNeeded: true };
+  }
+
+  onStatus?.("✓ Обновление завершено! Перезагружаем интерфейс...");
   setTimeout(() => {
     try {
       const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.set("v", String(targetVersion || Date.now()));
+      if (targetVersion) nextUrl.searchParams.set("v", String(targetVersion));
+      nextUrl.searchParams.set("_cb", String(Date.now()));
       window.location.replace(nextUrl.toString());
     } catch {
       window.location.reload();
     }
-  }, 1200);
+  }, 1000);
   return { ok: true, reloadedByMain: false };
 }

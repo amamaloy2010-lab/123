@@ -58,17 +58,33 @@ export default function UpdatesTab() {
     setBusy(true);
     setModalOpen(false);
     try {
+      const isWeb = !window.electronAPI?.updateDesktopUI;
       const updateWorker =
         forceAll ||
         verInfo.workerNeedsUpdate ||
-        (!window.electronAPI?.updateDesktopUI && verInfo.uiNeedsUpdate) ||
         !verInfo.workerVer;
       const updateUi = forceAll || verInfo.uiNeedsUpdate;
+
+      if (isWeb && !updateWorker && verInfo.uiNeedsUpdate) {
+        try {
+          const alreadyReloaded = sessionStorage.getItem("miniapp_reloaded_for") === verInfo.remoteVer;
+          if (alreadyReloaded) {
+            setStatusText(
+              `VPS Worker уже обновлён (v${verInfo.workerVer}). Интерфейс Mini App (v${verInfo.remoteVer}) появится после деплоя сервера Render.`
+            );
+            return;
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
       await runFullSystemUpdate({
         workerUrl,
         targetVersion: verInfo.remoteVer,
         updateWorker,
         updateUi,
+        forceWorker: forceAll,
         onStatus: setStatusText,
       });
       await refreshVersions().catch(() => {});

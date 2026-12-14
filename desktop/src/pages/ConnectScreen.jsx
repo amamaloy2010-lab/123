@@ -25,6 +25,9 @@ export default function ConnectScreen() {
   const [needVpsIp, setNeedVpsIp] = useState(false);
   const [showOwnVps, setShowOwnVps] = useState(false);
   const [installCode, setInstallCode] = useState("");
+  const [installTtl, setInstallTtl] = useState(0);
+  const [installError, setInstallError] = useState("");
+  const [installLoading, setInstallLoading] = useState(false);
   const [botUsername, setBotUsername] = useState("target_funpaybot");
   const [authCode, setAuthCode] = useState("");
   const [codeNonce, setCodeNonce] = useState(0);
@@ -104,6 +107,10 @@ export default function ConnectScreen() {
                 if (st.telegram_username) localStorage.setItem("tg_username", st.telegram_username);
                 if (st.username) localStorage.setItem("tg_username", st.username);
                 setStep(2);
+              } else if (st?.status === "expired") {
+                clearInterval(pollRef.current);
+                setTtl(0);
+                setError("Срок действия кода истёк. Нажмите «Обновить код».");
               }
             } catch {
               // keep polling
@@ -133,12 +140,49 @@ export default function ConnectScreen() {
   }, [ttl]);
 
   useEffect(() => {
-    if (step !== 2 || mode !== "remote" || !showOwnVps || !installCode) return undefined;
+    if (installTtl <= 0) return undefined;
+    const t = setTimeout(() => setInstallTtl((s) => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [installTtl]);
+
+  const requestNewInstallCode = async () => {
+    setInstallLoading(true);
+    setInstallError("");
+    try {
+      const { createClient } = await import("../api/workerApi");
+      const tgId = Number(localStorage.getItem("tg_user_id") || 0);
+      const { data } = await createClient(DEFAULT_REMOTE_URL, "").post("/api/vps/install-code", {
+        telegram_id: tgId,
+      });
+      if (!data?.code) {
+        throw new Error("Сервер не вернул код установки");
+      }
+      setInstallCode(data.code);
+      setInstallTtl(Number(data.expires_in) || 600);
+    } catch (err) {
+      setInstallCode("");
+      setInstallTtl(0);
+      setInstallError(
+        err?.response?.data?.detail || "Не удалось получить код установки с сервера. Нажмите «Новый код»."
+      );
+    } finally {
+      setInstallLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (step !== 2 || mode !== "remote" || !showOwnVps || !installCode || installTtl <= 0) return undefined;
     let cancelled = false;
     const timer = setInterval(async () => {
       try {
         const { createClient } = await import("../api/workerApi");
         const { data } = await createClient(DEFAULT_REMOTE_URL, "").get(`/api/vps/install-status/${installCode}`);
+        if (!cancelled && data?.expired) {
+          clearInterval(timer);
+          setInstallTtl(0);
+          setInstallError("Срок действия кода (10 мин) истёк. Нажмите «Новый код».");
+          return;
+        }
         if (!cancelled && data?.ready && data?.ip && data?.worker_token) {
           clearInterval(timer);
           const vpsUrl = `http://${data.ip}:${data.port || 8000}`;
@@ -154,14 +198,14 @@ export default function ConnectScreen() {
           navigate("/dashboard", { replace: true });
         }
       } catch {
-        // keep polling
+        // keep polling while valid
       }
     }, 2500);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [step, mode, showOwnVps, installCode, navigate, updateAuth]);
+  }, [step, mode, showOwnVps, installCode, installTtl, navigate, updateAuth]);
 
   const formatTtl = (sec) => {
     const m = Math.floor(sec / 60);
@@ -422,10 +466,17 @@ export default function ConnectScreen() {
                     <div className="bg-[#0B0B0D] border border-[#1F1F24] rounded-xl p-3.5 space-y-3">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-white">⚡ Быстрая установка без SSH</span>
-                        {showOwnVps && <span className="text-[11px] text-[#22C55E]">Ищем сервер</span>}
+                        {showOwnVps && installCode && installTtl > 0 && (
+                          <span className="text-[11px] text-[#22C55E]">
+                            Ищем сервер · {formatTtl(installTtl)}
+                          </span>
+                        )}
+                        {showOwnVps && installCode && installTtl === 0 && (
+                          <span className="text-[11px] text-amber-400">Код истёк</span>
+                        )}
                       </div>
                       <p className="text-[11px] text-zinc-400">
-                        Запустите Worker одной командой на своём VPS — токен подставится сам.
+                        Запустите Worker одной командой на своём VPS — код действует ровно 10 минут.
                       </p>
 
                       <button
@@ -433,13 +484,8 @@ export default function ConnectScreen() {
                         onClick={async () => {
                           const next = !showOwnVps;
                           setShowOwnVps(next);
-                          if (next && !installCode) {
-                            try {
-                              const { data } = await (await import("../api/workerApi")).createClient(DEFAULT_REMOTE_URL, "").post("/api/vps/install-code", { telegram_id: 0 });
-                              if (data?.code) setInstallCode(data.code);
-                            } catch {
-                              setInstallCode(Math.random().toString(36).substring(2, 8).toUpperCase());
-                            }
+                          if (next && (!installCode || installTtl <= 0)) {
+                            await requestNewInstallCode();
                           }
                         }}
                         className={`w-full p-2.5 rounded-xl border text-left transition ${
@@ -456,42 +502,84 @@ export default function ConnectScreen() {
 
                       {showOwnVps && (
                         <div className="space-y-2.5 pt-1">
-                          <div className="flex items-center justify-between bg-[#111114] border border-[#23232A] rounded-lg px-3 py-2">
-                            <div>
-                              <div className="text-[10px] text-zinc-400">Код установки</div>
-                              <div className="font-mono text-sm font-bold text-white">{installCode}</div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => navigator.clipboard?.writeText(installCode)}
-                              className="px-2.5 py-1 rounded-lg bg-[#18181D] border border-[#27272E] text-[11px] text-zinc-200 hover:text-white"
-                            >
-                              Копировать код
-                            </button>
-                          </div>
-
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[11px] text-zinc-300 font-medium">Команда для сервера</span>
+                          {installError && (
+                            <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                              <span>{installError}</span>
                               <button
                                 type="button"
-                                onClick={() =>
-                                  navigator.clipboard?.writeText(
-                                    `curl -fsSL ${DEFAULT_REMOTE_URL}/install.sh | sudo bash -s -- --code ${installCode}`
-                                  )
-                                }
-                                className="px-2.5 py-1 rounded-lg bg-[#18181D] border border-[#27272E] text-[11px] text-zinc-200 hover:text-white"
+                                disabled={installLoading}
+                                onClick={requestNewInstallCode}
+                                className="shrink-0 px-2.5 py-1 rounded bg-white text-[#09090B] font-semibold text-[11px]"
                               >
-                                Копировать команду
+                                Новый код
                               </button>
                             </div>
-                            <div className="bg-[#09090B] border border-[#23232A] rounded-lg p-2.5 font-mono text-[11px] text-zinc-200 break-all select-all">
-                              curl -fsSL {DEFAULT_REMOTE_URL}/install.sh | sudo bash -s -- --code {installCode}
-                            </div>
-                            <div className="text-[10px] text-zinc-500">
-                              Выполните команду на сервере от root или через sudo.
-                            </div>
-                          </div>
+                          )}
+
+                          {installCode ? (
+                            <>
+                              <div className="flex items-center justify-between bg-[#111114] border border-[#23232A] rounded-lg px-3 py-2">
+                                <div>
+                                  <div className="text-[10px] text-zinc-400">
+                                    Код установки ({installTtl > 0 ? `ещё ${formatTtl(installTtl)}` : "истёк"})
+                                  </div>
+                                  <div className={`font-mono text-sm font-bold ${installTtl > 0 ? "text-white" : "text-zinc-500 line-through"}`}>
+                                    {installCode}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={installLoading}
+                                    onClick={requestNewInstallCode}
+                                    className="px-2.5 py-1 rounded-lg bg-[#18181D] border border-[#27272E] text-[11px] text-zinc-200 hover:text-white"
+                                  >
+                                    {installLoading ? "..." : "Новый код"}
+                                  </button>
+                                  {installTtl > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => navigator.clipboard?.writeText(installCode)}
+                                      className="px-2.5 py-1 rounded-lg bg-[#18181D] border border-[#27272E] text-[11px] text-zinc-200 hover:text-white"
+                                    >
+                                      Копировать
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {installTtl > 0 && (
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] text-zinc-300 font-medium">Команда для сервера</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        navigator.clipboard?.writeText(
+                                          `curl -fsSL ${DEFAULT_REMOTE_URL}/install.sh | sudo bash -s -- --code ${installCode}`
+                                        )
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-[#18181D] border border-[#27272E] text-[11px] text-zinc-200 hover:text-white"
+                                    >
+                                      Копировать команду
+                                    </button>
+                                  </div>
+                                  <div className="bg-[#09090B] border border-[#23232A] rounded-lg p-2.5 font-mono text-[11px] text-zinc-200 break-all select-all">
+                                    curl -fsSL {DEFAULT_REMOTE_URL}/install.sh | sudo bash -s -- --code {installCode}
+                                  </div>
+                                  <div className="text-[10px] text-zinc-500">
+                                    Выполните команду на сервере от root или через sudo. Если установка упадёт — скрипт напишет причину и подсказку.
+                                  </div>
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            !installError && (
+                              <div className="text-[11px] text-zinc-400 text-center py-2">
+                                {installLoading ? "Генерируем одноразовый код установки..." : ""}
+                              </div>
+                            )
+                          )}
                         </div>
                       )}
                     </div>

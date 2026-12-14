@@ -1,3 +1,4 @@
+import json
 import secrets
 import time
 
@@ -7,22 +8,55 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.models import VpsNode
+from app.models import Setting, VpsNode
 from app.security import create_access_token, require_worker_auth, verify_worker_key
 
 router = APIRouter(prefix="/api/vps", tags=["vps"])
 
 INSTALL_CODE_TTL_SECONDS = 600
 INSTALL_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+VPS_CODES_SETTING_KEY = "vps_install_codes"
 install_codes: dict[str, dict] = {}
 
 
 def _cleanup_expired_install_codes(now: float) -> None:
     expired = [
-        code for code, data in install_codes.items() if data["expires_at"] <= now
+        code for code, data in install_codes.items() if float(data.get("expires_at") or 0) <= now
     ]
     for code in expired:
         install_codes.pop(code, None)
+
+
+async def _sync_load_install_codes(db: AsyncSession, now: float) -> dict[str, dict]:
+    """Загружает активные коды установки из БД и удаляет просроченные (>10 мин)."""
+    row = await db.get(Setting, VPS_CODES_SETTING_KEY)
+    if row and row.value:
+        try:
+            parsed = json.loads(row.value)
+            if isinstance(parsed, dict):
+                fresh = {
+                    code: entry
+                    for code, entry in parsed.items()
+                    if isinstance(entry, dict) and float(entry.get("expires_at") or 0) > now
+                }
+                install_codes.clear()
+                install_codes.update(fresh)
+                return install_codes
+        except Exception:
+            pass
+    _cleanup_expired_install_codes(now)
+    return install_codes
+
+
+async def _sync_save_install_codes(db: AsyncSession, now: float) -> None:
+    _cleanup_expired_install_codes(now)
+    payload = json.dumps(install_codes, ensure_ascii=False)
+    row = await db.get(Setting, VPS_CODES_SETTING_KEY)
+    if row:
+        row.value = payload
+    else:
+        db.add(Setting(key=VPS_CODES_SETTING_KEY, value=payload))
+    await db.commit()
 
 
 def _generate_install_code(length: int = 6) -> str:
@@ -41,6 +75,15 @@ class InstallCodeRequest(BaseModel):
 
 class InstallCodeResponse(BaseModel):
     code: str
+    expires_in: int
+
+
+class ValidateInstallCodeRequest(BaseModel):
+    install_code: str
+
+
+class ValidateInstallCodeResponse(BaseModel):
+    valid: bool
     expires_in: int
 
 
@@ -84,9 +127,23 @@ class VpsNodeItem(BaseModel):
 
 
 @router.post("/install-code", response_model=InstallCodeResponse)
-async def create_install_code(body: InstallCodeRequest) -> InstallCodeResponse:
+async def create_install_code(
+    body: InstallCodeRequest,
+    db: AsyncSession = Depends(get_db),
+) -> InstallCodeResponse:
     now = time.time()
-    _cleanup_expired_install_codes(now)
+    await _sync_load_install_codes(db, now)
+
+    # При выдаче нового кода для пользователя старые неиспользованные коды аннулируются
+    if body.telegram_id and int(body.telegram_id) > 0:
+        tg_uid = int(body.telegram_id)
+        stale = [
+            c
+            for c, d in install_codes.items()
+            if not c.startswith("DONE_") and int(d.get("telegram_id") or 0) == tg_uid
+        ]
+        for c in stale:
+            install_codes.pop(c, None)
 
     code = _generate_install_code()
     while code in install_codes:
@@ -94,9 +151,46 @@ async def create_install_code(body: InstallCodeRequest) -> InstallCodeResponse:
 
     install_codes[code] = {
         "telegram_id": body.telegram_id,
+        "created_at": now,
         "expires_at": now + INSTALL_CODE_TTL_SECONDS,
     }
+    await _sync_save_install_codes(db, now)
     return InstallCodeResponse(code=code, expires_in=INSTALL_CODE_TTL_SECONDS)
+
+
+@router.post("/validate-code", response_model=ValidateInstallCodeResponse)
+async def validate_install_code(
+    body: ValidateInstallCodeRequest,
+    db: AsyncSession = Depends(get_db),
+) -> ValidateInstallCodeResponse:
+    """Проверяет код установки до запуска пакетов (не расходуя его)."""
+    now = time.time()
+    await _sync_load_install_codes(db, now)
+    code_key = "".join((body.install_code or "").split()).upper()
+    if not code_key or code_key.startswith("DONE_"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Не указан код установки.",
+        )
+
+    entry = install_codes.get(code_key)
+    if entry is None:
+        await _sync_save_install_codes(db, now)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Код установки не найден, уже использован или истёк (коды действуют 10 минут).",
+        )
+
+    remaining = int(float(entry.get("expires_at") or 0) - now)
+    if remaining <= 0:
+        install_codes.pop(code_key, None)
+        await _sync_save_install_codes(db, now)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Срок действия кода истёк (коды действуют ровно 10 минут). Получите новый код.",
+        )
+
+    return ValidateInstallCodeResponse(valid=True, expires_in=remaining)
 
 
 @router.post("/register", response_model=RegisterVpsResponse)
@@ -105,20 +199,28 @@ async def register_vps_node(
     db: AsyncSession = Depends(get_db),
 ) -> RegisterVpsResponse:
     now = time.time()
-    code_key = "".join(body.install_code.split()).upper()
-    entry = install_codes.get(code_key)
-
-    if entry is None:
+    await _sync_load_install_codes(db, now)
+    code_key = "".join((body.install_code or "").split()).upper()
+    if not code_key or code_key.startswith("DONE_"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid install code",
+            detail="Некорректный код установки.",
         )
 
-    if entry["expires_at"] <= now:
-        install_codes.pop(code_key, None)
+    entry = install_codes.get(code_key)
+    if entry is None:
+        await _sync_save_install_codes(db, now)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Install code expired",
+            detail="Код установки не найден, уже использован или истёк (коды действуют 10 минут).",
+        )
+
+    if float(entry.get("expires_at") or 0) <= now:
+        install_codes.pop(code_key, None)
+        await _sync_save_install_codes(db, now)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Срок действия кода истёк (коды действуют ровно 10 минут). Получите новый код.",
         )
 
     install_codes.pop(code_key, None)
@@ -150,13 +252,13 @@ async def register_vps_node(
         node.os_info = body.os_info
         node.status = "ready"
 
-    await db.commit()
     install_codes[f"DONE_{code_key}"] = {
         "ip": body.ip,
         "port": body.port,
         "worker_token": worker_token,
-        "expires_at": time.time() + INSTALL_CODE_TTL_SECONDS,
+        "expires_at": time.time() + 300,
     }
+    await _sync_save_install_codes(db, now)
     return RegisterVpsResponse(
         status="registered",
         worker_token=worker_token,
@@ -166,17 +268,26 @@ async def register_vps_node(
 
 
 @router.get("/install-status/{code}")
-async def get_install_status(code: str) -> dict:
-    code_key = "".join(code.split()).upper()
+async def get_install_status(code: str, db: AsyncSession = Depends(get_db)) -> dict:
+    now = time.time()
+    await _sync_load_install_codes(db, now)
+    code_key = "".join((code or "").split()).upper()
     done = install_codes.get(f"DONE_{code_key}")
-    if done and done.get("expires_at", 0) > time.time():
+    if done and float(done.get("expires_at") or 0) > now:
         return {
             "ready": True,
             "ip": done["ip"],
             "port": done["port"],
             "worker_token": done["worker_token"],
         }
-    return {"ready": False}
+    active = install_codes.get(code_key)
+    if active and float(active.get("expires_at") or 0) > now:
+        return {
+            "ready": False,
+            "expired": False,
+            "expires_in": int(float(active["expires_at"]) - now),
+        }
+    return {"ready": False, "expired": True}
 
 
 @router.post("/connect", response_model=ConnectVpsResponse)
@@ -204,14 +315,6 @@ async def connect_vps_node(
                 ip=(body.ip or "127.0.0.1").strip(),
                 port=body.port,
                 access_token=create_access_token(subject="vps_worker"),
-            )
-
-        if token_val.startswith("ft_") and len(token_val) >= 20:
-            return ConnectVpsResponse(
-                status="connected",
-                ip=(body.ip or "127.0.0.1").strip(),
-                port=body.port,
-                access_token=create_access_token(subject=f"vps_token:{token_val[:10]}"),
             )
 
     if body.worker_key and verify_worker_key(body.worker_key):

@@ -31,11 +31,34 @@ logger = logging.getLogger(__name__)
 dp = Dispatcher()
 _bot_username_cache: str = ""
 _registered_with_backend: bool = False
+_public_version_cache: str = ""
+_public_version_ts: float = 0.0
+
+
+async def _refresh_public_version() -> str:
+    global _public_version_cache, _public_version_ts
+    import time  # noqa: PLC0415
+
+    now = time.monotonic()
+    if _public_version_cache and now - _public_version_ts < 60.0:
+        return _public_version_cache
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.get(f"{BACKEND_URL}/health")
+            if resp.status_code == 200:
+                ver = str((resp.json() or {}).get("version") or "").strip()
+                if ver:
+                    _public_version_cache = ver
+                    _public_version_ts = now
+    except httpx.RequestError:
+        pass
+    return _public_version_cache
 
 
 def _miniapp_url() -> str:
     if PUBLIC_URL.startswith("https://"):
-        return f"{PUBLIC_URL.rstrip('/')}/miniapp/"
+        base = f"{PUBLIC_URL.rstrip('/')}/miniapp/"
+        return f"{base}?v={_public_version_cache}" if _public_version_cache else base
     return ""
 
 
@@ -65,6 +88,7 @@ def main_menu_keyboard(include_miniapp: bool = False) -> InlineKeyboardMarkup:
 async def _check_miniapp_linked(tg_id: int) -> bool:
     if not tg_id:
         return False
+    await _refresh_public_version()
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(
@@ -445,11 +469,9 @@ async def cb_vps_gen_code(callback: CallbackQuery) -> None:
     text = (
         "<b>Код для установки</b>\n\n"
         "1. Подключитесь к VPS по SSH.\n"
-        "2. Запустите команду:\n"
+        "2. Выполните одну команду (код уже встроен, вводить ничего не нужно):\n"
         f"<pre>curl -fsSL {PUBLIC_URL}/install.sh | sudo bash -s -- --code {code}</pre>\n"
-        "3. Когда установщик спросит код, вставьте:\n"
-        f"<code>{code}</code>\n\n"
-        "Код действует 10 минут. Если он истёк, нажмите «Получить новый код»."
+        f"Код <code>{code}</code> действует 10 минут. Если истёк — нажмите «Получить новый код»."
     )
     if callback.message:
         await callback.message.edit_text(text, reply_markup=vps_code_keyboard())
