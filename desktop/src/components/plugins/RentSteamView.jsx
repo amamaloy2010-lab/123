@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Component, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   addRentSteamBlacklist,
@@ -195,7 +195,7 @@ const TEMPLATE_META = [
   },
 ];
 
-export default function RentSteamView({ onBack, onPluginToggled } = {}) {
+function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
   const [tab, setTab] = useState("rentals");
   const [state, setState] = useState(null);
   const [draftCfg, setDraftCfg] = useState(null);
@@ -277,7 +277,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
   const groups = state?.groups || [];
   const accounts = state?.accounts || [];
   const rentals = state?.rentals || [];
-  const blacklist = state?.blacklist || [];
+  const blacklist = Array.isArray(state?.blacklist) ? state.blacklist : [];
   const availableLots = useMemo(() => {
     const sLots = state?.available_lots || [];
     if (sLots.length > 0) return sLots;
@@ -1617,8 +1617,8 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                 </div>
                 {blacklist.length > 0 && (
                   <div className="divide-y divide-[#1A1A20] max-h-40 overflow-y-auto">
-                    {blacklist.map((b) => (
-                      <div key={b.id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+                    {blacklist.filter(Boolean).map((b, idx) => (
+                      <div key={b.id || idx} className="py-1.5 flex items-center justify-between gap-2 text-xs">
                         <div className="truncate">
                           <b className="text-white">{b.buyer || `#${b.chat_id}`}</b>{" "}
                           {b.chat_id && b.buyer && <span className="text-zinc-500">(#{b.chat_id})</span>}
@@ -2803,3 +2803,48 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
     </div>
   );
 }
+
+class RentSteamErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="bg-[#111114] border border-rose-500/40 rounded-2xl p-6 space-y-3 text-xs text-zinc-200">
+          <div className="text-sm font-bold text-rose-300">Ошибка отображения вкладки RentSteam</div>
+          <div className="font-mono text-[11px] text-zinc-400 bg-[#09090B] border border-[#23232A] rounded-xl p-3 break-all">
+            {String(this.state.error?.message || this.state.error)}
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ error: null })}
+              className="px-3.5 py-2 rounded-xl bg-white text-[#09090B] font-semibold"
+            >
+              Перезагрузить плагин
+            </button>
+            {this.props.onBack && (
+              <button
+                type="button"
+                onClick={this.props.onBack}
+                className="px-3.5 py-2 rounded-xl bg-[#18181D] border border-[#27272A] text-zinc-200"
+              >
+                Назад
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return <RentSteamViewInner {...this.props} />;
+  }
+}
+
+export default RentSteamErrorBoundary;
