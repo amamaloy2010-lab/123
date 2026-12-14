@@ -688,9 +688,29 @@ class SteamRentalPlugin(BasePlugin):
             "created_at": time.time(),
         }
         self.groups.append(grp)
+        if payload.get("account_ids") is not None:
+            self._sync_group_accounts(grp["id"], payload.get("account_ids"))
         self._persist_all()
         self._add_log(f"Создана группа лотов «{name}» ({grp['rent_minutes']} мин.)")
         return grp
+
+    def _sync_group_accounts(self, group_id: str, account_ids: list[str] | None) -> None:
+        if account_ids is None:
+            return
+        selected = {str(x).strip() for x in account_ids if str(x).strip()}
+        now = time.time()
+        for acc in self.accounts:
+            aid = str(acc.get("id") or "")
+            if aid in selected:
+                if acc.get("group_id") != group_id:
+                    if acc.get("status") == "rented":
+                        raise ValueError(f"Аккаунт {acc.get('login')} сейчас в аренде — нельзя перенести")
+                    acc["group_id"] = group_id
+                    acc["updated_at"] = now
+            elif acc.get("group_id") == group_id:
+                if acc.get("status") != "rented":
+                    acc["group_id"] = ""
+                    acc["updated_at"] = now
 
     def update_group(self, group_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         grp = next((g for g in self.groups if g.get("id") == group_id), None)
@@ -716,6 +736,8 @@ class SteamRentalPlugin(BasePlugin):
             grp["auto_hide_empty"] = bool(payload["auto_hide_empty"])
         if "notes" in payload:
             grp["notes"] = str(payload["notes"] or "").strip()
+        if "account_ids" in payload and payload.get("account_ids") is not None:
+            self._sync_group_accounts(group_id, payload.get("account_ids"))
         self._persist_all()
         self._add_log(f"Обновлена группа лотов «{grp['name']}»")
         return grp

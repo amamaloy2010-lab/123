@@ -207,6 +207,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
   // Группы
   const [grpModal, setGrpModal] = useState(null);
   const [lotSearch, setLotSearch] = useState("");
+  const [accPickSearch, setAccPickSearch] = useState("");
 
   // Аккаунты + массовый импорт
   const [accFilterGroup, setAccFilterGroup] = useState("all");
@@ -892,10 +893,12 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                   max_codes_per_rent: 0,
                   max_active_per_buyer: 0,
                   lot_ids: [],
+                  account_ids: [],
                   lot_keywords: "",
                   auto_hide_empty: false,
                   notes: "",
                 });
+                setAccPickSearch("");
               }}
               className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition"
             >
@@ -961,7 +964,11 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                           type="button"
                           onClick={() => {
                             setLotSearch("");
-                            setGrpModal(JSON.parse(JSON.stringify(g)));
+                            setAccPickSearch("");
+                            setGrpModal({
+                              ...JSON.parse(JSON.stringify(g)),
+                              account_ids: accounts.filter((a) => a.group_id === g.id).map((a) => a.id),
+                            });
                           }}
                           className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-200 hover:border-[#22C55E]/50"
                         >
@@ -1028,6 +1035,37 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                               </div>
                             </div>
                           ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-zinc-400">
+                        Steam-аккаунты в подгруппе ({accounts.filter((a) => a.group_id === g.id).length}):
+                      </div>
+                      {accounts.filter((a) => a.group_id === g.id).length === 0 ? (
+                        <div className="text-[11px] text-zinc-500">Нет аккаунтов — привяжите в «Изменить» или добавьте ниже</div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                          {accounts
+                            .filter((a) => a.group_id === g.id)
+                            .map((a) => (
+                              <span
+                                key={a.id}
+                                className="px-2 py-0.5 rounded-lg bg-[#09090B] border border-[#1A1A20] text-[10px] text-zinc-200 flex items-center gap-1.5"
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    a.status === "free"
+                                      ? "bg-[#22C55E]"
+                                      : a.status === "rented"
+                                      ? "bg-cyan-400"
+                                      : "bg-amber-400"
+                                  }`}
+                                />
+                                {a.login}
+                              </span>
+                            ))}
                         </div>
                       )}
                     </div>
@@ -1416,6 +1454,37 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                       }}
                       className="w-36 bg-[#09090B] border border-[#23232A] focus:border-[#22C55E] outline-none rounded-xl px-3 py-1.5 text-xs text-white font-mono"
                     />
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-zinc-400">
+                        Steam-аккаунты в подгруппе ({accounts.filter((a) => a.group_id === g.id).length}):
+                      </div>
+                      {accounts.filter((a) => a.group_id === g.id).length === 0 ? (
+                        <div className="text-[11px] text-zinc-500">Нет аккаунтов — привяжите в «Изменить» или добавьте ниже</div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                          {accounts
+                            .filter((a) => a.group_id === g.id)
+                            .map((a) => (
+                              <span
+                                key={a.id}
+                                className="px-2 py-0.5 rounded-lg bg-[#09090B] border border-[#1A1A20] text-[10px] text-zinc-200 flex items-center gap-1.5"
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    a.status === "free"
+                                      ? "bg-[#22C55E]"
+                                      : a.status === "rented"
+                                      ? "bg-cyan-400"
+                                      : "bg-amber-400"
+                                  }`}
+                                />
+                                {a.login}
+                              </span>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+
                     <button
                       type="button"
                       disabled={!warnOn}
@@ -2096,6 +2165,84 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
               </div>
             </div>
 
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-zinc-400">
+                  Steam-аккаунты подгруппы (выбрано: {(grpModal.account_ids || []).length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAccModal({
+                      group_id: grpModal.id || "",
+                      label: "",
+                      login: "",
+                      password: "",
+                      shared_secret: "",
+                      identity_secret: "",
+                      steam_id: "",
+                      mafile_json: "",
+                      status: "free",
+                      attachToGrpModal: true,
+                    })
+                  }
+                  className="text-[11px] text-[#22C55E] hover:underline"
+                >
+                  + Новый Steam-аккаунт
+                </button>
+              </div>
+              <input
+                value={accPickSearch}
+                onChange={(e) => setAccPickSearch(e.target.value)}
+                placeholder="Поиск по добавленным аккаунтам..."
+                className={inputCls}
+              />
+              <div className="max-h-36 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+                {accounts.length === 0 ? (
+                  <div className="text-[11px] text-zinc-500 py-2 text-center">
+                    Аккаунтов пока нет — нажмите «+ Новый Steam-аккаунт» выше
+                  </div>
+                ) : (
+                  accounts
+                    .filter(
+                      (a) =>
+                        !accPickSearch.trim() ||
+                        `${a.login} ${a.label || ""}`.toLowerCase().includes(accPickSearch.toLowerCase())
+                    )
+                    .map((a) => {
+                      const checked = (grpModal.account_ids || []).includes(a.id);
+                      const otherGrp = a.group_id && a.group_id !== grpModal.id ? groupMap[a.group_id]?.name : null;
+                      return (
+                        <label
+                          key={a.id}
+                          className="flex items-center gap-2 text-[11px] text-zinc-200 py-1 px-1.5 rounded hover:bg-[#18181B] cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={a.status === "rented" && a.group_id !== grpModal.id}
+                            onChange={(e) => {
+                              const prev = grpModal.account_ids || [];
+                              const next = e.target.checked
+                                ? [...new Set([...prev, a.id])]
+                                : prev.filter((id) => id !== a.id);
+                              setGrpModal({ ...grpModal, account_ids: next });
+                            }}
+                          />
+                          <span className="truncate flex-1 font-medium">
+                            {a.login}
+                            {a.label && a.label !== a.login ? ` (${a.label})` : ""}
+                          </span>
+                          <span className="text-[10px] text-zinc-500 shrink-0">
+                            {otherGrp ? `в «${otherGrp}»` : a.group_id ? "в этой группе" : "без группы"}
+                          </span>
+                        </label>
+                      );
+                    })
+                )}
+              </div>
+            </div>
+
             <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-1.5 text-[11px]">
               <div className="font-semibold text-zinc-200">Переменные внизу подробного описания лота на FunPay:</div>
               <div className="text-zinc-400 leading-relaxed">
@@ -2200,6 +2347,18 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                   setBusy(true);
                   try {
                     const next = accModal.id ? await updateRentSteamAccount(accModal.id, accModal) : await createRentSteamAccount(accModal);
+                    if (accModal.attachToGrpModal) {
+                      const created = (next?.accounts || []).find(
+                        (a) => String(a.login || "").toLowerCase() === String(accModal.login || "").trim().toLowerCase()
+                      );
+                      if (created?.id) {
+                        setGrpModal((prev) =>
+                          prev
+                            ? { ...prev, account_ids: [...new Set([...(prev.account_ids || []), created.id])] }
+                            : prev
+                        );
+                      }
+                    }
                     applyNewState(next, `Аккаунт ${accModal.login} сохранён`);
                     setAccModal(null);
                   } catch (e) {

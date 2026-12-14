@@ -37,6 +37,7 @@ class GroupReq(BaseModel):
     max_codes_per_rent: int = 0
     max_active_per_buyer: int = 0
     lot_ids: list[Any] = []
+    account_ids: list[str] | None = None
     lot_keywords: str = ""
     auto_hide_empty: bool = False
     notes: str = ""
