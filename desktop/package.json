@@ -1,7 +1,17 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.81",
+  "version": "1.0.82",
   "releases": [
+    {
+      "version": "1.0.82",
+      "channel": "Stable",
+      "date": "2026-12-14T21:50:00Z",
+      "title": "Desktop и Worker 1.0.82",
+      "heading": "Кнопка «Выдать R$» показывается только у заказов на робуксы",
+      "changelog": [
+        "В разделе «Заказы» кнопка «💎 Выдать R$» больше не отображается у аренды Steam и других не-Robux категорий"
+      ]
+    },
     {
       "version": "1.0.81",
       "channel": "Stable",

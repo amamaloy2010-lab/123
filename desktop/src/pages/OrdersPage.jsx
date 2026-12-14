@@ -160,7 +160,17 @@ export default function OrdersPage({ onOpenChat }) {
             const st = String(o.status || "").toUpperCase();
             const isPaid = st === "PAID" || st === "OPEN" || st === "PENDING";
             const ao = autoById[o.order_id] || null;
-            const isManualOpen = isPaid && manualOrderId === o.order_id;
+            const subLow = String(o.subcategory || "").toLowerCase();
+            const descLow = String(o.description || "").toLowerCase();
+            const isRobuxOrder = Boolean(
+              ao ||
+                subLow.includes("робукс") ||
+                subLow.includes("robux") ||
+                descLow.includes("робукс") ||
+                descLow.includes("robux") ||
+                /\b\d+\s*rbx\b/i.test(descLow)
+            );
+            const isManualOpen = isPaid && isRobuxOrder && manualOrderId === o.order_id;
             const okBanner = manualNoticeById[o.order_id];
             return (
               <div
@@ -198,7 +208,7 @@ export default function OrdersPage({ onOpenChat }) {
 
                   <div className="flex flex-wrap items-center gap-2.5">
                     <div className="text-sm font-bold text-[#22C55E] mr-1">{Number(o.price || 0).toFixed(2)} ₽</div>
-                    {isPaid && ao?.state !== "completed" && (
+                    {isPaid && isRobuxOrder && ao?.state !== "completed" && (
                       <button
                         type="button"
                         disabled={busyId === o.order_id}
