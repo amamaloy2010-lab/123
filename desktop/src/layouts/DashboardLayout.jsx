@@ -277,63 +277,66 @@ export default function DashboardLayout({
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <header className="h-14 shrink-0 bg-transparent px-3 md:px-6 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              className="md:hidden w-8 h-8 rounded-lg bg-[#141418] border border-[#23232A] flex items-center justify-center text-sm text-zinc-200 shrink-0"
-              aria-label="Меню"
-            >
-              ☰
-            </button>
-            <button
-              type="button"
-              onClick={() => onWorkspaceModeChange?.("target")}
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition border ${
-                workspaceMode === "target"
-                  ? "bg-[#13251B] border-[#22C55E]/50 text-[#22C55E]"
-                  : "bg-[#141418] border-[#23232A] text-zinc-400 hover:text-white"
-              }`}
-            >
-              <span className="font-bold">T</span>
-              <span>Target</span>
-            </button>
+        <header className="shrink-0 bg-transparent px-3 md:px-6 pt-2 pb-1.5 sm:py-0 sm:h-14 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2">
+          <div className="flex items-center justify-between gap-2 w-full sm:w-auto sm:flex-1 min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                className="md:hidden w-8 h-8 rounded-lg bg-[#141418] border border-[#23232A] flex items-center justify-center text-sm text-zinc-200 shrink-0"
+                aria-label="Меню"
+              >
+                ☰
+              </button>
+              <button
+                type="button"
+                onClick={() => onWorkspaceModeChange?.("target")}
+                title="Target (общая панель)"
+                className={`inline-flex items-center justify-center h-8 sm:h-auto px-2.5 sm:px-3 py-1 rounded-lg text-xs font-semibold transition border shrink-0 ${
+                  workspaceMode === "target"
+                    ? "bg-[#13251B] border-[#22C55E]/50 text-[#22C55E]"
+                    : "bg-[#141418] border-[#23232A] text-zinc-400 hover:text-white"
+                }`}
+              >
+                <span className="sm:hidden font-bold">T</span>
+                <span className="hidden sm:inline">Target</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => onWorkspaceModeChange?.("funpay")}
-              className={`inline-flex items-center gap-2 px-3 py-1 rounded-lg text-xs font-medium transition border ${
-                workspaceMode === "funpay"
-                  ? "bg-[#141D2E] border-blue-500/50 text-white"
-                  : "bg-[#141418] border-[#23232A] text-zinc-400 hover:text-white"
-              }`}
-            >
-              {profile?.avatar_url ? (
-                <img src={profile.avatar_url} alt="" className="w-4 h-4 rounded-full object-cover" />
-              ) : (
-                <span className="w-4 h-4 rounded bg-blue-600/25 text-blue-400 text-[10px] font-bold flex items-center justify-center">
-                  F
+              <button
+                type="button"
+                onClick={() => onWorkspaceModeChange?.("funpay")}
+                title={profile?.funpay_username || "Аккаунт FunPay"}
+                className={`inline-flex items-center gap-1.5 sm:gap-2 h-8 sm:h-auto px-2 sm:px-3 py-1 rounded-lg text-xs font-medium transition border min-w-0 max-w-[155px] sm:max-w-none ${
+                  workspaceMode === "funpay"
+                    ? "bg-[#141D2E] border-blue-500/50 text-white"
+                    : "bg-[#141418] border-[#23232A] text-zinc-400 hover:text-white"
+                }`}
+              >
+                {profile?.avatar_url ? (
+                  <img src={profile.avatar_url} alt="" className="w-4 h-4 rounded-full object-cover shrink-0" />
+                ) : (
+                  <span className="w-4 h-4 rounded bg-blue-600/25 text-blue-400 text-[10px] font-bold flex items-center justify-center shrink-0">
+                    F
+                  </span>
+                )}
+                <span className="truncate">{profile?.funpay_username || "Аккаунт"}</span>
+                <span className="hidden sm:inline text-[10px] px-1.5 py-0.2 rounded bg-blue-600/20 text-blue-400 font-semibold shrink-0">
+                  FunPay
                 </span>
-              )}
-              <span>{profile?.funpay_username || "Аккаунт"}</span>
-              <span className="text-[10px] px-1.5 py-0.2 rounded bg-blue-600/20 text-blue-400 font-semibold">
-                FunPay
-              </span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2.5">
-            {(appPrefs?.showHeaderBalance ?? true) && profile && (
-              <div className="px-2.5 py-1 rounded-lg bg-[#141418] border border-[#23232A] text-[11px] font-semibold text-zinc-200">
-                {Number(profile.balance || 0).toFixed(2)} ₽
-              </div>
-            )}
-
-            <div className="hidden sm:flex items-center gap-1.5 px-2 text-[11px] text-zinc-400">
-              <span className={`w-2 h-2 rounded-full ${socketConnected ? "bg-[#22C55E]" : "bg-amber-400"}`} />
-              <span>{isLocal ? "Local" : "VPS"}</span>
+              </button>
             </div>
+
+            <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+              {(appPrefs?.showHeaderBalance ?? true) && profile && (
+                <div className="hidden sm:block px-2.5 py-1 rounded-lg bg-[#141418] border border-[#23232A] text-[11px] font-semibold text-zinc-200 whitespace-nowrap">
+                  {Number(profile.balance || 0).toFixed(2)} ₽
+                </div>
+              )}
+
+              <div className="hidden sm:flex items-center gap-1.5 px-2 text-[11px] text-zinc-400">
+                <span className={`w-2 h-2 rounded-full ${socketConnected ? "bg-[#22C55E]" : "bg-amber-400"}`} />
+                <span>{isLocal ? "Local" : "VPS"}</span>
+              </div>
 
             {/* Help (?) Dropdown Menu (Image 1) */}
             <div className="relative hidden sm:block" ref={helpRef}>
@@ -516,6 +519,21 @@ export default function DashboardLayout({
                   </button>
                 </div>
               )}
+            </div>
+            </div>
+          </div>
+
+          <div className="flex sm:hidden items-center justify-between gap-2 w-full text-[11px]">
+            {(appPrefs?.showHeaderBalance ?? true) && profile ? (
+              <div className="px-2.5 py-0.5 rounded-lg bg-[#141418] border border-[#23232A] font-semibold text-zinc-200">
+                Баланс: {Number(profile.balance || 0).toFixed(2)} ₽
+              </div>
+            ) : (
+              <div />
+            )}
+            <div className="flex items-center gap-1.5 text-zinc-400">
+              <span className={`w-1.5 h-1.5 rounded-full ${socketConnected ? "bg-[#22C55E]" : "bg-amber-400"}`} />
+              <span>{isLocal ? "Local" : "VPS"} {socketConnected ? "онлайн" : "подключение"}</span>
             </div>
           </div>
         </header>

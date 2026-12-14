@@ -64,7 +64,7 @@ export function NotificationsPanel({ open, onClose, onNavigate, orders, chats, p
   if (!open) return null;
 
   return (
-    <div className="absolute right-0 mt-2 w-[360px] max-h-[70vh] overflow-y-auto bg-[#111114] border border-[#27272E] rounded-xl shadow-2xl z-50">
+    <div className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-auto sm:mt-2 w-[min(360px,calc(100vw-24px))] max-h-[70vh] overflow-y-auto bg-[#111114] border border-[#27272E] rounded-xl shadow-2xl z-50">
       <div className="px-4 py-3 border-b border-[#1F1F24] flex items-center justify-between sticky top-0 bg-[#111114]">
         <div className="text-sm font-semibold text-white">Уведомления</div>
         <button type="button" onClick={onClose} className="text-zinc-500 hover:text-white text-xs">
@@ -138,8 +138,8 @@ export default function NewsPanel({ open, onClose, onNavigate }) {
   if (!open) return null;
 
   return (
-    <div className="absolute right-0 mt-2 w-[820px] max-w-[90vw] max-h-[75vh] bg-[#0B0B0D] border border-[#27272E] rounded-2xl shadow-2xl z-50 overflow-hidden flex">
-      <div className="w-[300px] shrink-0 border-r border-[#1F1F24] overflow-y-auto">
+    <div className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-auto sm:mt-2 w-[min(820px,calc(100vw-24px))] max-h-[78vh] bg-[#0B0B0D] border border-[#27272E] rounded-2xl shadow-2xl z-50 overflow-hidden flex flex-col md:flex-row">
+      <div className="w-full md:w-[300px] max-h-[34vh] md:max-h-none shrink-0 border-b md:border-b-0 md:border-r border-[#1F1F24] overflow-y-auto">
         <div className="px-4 py-3 border-b border-[#1F1F24] flex items-center justify-between sticky top-0 bg-[#0B0B0D]">
           <div className="text-sm font-semibold text-white">Новости</div>
           <button type="button" onClick={onClose} className="text-zinc-500 hover:text-white text-xs">
