@@ -95,6 +95,10 @@ def parse_order_html_details(
     game = ""
     category = ""
     category_fullname = ""
+    buyer_name = ""
+    seller_name = ""
+    has_buyer_field = False
+    has_seller_field = False
 
     for p in soup.find_all("div", class_="param-item"):
         h = p.find("h5")
@@ -104,7 +108,13 @@ def parse_order_html_details(
         ht_orig = h.get_text(" ", strip=True)
         ht = ht_orig.lower()
         vt = v.get_text(" ", strip=True)
-        if "краткое описание" in ht:
+        if ht == "покупатель":
+            has_buyer_field = True
+            buyer_name = vt
+        elif ht == "продавец":
+            has_seller_field = True
+            seller_name = vt
+        elif "краткое описание" in ht:
             order_title = vt
         elif "подробное описание" in ht:
             full_desc = vt
@@ -160,6 +170,13 @@ def parse_order_html_details(
 
     order_desc_or_params = order_title or order_params
 
+    my_uname = str(getattr(account_obj, "username", "") or "").strip().lower() if account_obj is not None else ""
+    is_buyer_order = bool(
+        (has_seller_field and not has_buyer_field)
+        or (my_uname and buyer_name and buyer_name.strip().lower() == my_uname)
+        or (my_uname and seller_name and seller_name.strip().lower() != my_uname)
+    )
+
     return {
         "stars": stars,
         "order_title": order_title,
@@ -170,6 +187,9 @@ def parse_order_html_details(
         "game": game,
         "category": category,
         "category_fullname": category_fullname,
+        "buyer_name": buyer_name,
+        "seller_name": seller_name,
+        "is_buyer_order": is_buyer_order,
     }
 
 

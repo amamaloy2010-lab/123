@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 import re
 import tarfile
+import time
 
 import httpx
 import socketio
@@ -56,7 +57,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.79"
+WORKER_VERSION = "1.0.81"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
@@ -232,6 +233,55 @@ def _normalize_bang_commands(text: str) -> str:
     return re.sub(r"(^|[\s,.;:(\[])([!/]+)\s+", r"\1\2", (text or "").lower()).strip()
 
 
+def _extract_sys_buyer(msg_text: str) -> str:
+    m = re.search(r"покупатель\s+([^\s.,!?;:\"'()<>#]+)", msg_text or "", re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def _is_self_buyer(buyer_name: str, acc: FunPayAccount) -> bool:
+    b = (buyer_name or "").strip().lower()
+    me = (getattr(acc, "funpay_username", "") or "").strip().lower()
+    return bool(b and me and b == me)
+
+
+def _update_purchase_chat_from_msgs(
+    msgs: list[dict], acc: FunPayAccount, state_map: dict, cid: int
+) -> bool:
+    """Определяет по системным сообщениям чата, является ли текущий аккаунт покупателем в этом чате."""
+    import time as _time  # noqa: PLC0415
+
+    purchase_chats = state_map.setdefault("purchase_chats", {})
+    now = _time.time()
+    # Чистим старые записи старше 7 дней
+    stale = [k for k, ts in purchase_chats.items() if now - float(ts or 0) > 7 * 86400]
+    for k in stale:
+        purchase_chats.pop(k, None)
+
+    latest_role: bool | None = None
+    for m in msgs or []:
+        t = str(m.get("text") or "").lower()
+        if any(
+            kw in t
+            for kw in (
+                "оплатил заказ",
+                "подтвердил успешное выполнение",
+                "написал отзыв к заказу",
+                "изменил отзыв к заказу",
+                "вернул деньги",
+            )
+        ):
+            buyer = _extract_sys_buyer(str(m.get("text") or ""))
+            if buyer:
+                latest_role = _is_self_buyer(buyer, acc)
+
+    key = str(cid)
+    if latest_role is True:
+        purchase_chats[key] = now
+    elif latest_role is False:
+        purchase_chats.pop(key, None)
+    return key in purchase_chats
+
+
 async def _process_cardinal_features(
     cfg: dict,
     acc: FunPayAccount,
@@ -241,6 +291,7 @@ async def _process_cardinal_features(
     state_map: dict,
     state_path: Path,
     chat_name: str = "",
+    is_purchase_chat: bool = False,
 ) -> None:
     import json as _json  # noqa: PLC0415
     import re as _re  # noqa: PLC0415
@@ -274,10 +325,14 @@ async def _process_cardinal_features(
     if "подтвердил успешное выполнение заказа" in low:
         m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
         oid = m_ord.group(1) if m_ord else ""
+        uname = _extract_sys_buyer(msg_text) or sender_name
+        # Если покупателем является наш собственный аккаунт — это наша покупка у другого продавца, не отвечаем!
+        if _is_self_buyer(uname, acc):
+            state_map.setdefault("purchase_chats", {})[str(cid)] = _time.time()
+            _save_state()
+            return
         if oid and oid in confirmed_set:
             return
-        m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
-        uname = m_user.group(1) if m_user else sender_name
         await sio.emit("order_confirmed", {"order_id": oid, "buyer": uname, "chat_id": cid})
         try:
             await plugin_manager.dispatch_event({
@@ -332,10 +387,14 @@ async def _process_cardinal_features(
     if "написал отзыв к заказу" in low or "изменил отзыв к заказу" in low:
         m_ord = _re.search(r"#([A-Z0-9]{5,12})", msg_text)
         oid = m_ord.group(1) if m_ord else ""
+        uname = _extract_sys_buyer(msg_text) or sender_name
+        # Если отзыв оставил наш же аккаунт (покупка у другого продавца) — никогда не отвечаем и не перезаписываем свой отзыв!
+        if _is_self_buyer(uname, acc):
+            state_map.setdefault("purchase_chats", {})[str(cid)] = _time.time()
+            _save_state()
+            return
         if oid and oid in reviewed_set and "изменил отзыв" not in low:
             return
-        m_user = _re.search(r"покупатель\s+(\S+)", msg_text, _re.IGNORECASE)
-        uname = m_user.group(1) if m_user else sender_name
         order_info: dict = {}
         if oid:
             try:
@@ -344,6 +403,11 @@ async def _process_cardinal_features(
                 )
             except Exception:
                 order_info = {}
+        # Дополнительная проверка роли прямо по HTML страницы заказа FunPay
+        if order_info.get("is_buyer_order") or _is_self_buyer(str(order_info.get("buyer_name") or ""), acc):
+            state_map.setdefault("purchase_chats", {})[str(cid)] = _time.time()
+            _save_state()
+            return
         stars = int(order_info.get("stars") or 5)
         order_title = str(order_info.get("order_title") or "")
         await sio.emit("new_review", {
@@ -420,8 +484,10 @@ async def _process_cardinal_features(
     # «невидимо» на правила, которых пользователь уже не видит в интерфейсе.
     low_norm = _normalize_bang_commands(msg_text)
 
-    # 4. Приветственное сообщение (никогда не приветствуем самого бота FunPay)
+    # 4. Приветственное сообщение (никогда не приветствуем самого бота FunPay или продавца нашей покупки)
     if cfg.get("greeting_enabled"):
+        if is_purchase_chat:
+            return
         if "funpay" in sender_name.lower() or sender_name.lower() == "система":
             return
         if cfg.get("greeting_ignore_system", True) and is_sys:
@@ -562,6 +628,8 @@ async def chats_sync_loop() -> None:
                                     }
                                 ]
 
+                            is_purchase_chat = _update_purchase_chat_from_msgs(msgs, acc, state_map, cid)
+
                             for m in new_msgs:
                                 m_text = str(m.get("text") or "").strip()
                                 m_author = str(m.get("author") or ch.get("name") or "Покупатель")
@@ -569,6 +637,26 @@ async def chats_sync_loop() -> None:
                                     continue
                                 if m.get("by_bot"):
                                     continue
+
+                                m_text_low = m_text.lower()
+                                if any(
+                                    kw in m_text_low
+                                    for kw in (
+                                        "оплатил заказ",
+                                        "подтвердил успешное выполнение",
+                                        "написал отзыв к заказу",
+                                        "изменил отзыв к заказу",
+                                        "вернул деньги",
+                                    )
+                                ):
+                                    sys_buyer = _extract_sys_buyer(m_text)
+                                    if sys_buyer:
+                                        if _is_self_buyer(sys_buyer, acc):
+                                            is_purchase_chat = True
+                                            state_map.setdefault("purchase_chats", {})[str(cid)] = time.time()
+                                        else:
+                                            is_purchase_chat = False
+                                            state_map.get("purchase_chats", {}).pop(str(cid), None)
 
                                 m_author_low = m_author.lower()
                                 is_sys_msg = (
@@ -586,6 +674,7 @@ async def chats_sync_loop() -> None:
                                         state_map,
                                         state_path,
                                         chat_name=str(ch.get("name") or m_author),
+                                        is_purchase_chat=is_purchase_chat,
                                     )
                                 except Exception as c_exc:
                                     logger.debug("Cardinal feature error: %s", c_exc)
@@ -646,6 +735,7 @@ async def chats_sync_loop() -> None:
                                 await plugin_manager.dispatch_event({
                                     "type": "new_message",
                                     "chat": ch_evt,
+                                    "is_my_purchase_chat": is_purchase_chat,
                                     # Если Cardinal уже приветствует в этом аккаунте — плагин
                                     # не должен приветствовать повторно (иначе два сообщения).
                                     "cardinal_greeting": bool(cardinal_cfg.get("greeting_enabled")),
@@ -1064,7 +1154,7 @@ async def system_update() -> dict[str, str]:
                 downloaded = False
                 if curl_bin:
                     proc = await asyncio.create_subprocess_exec(
-                        curl_bin, "-fsSL4", "--connect-timeout", "15", "--max-time", "90", "-o", str(tgz_path), url,
+                        curl_bin, "-fsSL4", "--connect-timeout", "15", "--max-time", "120", "--retry", "2", "--retry-delay", "2", "-o", str(tgz_path), url,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )

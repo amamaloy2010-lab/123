@@ -90,24 +90,69 @@ function getActiveDistInfo() {
 }
 
 function downloadFile(url, dest, redirects = 5) {
-  return new Promise((resolve, reject) => {
-    const mod = url.startsWith("https:") ? https : http;
-    mod
-      .get(url, { headers: { "User-Agent": "FunPayTarget-Updater" } }, (res) => {
+  const httpDownload = () =>
+    new Promise((resolve, reject) => {
+      const mod = url.startsWith("https:") ? https : http;
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(overallTimer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const overallTimer = setTimeout(() => {
+        req.destroy(new Error("Таймаут скачивания обновления (60 сек)"));
+      }, 60000);
+      const req = mod.get(url, { headers: { "User-Agent": "FunPayTarget-Updater" }, timeout: 30000 }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
           res.resume();
+          clearTimeout(overallTimer);
+          settled = true;
           return downloadFile(res.headers.location, dest, redirects - 1).then(resolve, reject);
         }
         if (res.statusCode !== 200) {
           res.resume();
-          return reject(new Error(`HTTP ${res.statusCode}`));
+          return done(new Error(`HTTP ${res.statusCode}`));
         }
         const out = fs.createWriteStream(dest);
+        res.on("aborted", () => {
+          out.destroy();
+          done(new Error("Соединение при скачивании прервано сервером"));
+        });
+        res.on("error", (err) => {
+          out.destroy();
+          done(err);
+        });
         res.pipe(out);
-        out.on("finish", () => out.close(() => resolve()));
-        out.on("error", reject);
-      })
-      .on("error", reject);
+        out.on("finish", () => {
+          out.close(() => {
+            if (!res.complete) {
+              done(new Error("Архив скачался не полностью"));
+            } else {
+              done();
+            }
+          });
+        });
+        out.on("error", done);
+      });
+      req.on("timeout", () => req.destroy(new Error("Таймаут сокета при скачивании")));
+      req.on("error", done);
+    });
+
+  // На Windows/Linux curl значительно стабильнее Node https при chunked-ответе GitHub
+  return new Promise((resolve, reject) => {
+    execFile(
+      "curl",
+      ["-fsSL", "--connect-timeout", "15", "--max-time", "60", "--retry", "2", "-o", dest, url],
+      { timeout: 65000, windowsHide: true },
+      (err) => {
+        if (!err && fs.existsSync(dest) && fs.statSync(dest).size > 1000) {
+          return resolve();
+        }
+        httpDownload().then(resolve, reject);
+      }
+    );
   });
 }
 

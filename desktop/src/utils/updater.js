@@ -101,6 +101,7 @@ function buildStoreZip(entries) {
 }
 
 export async function fetchRemotePackageJson() {
+  let pkg = null;
   try {
     const apiRes = await fetch(
       `https://api.github.com/repos/amamaloy2010-lab/123/contents/desktop/package.json?ref=main&_=${Date.now()}`,
@@ -110,26 +111,47 @@ export async function fetchRemotePackageJson() {
       }
     );
     if (apiRes.ok) {
-      return await apiRes.json();
+      pkg = await apiRes.json();
     }
   } catch {
     // fallback below
   }
-  const res = await fetch(
-    `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`,
-    { cache: "no-store" }
-  );
-  if (!res.ok) {
+  if (!pkg) {
+    try {
+      const res = await fetch(
+        `https://raw.githubusercontent.com/amamaloy2010-lab/123/main/desktop/package.json?t=${Date.now()}`,
+        { cache: "no-store" }
+      );
+      if (res.ok) pkg = await res.json();
+    } catch {
+      // fallback to Render health below
+    }
+  }
+  // Если GitHub API упёрся в лимит 60 req/h, а raw CDN ещё кэширует старую версию — сверяемся с Render /health
+  try {
+    const rHealth = await fetch(`https://funpay-target-api.onrender.com/health?_=${Date.now()}`, {
+      cache: "no-store",
+    });
+    if (rHealth.ok) {
+      const hd = await rHealth.json();
+      if (hd?.version && (!pkg?.version || isNewerVersion(hd.version, pkg.version))) {
+        pkg = { ...(pkg || {}), version: hd.version };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (!pkg) {
     throw new Error("Не удалось проверить версию на GitHub");
   }
-  return await res.json();
+  return pkg;
 }
 
 async function waitForWorkerBack(url, targetVersion, client, onStatus, forceUpdate = false) {
   let sawRestarting = false;
   let lastVersion = "";
   await new Promise((r) => setTimeout(r, 1500));
-  for (let i = 0; i < 45; i += 1) {
+  for (let i = 0; i < 80; i += 1) {
     try {
       const stRes = await client.get("/api/system/update-status", { timeout: 5000 }).catch(() => null);
       const st = stRes?.data;

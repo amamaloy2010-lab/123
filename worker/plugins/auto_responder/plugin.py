@@ -32,11 +32,13 @@ STATE_PATH = DATA_DIR / "state.json"
 LOGS_PATH = DATA_DIR / "logs.json"
 SEED_CONFIG_PATH = SEED_DIR / "config.json"
 
+OLD_GREETING_TEMPLATE = (
+    "Здравствуйте, {buyer_name}! 👋\n"
+    "Спасибо за обращение. Опишите, пожалуйста, ваш вопрос — отвечу в ближайшее время."
+)
+
 DEFAULT_TEMPLATES = {
-    "greeting": (
-        "Здравствуйте, {buyer_name}! 👋\n"
-        "Спасибо за обращение. Опишите, пожалуйста, ваш вопрос — отвечу в ближайшее время."
-    ),
+    "greeting": "Здравствуйте, {buyer_name}! 👋",
     "review_1": "Спасибо за отзыв! Нам жаль, что не всё прошло гладко. Напишите, что случилось — обязательно поможем.",
     "review_2": "Спасибо за отзыв! Подскажите, что можно улучшить — постараемся стать лучше.",
     "review_3": "Спасибо за отзыв! Рады, что в целом всё прошло хорошо.",
@@ -80,7 +82,7 @@ DEFAULT_CONFIG = {
         "5": DEFAULT_TEMPLATES["review_5"],
     },
     # --- Общее ---
-    "templates_version": 2,
+    "templates_version": 3,
     "legacy_migrated": False,
 }
 
@@ -144,6 +146,11 @@ class AutoResponderPlugin(BasePlugin):
             cfg["keyword_rules"] = []
         if not isinstance(cfg.get("command_rules"), list):
             cfg["command_rules"] = []
+        # Обновляем старый дефолт приветствия (без навязчивой строки «Спасибо за обращение...»), если пользователь не менял его вручную
+        if int(cfg.get("templates_version") or 1) < 3:
+            if str(cfg.get("greeting_template") or "").strip() == OLD_GREETING_TEMPLATE:
+                cfg["greeting_template"] = DEFAULT_TEMPLATES["greeting"]
+            cfg["templates_version"] = 3
         self.config = cfg
         logs = self._read_json(LOGS_PATH, [])
         self.logs = logs if isinstance(logs, list) else []
@@ -400,6 +407,8 @@ class AutoResponderPlugin(BasePlugin):
             await self._handle_review(data)
 
     async def _handle_message(self, data: dict[str, Any]) -> None:
+        if data.get("is_my_purchase_chat"):
+            return
         ch = data.get("chat") or {}
         cid = int(ch.get("chat_id") or 0)
         text = str(ch.get("last_message") or "").strip()
@@ -548,6 +557,8 @@ class AutoResponderPlugin(BasePlugin):
         if not self.config.get("reviews_enabled"):
             return
         rev = data.get("review") or data.get("chat") or {}
+        if rev.get("is_buyer_order"):
+            return
         cid = int(rev.get("chat_id") or data.get("chat_id") or 0)
         try:
             rating = int(rev.get("rating") or 0)
@@ -555,6 +566,9 @@ class AutoResponderPlugin(BasePlugin):
             rating = 0
         review_text = str(rev.get("text") or rev.get("last_message") or "").strip()
         buyer = str(rev.get("buyer_name") or rev.get("name") or "покупатель")
+        my_uname = str((data.get("account") or {}).get("username") or self._account_auth.get("username") or "").strip().lower()
+        if my_uname and buyer.strip().lower() == my_uname:
+            return
         order_id = str(rev.get("order_id") or "")
 
         if not (1 <= rating <= 5):
