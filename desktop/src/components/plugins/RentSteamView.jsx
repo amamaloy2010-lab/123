@@ -206,6 +206,7 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
 
   // Группы
   const [grpModal, setGrpModal] = useState(null);
+  const [linkAccModal, setLinkAccModal] = useState(null);
   const [lotSearch, setLotSearch] = useState("");
   const [accPickSearch, setAccPickSearch] = useState("");
 
@@ -1070,25 +1071,40 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAccModal({
-                          group_id: g.id,
-                          label: "",
-                          login: "",
-                          password: "",
-                          shared_secret: "",
-                          identity_secret: "",
-                          steam_id: "",
-                          mafile_json: "",
-                          status: "free",
-                        })
-                      }
-                      className="w-full py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-[#22C55E] hover:border-[#22C55E]/50"
-                    >
-                      + Добавить Steam-аккаунт в эту группу
-                    </button>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLinkAccModal({
+                            group: g,
+                            account_ids: accounts.filter((a) => a.group_id === g.id).map((a) => a.id),
+                            search: "",
+                          })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-[#18181B] border border-cyan-500/40 text-[11px] text-cyan-300 hover:border-cyan-400"
+                      >
+                        🔗 Привязать аккаунты
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAccModal({
+                            group_id: g.id,
+                            label: "",
+                            login: "",
+                            password: "",
+                            shared_secret: "",
+                            identity_secret: "",
+                            steam_id: "",
+                            mafile_json: "",
+                            status: "free",
+                          })
+                        }
+                        className="py-1.5 px-2 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-[#22C55E] hover:border-[#22C55E]/50"
+                      >
+                        + Новый аккаунт
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -2048,6 +2064,97 @@ export default function RentSteamView({ onBack, onPluginToggled } = {}) {
       </div>
 
       {loading && !state ? <div className="p-8 text-xs text-zinc-400">Загрузка RentSteam...</div> : renderTab()}
+
+      {/* Быстрая привязка подключённых Steam-аккаунтов к подгруппе */}
+      {linkAccModal && (
+        <Modal onClose={() => setLinkAccModal(null)} maxWidth="max-w-lg">
+          <div className="flex items-center justify-between">
+            <div className="text-sm font-bold text-white">
+              🔗 Привязать Steam-аккаунты к «{linkAccModal.group.name}»
+            </div>
+            <button type="button" onClick={() => setLinkAccModal(null)} className="text-zinc-400 hover:text-white">✕</button>
+          </div>
+          <p className="text-[11px] text-zinc-400">
+            Отметьте уже подключённые Steam-аккаунты, которые должны выдаваться в этой подгруппе.
+          </p>
+          <input
+            value={linkAccModal.search}
+            onChange={(e) => setLinkAccModal({ ...linkAccModal, search: e.target.value })}
+            placeholder="Поиск по логину или метке..."
+            className={inputCls}
+          />
+          <div className="max-h-64 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+            {accounts.length === 0 ? (
+              <div className="text-xs text-zinc-500 py-4 text-center">
+                Сначала добавьте хотя бы один Steam-аккаунт во вкладке «🎮 Аккаунты»
+              </div>
+            ) : (
+              accounts
+                .filter(
+                  (a) =>
+                    !linkAccModal.search.trim() ||
+                    `${a.login} ${a.label || ""}`.toLowerCase().includes(linkAccModal.search.toLowerCase())
+                )
+                .map((a) => {
+                  const checked = (linkAccModal.account_ids || []).includes(a.id);
+                  const otherGrp = a.group_id && a.group_id !== linkAccModal.group.id ? groupMap[a.group_id]?.name : null;
+                  return (
+                    <label
+                      key={a.id}
+                      className="flex items-center gap-2.5 text-xs text-zinc-200 py-1.5 px-2 rounded-lg hover:bg-[#18181B] cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={a.status === "rented" && a.group_id !== linkAccModal.group.id}
+                        onChange={(e) => {
+                          const prev = linkAccModal.account_ids || [];
+                          const next = e.target.checked
+                            ? [...new Set([...prev, a.id])]
+                            : prev.filter((id) => id !== a.id);
+                          setLinkAccModal({ ...linkAccModal, account_ids: next });
+                        }}
+                      />
+                      <span className="flex-1 truncate font-medium">
+                        {a.login}
+                        {a.label && a.label !== a.login ? ` (${a.label})` : ""}
+                      </span>
+                      <span className="text-[10px] text-zinc-500 shrink-0">
+                        {otherGrp ? `сейчас в «${otherGrp}»` : a.group_id === linkAccModal.group.id ? "привязан" : "без группы"}
+                      </span>
+                    </label>
+                  );
+                })
+            )}
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <button type="button" onClick={() => setLinkAccModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">
+              Отмена
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const next = await updateRentSteamGroup(linkAccModal.group.id, {
+                    account_ids: linkAccModal.account_ids,
+                  });
+                  applyNewState(next, `Аккаунты подгруппы «${linkAccModal.group.name}» обновлены`);
+                  setLinkAccModal(null);
+                } catch (e) {
+                  setNotice(formatWorkerError(e, "Не удалось привязать аккаунты"));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold"
+            >
+              Сохранить ({(linkAccModal.account_ids || []).length})
+            </button>
+          </div>
+        </Modal>
+      )}
 
       {/* Модал группы лотов */}
       {grpModal && (
