@@ -4,6 +4,7 @@ import {
   addRentSteamBlacklist,
   applyRentSteamPendingExtension,
   bulkImportRentSteamAccounts,
+  changeRentSteamPassword,
   clearRentSteamRentals,
   createRentSteamAccount,
   createRentSteamGroup,
@@ -227,6 +228,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
   const [rentalSearch, setRentalSearch] = useState("");
   const [rentalFilter, setRentalFilter] = useState("all"); // all | waiting | active | history
   const [selectedRentalId, setSelectedRentalId] = useState("");
+  const [timeBoxOpen, setTimeBoxOpen] = useState(false);
+  const [timeVal, setTimeVal] = useState("3");
+  const [timeUnit, setTimeUnit] = useState("h"); // h | m
+  const [timeNotify, setTimeNotify] = useState(true);
   const [editModal, setEditModal] = useState(null); // {rental, remaining_minutes, add_minutes, max_codes, buyer, chat_id, account_id, custom_msg, notify_chat}
   const [fulfillPickMap, setFulfillPickMap] = useState({});
   const [manualModal, setManualModal] = useState(false);
@@ -365,8 +370,12 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
         shared_secret: parsed.shared_secret || prev.shared_secret || "",
         identity_secret: parsed.identity_secret || prev.identity_secret || "",
         steam_id: parsed.steam_id || prev.steam_id || "",
+        device_id: parsed.device_id || prev.device_id || "",
       }));
-      setNotice(`Файл .maFile распознан (${parsed.login || "shared_secret загружен"})`);
+      setNotice(
+        `Файл .maFile распознан (${parsed.login || "shared_secret загружен"}` +
+          (parsed.identity_secret ? ", автосмена пароля доступна)" : ", ⚠️ без identity_secret)")
+      );
     } catch (err) {
       setNotice(formatWorkerError(err, "Не удалось прочитать .maFile"));
     }
@@ -962,20 +971,14 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                try {
-                                  const next = await extendRentSteamRental(r.id, 60, true);
-                                  applyNewState(next, `Аренда ${r.login} продлена на +60 мин.`);
-                                } catch (e) {
-                                  setNotice(formatWorkerError(e, "Ошибка продления"));
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-[#22C55E] hover:border-[#22C55E]"
+                              onClick={() => setTimeBoxOpen((v) => !v)}
+                              className={`px-3 py-1.5 rounded-lg border text-xs transition ${
+                                timeBoxOpen
+                                  ? "bg-[#22C55E] border-[#22C55E] text-black font-semibold"
+                                  : "bg-[#18181B] border-[#22C55E]/40 text-[#22C55E] hover:border-[#22C55E]"
+                              }`}
                             >
-                              ⏳ +1ч
+                              ⏱ Изменить время
                             </button>
                             <button
                               type="button"
@@ -1088,6 +1091,155 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                           </button>
                         )}
                       </div>
+
+                      {timeBoxOpen && !isWait && (
+                        <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-white">⏱ Управление временем аренды ({r.login})</span>
+                            <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={timeNotify}
+                                onChange={(e) => setTimeNotify(e.target.checked)}
+                              />
+                              Уведомить в чат
+                            </label>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="text-[11px] text-zinc-400">Добавить или уменьшить к текущему остатку:</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {[
+                                { label: "-1ч", delta: -60 },
+                                { label: "-30м", delta: -30 },
+                                { label: "-15м", delta: -15 },
+                                { label: "+15м", delta: 15 },
+                                { label: "+30м", delta: 30 },
+                                { label: "+1ч", delta: 60 },
+                                { label: "+2ч", delta: 120 },
+                                { label: "+3ч", delta: 180 },
+                              ].map((b) => (
+                                <button
+                                  key={b.label}
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      const next = await editRentSteamRental(r.id, {
+                                        add_minutes: b.delta,
+                                        notify_chat: timeNotify,
+                                      });
+                                      applyNewState(
+                                        next,
+                                        `Время для ${r.login} изменено (${b.label})${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`
+                                      );
+                                    } catch (e) {
+                                      setNotice(formatWorkerError(e, "Не удалось изменить время"));
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                  className={`px-2.5 py-1 rounded-lg border text-[11px] transition ${
+                                    b.delta < 0
+                                      ? "bg-rose-500/10 border-rose-500/30 text-rose-300 hover:border-rose-400"
+                                      : "bg-[#121C15] border-[#22C55E]/30 text-[#22C55E] hover:border-[#22C55E]"
+                                  }`}
+                                >
+                                  {b.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5 pt-1 border-t border-[#1A1A20]">
+                            <div className="text-[11px] text-zinc-400">
+                              Или установить точный остаток заново (например, ровно 3 часа с этого момента):
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {[
+                                { label: "30м", mins: 30 },
+                                { label: "1ч", mins: 60 },
+                                { label: "2ч", mins: 120 },
+                                { label: "3ч", mins: 180 },
+                                { label: "5ч", mins: 300 },
+                                { label: "12ч", mins: 720 },
+                                { label: "24ч", mins: 1440 },
+                              ].map((p) => (
+                                <button
+                                  key={p.label}
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      const next = await editRentSteamRental(r.id, {
+                                        remaining_minutes: p.mins,
+                                        notify_chat: timeNotify,
+                                      });
+                                      applyNewState(
+                                        next,
+                                        `Установлено ровно ${p.label} для ${r.login}${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`
+                                      );
+                                    } catch (e) {
+                                      setNotice(formatWorkerError(e, "Не удалось установить время"));
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-200 hover:border-cyan-400/60"
+                                >
+                                  {p.label}
+                                </button>
+                              ))}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <input
+                                type="number"
+                                min={1}
+                                value={timeVal}
+                                onChange={(e) => setTimeVal(e.target.value)}
+                                className="w-24 bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]"
+                              />
+                              <select
+                                value={timeUnit}
+                                onChange={(e) => setTimeUnit(e.target.value)}
+                                className="bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white [color-scheme:dark]"
+                              >
+                                <option value="h">часов</option>
+                                <option value="m">минут</option>
+                              </select>
+                              <button
+                                type="button"
+                                disabled={busy || !(Number(timeVal) > 0)}
+                                onClick={async () => {
+                                  const rawNum = Math.max(1, Number(timeVal) || 1);
+                                  const mins = timeUnit === "h" ? Math.round(rawNum * 60) : Math.round(rawNum);
+                                  setBusy(true);
+                                  try {
+                                    const next = await editRentSteamRental(r.id, {
+                                      remaining_minutes: mins,
+                                      notify_chat: timeNotify,
+                                    });
+                                    applyNewState(
+                                      next,
+                                      `Установлено ровно ${rawNum}${timeUnit === "h" ? "ч" : "м"} для ${r.login}${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`
+                                    );
+                                    setTimeBoxOpen(false);
+                                  } catch (e) {
+                                    setNotice(formatWorkerError(e, "Не удалось установить время"));
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="px-3.5 py-1.5 rounded-lg bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-40"
+                              >
+                                Применить
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
@@ -1442,6 +1594,19 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                           <span className={`px-2 py-0.5 rounded-full text-[10px] border shrink-0 ${stBadge}`}>
                             {stText}
                           </span>
+                          {acc.password_changing && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] border bg-cyan-500/15 text-cyan-300 border-cyan-500/30 animate-pulse">
+                              🔐 Меняется пароль в Steam...
+                            </span>
+                          )}
+                          {!acc.has_mafile_secrets && acc.shared_secret && (
+                            <span
+                              title="Добавьте identity_secret из .maFile, чтобы бот автоматически менял пароль на Steam после аренды"
+                              className="px-2 py-0.5 rounded-full text-[10px] border bg-amber-500/10 text-amber-300 border-amber-500/30"
+                            >
+                              Нет identity_secret
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-zinc-400 mt-0.5">
                           Логин: <code className="text-zinc-200">{acc.login}</code> • Группа:{" "}
@@ -1449,6 +1614,11 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                             {grp ? grp.name : "Не привязан"}
                           </span>
                         </div>
+                        {acc.last_password_error && (
+                          <div className="mt-1.5 text-[10px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2 py-1 leading-snug">
+                            ⚠️ Автосмена пароля: {acc.last_password_error}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right shrink-0 w-28">
                         {acc.guard_code ? (
@@ -1505,10 +1675,42 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                         {acc.status === "check_needed" && (
                           <button
                             type="button"
-                            onClick={() => setReleaseModal({ account: acc, newPassword: "", generatePassword: false })}
+                            onClick={() =>
+                              setReleaseModal({
+                                account: acc,
+                                newPassword: "",
+                                generatePassword: Boolean(acc.has_mafile_secrets),
+                                changeOnSteam: Boolean(acc.has_mafile_secrets),
+                              })
+                            }
                             className="px-2.5 py-1 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/40 text-[11px] font-medium text-[#22C55E] hover:bg-[#22C55E]/25"
                           >
                             🔓 Вернуть в продажу
+                          </button>
+                        )}
+                        {acc.status !== "rented" && acc.has_mafile_secrets && (
+                          <button
+                            type="button"
+                            disabled={busy || acc.password_changing}
+                            title="Автоматически войти в Steam по .maFile, подтвердить и сменить пароль на новый"
+                            onClick={async () => {
+                              setBusy(true);
+                              setNotice(`Меняем пароль Steam для ${acc.login}...`);
+                              try {
+                                const next = await changeRentSteamPassword(acc.id, {
+                                  generate_password: true,
+                                  return_to_sale: acc.status === "check_needed" ? true : null,
+                                });
+                                applyNewState(next, `🔐 Пароль Steam для ${acc.login} обновлён!`);
+                              } catch (e) {
+                                setNotice(formatWorkerError(e, "Не удалось сменить пароль Steam"));
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-cyan-500/10 border border-cyan-500/35 text-[11px] text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-40"
+                          >
+                            🔐 Сменить пароль
                           </button>
                         )}
                         {(acc.status === "free" || acc.status === "disabled") && (
@@ -1736,8 +1938,48 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
               </div>
             </div>
 
-            {/* Правый столбец: Steam Guard + Продление 2+ акк + ЧС */}
+            {/* Правый столбец: Безопасность (Автосмена пароля) + Steam Guard + Продление 2+ акк + ЧС */}
             <div className="space-y-4">
+              <div className={`${cardCls} space-y-3`}>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">🔐 Автосмена пароля Steam после аренды</h3>
+                    <p className="text-[11px] text-zinc-400">
+                      По завершении аренды бот сам входит в Steam по <code className="text-cyan-300">.maFile</code>, подтверждает смену пароля и задаёт новый, чтобы старый покупатель потерял доступ.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={cfg.auto_change_password !== false}
+                    onChange={(v) => saveConfig({ ...cfg, auto_change_password: v })}
+                  />
+                </div>
+                <div className={`bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 space-y-1.5 ${cfg.auto_change_password === false ? "opacity-50" : ""}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-zinc-400">Длина нового случайного пароля</span>
+                    <div className="flex items-center gap-1.5">
+                      {[14, 16, 20].map((len) => (
+                        <button
+                          key={len}
+                          type="button"
+                          disabled={cfg.auto_change_password === false}
+                          onClick={() => setCfgField("auto_password_length", len)}
+                          className={`px-2 py-0.5 rounded-lg border text-[10px] transition ${
+                            Number(cfg.auto_password_length || 16) === len
+                              ? "bg-[#22C55E]/15 border-[#22C55E]/50 text-[#22C55E]"
+                              : "bg-[#18181B] border-[#27272A] text-zinc-300"
+                          }`}
+                        >
+                          {len} симв.
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="text-[10px] text-zinc-500">
+                    Если в <code className="text-zinc-300">.maFile</code> нет <code className="text-zinc-300">identity_secret</code> или Steam отклонил запрос — аккаунт переводится в <span className="text-amber-300">«Нужна проверка»</span>, старый пароль повторно не выдаётся.
+                  </div>
+                </div>
+              </div>
+
               <div className={`${cardCls} space-y-3`}>
                 <h3 className="text-sm font-semibold text-white">⚙ Steam Guard и продление</h3>
 
@@ -2636,9 +2878,24 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 <input value={accModal.password} onChange={(e) => setAccModal({ ...accModal, password: e.target.value })} className={`${inputCls} mt-1 font-mono`} />
               </label>
               <label className="text-[11px] text-zinc-400 sm:col-span-2">
-                shared_secret (base64 из maFile)
-                <input value={accModal.shared_secret} onChange={(e) => setAccModal({ ...accModal, shared_secret: e.target.value })} className={`${inputCls} mt-1 font-mono`} />
+                shared_secret (base64 из maFile — для !код)
+                <input value={accModal.shared_secret || ""} onChange={(e) => setAccModal({ ...accModal, shared_secret: e.target.value })} className={`${inputCls} mt-1 font-mono`} />
               </label>
+              <label className="text-[11px] text-zinc-400">
+                identity_secret (из maFile — для автосмены пароля)
+                <input value={accModal.identity_secret || ""} onChange={(e) => setAccModal({ ...accModal, identity_secret: e.target.value })} placeholder="Необязательно, берётся из .maFile" className={`${inputCls} mt-1 font-mono`} />
+              </label>
+              <label className="text-[11px] text-zinc-400">
+                SteamID64 (опционально)
+                <input value={accModal.steam_id || ""} onChange={(e) => setAccModal({ ...accModal, steam_id: e.target.value })} placeholder="76561198..." className={`${inputCls} mt-1 font-mono`} />
+              </label>
+              <div className="sm:col-span-2 text-[10px] px-2.5 py-1.5 rounded-lg bg-[#09090B] border border-[#1F1F24]">
+                {accModal.shared_secret && accModal.identity_secret ? (
+                  <span className="text-[#22C55E]">✓ Есть shared_secret и identity_secret — автоматическая смена пароля Steam доступна.</span>
+                ) : (
+                  <span className="text-amber-300">⚠ Для автоматической смены пароля в Steam загрузите полный .maFile (нужен identity_secret).</span>
+                )}
+              </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setAccModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
@@ -2758,16 +3015,30 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
         <Modal onClose={() => setReleaseModal(null)} maxWidth="max-w-md">
             <div className="text-sm font-bold text-white">🔓 Вернуть {releaseModal.account.login} в продажу</div>
             <p className="text-xs text-zinc-400">Укажите новый пароль после проверки доступа (или сгенерируйте случайный).</p>
+            {releaseModal.account.last_password_error && (
+              <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl px-3 py-2">
+                ⚠️ Последняя ошибка автосмены: {releaseModal.account.last_password_error}
+              </div>
+            )}
             <input
               value={releaseModal.newPassword}
               disabled={releaseModal.generatePassword}
               onChange={(e) => setReleaseModal({ ...releaseModal, newPassword: e.target.value })}
-              placeholder="Новый пароль (необязательно)"
+              placeholder={releaseModal.generatePassword ? "Будет сгенерирован случайный пароль" : "Новый пароль (необязательно)"}
               className={inputCls}
             />
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
               <input type="checkbox" checked={releaseModal.generatePassword} onChange={(e) => setReleaseModal({ ...releaseModal, generatePassword: e.target.checked })} />
-              Сгенерировать случайный пароль в базе
+              Сгенерировать случайный пароль
+            </label>
+            <label className={`flex items-center gap-2 text-xs cursor-pointer ${releaseModal.account.has_mafile_secrets ? "text-cyan-300" : "text-zinc-500 opacity-60"}`}>
+              <input
+                type="checkbox"
+                disabled={!releaseModal.account.has_mafile_secrets}
+                checked={Boolean(releaseModal.changeOnSteam)}
+                onChange={(e) => setReleaseModal({ ...releaseModal, changeOnSteam: e.target.checked })}
+              />
+              Сменить пароль реально на самом Steam (через .maFile)
             </label>
             <div className="flex justify-end gap-2 pt-1">
               <button type="button" onClick={() => setReleaseModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
@@ -2780,6 +3051,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     const next = await releaseRentSteamAccount(releaseModal.account.id, {
                       new_password: releaseModal.newPassword,
                       generate_password: releaseModal.generatePassword,
+                      change_on_steam: Boolean(releaseModal.changeOnSteam),
                     });
                     applyNewState(next, `Аккаунт ${releaseModal.account.login} снова в продаже`);
                     setReleaseModal(null);
@@ -2791,7 +3063,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 }}
                 className="px-4 py-2 rounded-xl bg-[#22C55E] text-[#09090B] text-xs font-semibold"
               >
-                Подтвердить и вернуть
+                {releaseModal.changeOnSteam ? "🔐 Сменить и вернуть" : "Подтвердить и вернуть"}
               </button>
             </div>
         </Modal>
@@ -2875,8 +3147,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
           </div>
 
           <div className="grid sm:grid-cols-2 gap-3">
-            <label className="text-[11px] text-zinc-400 sm:col-span-2">
-              Выставить оставшееся время (мин.)
+            <div className="text-[11px] text-zinc-400 sm:col-span-2 space-y-1.5">
+              <div>Выставить точное оставшееся время (мин., отсчёт обновится с этого момента)</div>
               <input
                 type="number"
                 min={1}
@@ -2885,9 +3157,44 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 onBlur={(e) => {
                   if (e.target.value === "") setEditModal({ ...editModal, remaining_minutes: 1 });
                 }}
-                className={`${inputCls} mt-1`}
+                className={inputCls}
               />
-            </label>
+              <div className="flex flex-wrap gap-1">
+                {[
+                  { label: "30м", m: 30 },
+                  { label: "1ч", m: 60 },
+                  { label: "2ч", m: 120 },
+                  { label: "3ч", m: 180 },
+                  { label: "5ч", m: 300 },
+                  { label: "12ч", m: 720 },
+                  { label: "24ч", m: 1440 },
+                ].map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => setEditModal({ ...editModal, remaining_minutes: p.m })}
+                    className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-200 hover:border-[#22C55E]"
+                  >
+                    ={p.label}
+                  </button>
+                ))}
+                {[-30, 30, 60].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() =>
+                      setEditModal((prev) => ({
+                        ...prev,
+                        remaining_minutes: Math.max(1, (Number(prev.remaining_minutes) || 0) + d),
+                      }))
+                    }
+                    className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-cyan-300"
+                  >
+                    {d > 0 ? `+${d}м` : `${d}м`}
+                  </button>
+                ))}
+              </div>
+            </div>
             <label className="text-[11px] text-zinc-400">
               Ник покупателя
               <input value={editModal.buyer} onChange={(e) => setEditModal({ ...editModal, buyer: e.target.value })} className={`${inputCls} mt-1`} />

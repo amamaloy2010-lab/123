@@ -119,6 +119,13 @@ class ParseMaFileReq(BaseModel):
 class ReleaseAccountReq(BaseModel):
     new_password: str = ""
     generate_password: bool = False
+    change_on_steam: bool = False
+
+
+class ChangeSteamPasswordReq(BaseModel):
+    new_password: str = ""
+    generate_password: bool = True
+    return_to_sale: bool | None = None
 
 
 class ManualRentalReq(BaseModel):
@@ -294,7 +301,31 @@ async def rentsteam_release_account(
     p = _get_plugin(request)
     pwd = generate_random_password() if req.generate_password else req.new_password
     try:
-        await p.release_account_to_sale(account_id, new_password=pwd)
+        await p.release_account_to_sale(
+            account_id,
+            new_password=pwd,
+            change_on_steam=bool(req.change_on_steam),
+        )
+        return p.get_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/accounts/{account_id}/change-password")
+async def rentsteam_change_steam_password(
+    account_id: str, req: ChangeSteamPasswordReq, request: Request
+) -> dict[str, Any]:
+    p = _get_plugin(request)
+    pwd = "" if req.generate_password else str(req.new_password or "").strip()
+    target_status = "free" if req.return_to_sale else None
+    try:
+        await p.change_account_password_steam(
+            account_id,
+            new_password=pwd,
+            target_status=target_status,
+            reason="Ручная смена в интерфейсе",
+            raise_on_error=True,
+        )
         return p.get_state()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

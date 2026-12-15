@@ -29,6 +29,11 @@ from typing import Any
 
 from app.core.plugin_base import BasePlugin
 from app.core.template_vars import build_template_context, render_template, send_chat_sequence
+from plugins.steam_rental.steam_changer import (
+    SteamPasswordChangeError,
+    change_steam_password,
+    generate_strong_steam_password,
+)
 
 STEAM_GUARD_ALPHABET = "23456789BCDFGHJKMNPQRTVWXY"
 
@@ -135,6 +140,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warn_minutes_list": [15, 10, 5],
     "warn_before_minutes": 15,
     "auto_return_to_sale": True,
+    "auto_change_password": True,
+    "auto_password_length": 16,
     "logic_v2": True,
     "guard_cooldown_sec": 180,
     "guard_cooldown_v2": True,
@@ -195,7 +202,7 @@ def parse_mafile_payload(raw: str | dict[str, Any]) -> dict[str, str]:
             raise ValueError("Пустой .maFile")
         if not text.startswith("{"):
             generate_steam_guard_code(text)
-            return {"login": "", "shared_secret": text, "identity_secret": "", "steam_id": ""}
+            return {"login": "", "shared_secret": text, "identity_secret": "", "steam_id": "", "device_id": ""}
         try:
             data = json.loads(text)
         except Exception as exc:
@@ -212,11 +219,13 @@ def parse_mafile_payload(raw: str | dict[str, Any]) -> dict[str, str]:
     identity = str(data.get("identity_secret") or "").strip()
     sess = data.get("Session") if isinstance(data.get("Session"), dict) else {}
     steam_id = str(data.get("steam_id") or data.get("steamid") or sess.get("SteamID") or "").strip()
+    device_id = str(data.get("device_id") or "").strip()
     return {
         "login": login,
         "shared_secret": shared,
         "identity_secret": identity,
         "steam_id": steam_id,
+        "device_id": device_id,
     }
 
 
@@ -238,9 +247,8 @@ def format_duration_ru(seconds: float) -> str:
     return " ".join(parts)
 
 
-def generate_random_password(length: int = 14) -> str:
-    alphabet = string.ascii_letters + string.digits + "!@#$%"
-    return "".join(secrets.choice(alphabet) for _ in range(max(10, length)))
+def generate_random_password(length: int = 16) -> str:
+    return generate_strong_steam_password(length)
 
 
 def parse_lot_description_tags(text: str) -> dict[str, Any]:
@@ -310,6 +318,8 @@ class SteamRentalPlugin(BasePlugin):
         self._guard_cooldowns: dict[str, float] = {}
         self._call_cooldowns: dict[str, float] = {}
         self._lock = asyncio.Lock()
+        self._pwd_locks: dict[str, asyncio.Lock] = {}
+        self._bg_tasks: set[asyncio.Task] = set()
         self._watcher_task: asyncio.Task | None = None
         self._seeded_paid_orders: set[str] = set()
         self._initial_sync_done: bool = False
@@ -409,6 +419,11 @@ class SteamRentalPlugin(BasePlugin):
 
         accounts = self._read_json(ACCOUNTS_PATH, [])
         self.accounts = accounts if isinstance(accounts, list) else []
+        for a in self.accounts:
+            if isinstance(a, dict) and a.get("password_changing"):
+                a["password_changing"] = False
+                if a.get("status") == "rented":
+                    a["status"] = "check_needed"
 
         rentals = self._read_json(RENTALS_PATH, [])
         self.rentals = rentals if isinstance(rentals, list) else []
@@ -592,6 +607,7 @@ class SteamRentalPlugin(BasePlugin):
                 "guard_code": code_preview,
                 "guard_ttl": code_ttl,
                 "guard_error": code_err,
+                "has_mafile_secrets": bool(str(a.get("shared_secret") or "").strip() and str(a.get("identity_secret") or "").strip()),
                 "active_buyer": active_rental.get("buyer") if active_rental else "",
                 "active_expires_at": active_rental.get("expires_at") if active_rental else 0,
             })
@@ -851,11 +867,15 @@ class SteamRentalPlugin(BasePlugin):
             "shared_secret": shared_secret,
             "identity_secret": str(payload.get("identity_secret") or parsed.get("identity_secret") or "").strip(),
             "steam_id": str(payload.get("steam_id") or parsed.get("steam_id") or "").strip(),
+            "device_id": str(payload.get("device_id") or parsed.get("device_id") or "").strip(),
             "status": str(payload.get("status") or "free") if str(payload.get("status") or "free") in ("free", "disabled") else "free",
             "current_rent_id": "",
             "last_buyer": "",
             "last_rent_at": 0,
             "total_rents": 0,
+            "last_password_change_at": 0,
+            "last_password_error": "",
+            "password_changing": False,
             "created_at": time.time(),
             "updated_at": time.time(),
         }
@@ -931,9 +951,11 @@ class SteamRentalPlugin(BasePlugin):
                 acc["identity_secret"] = parsed["identity_secret"]
             if parsed.get("steam_id"):
                 acc["steam_id"] = parsed["steam_id"]
+            if parsed.get("device_id"):
+                acc["device_id"] = parsed["device_id"]
             if parsed.get("login") and not payload.get("login"):
                 acc["login"] = parsed["login"]
-        for field in ("label", "login", "password", "group_id", "shared_secret", "identity_secret", "steam_id"):
+        for field in ("label", "login", "password", "group_id", "shared_secret", "identity_secret", "steam_id", "device_id"):
             if field in payload:
                 val = str(payload[field] or "").strip()
                 if field == "shared_secret" and val:
@@ -958,8 +980,21 @@ class SteamRentalPlugin(BasePlugin):
         self._persist_all()
         self._add_log(f"Удалён аккаунт {acc.get('login')}")
 
-    async def release_account_to_sale(self, account_id: str, new_password: str = "") -> dict[str, Any]:
-        """Подтверждает проверку доступа (с опциональной сменой пароля) и возвращает аккаунт в продажу."""
+    async def release_account_to_sale(
+        self,
+        account_id: str,
+        new_password: str = "",
+        change_on_steam: bool = False,
+    ) -> dict[str, Any]:
+        """Подтверждает проверку доступа (с опциональной сменой пароля в Steam) и возвращает аккаунт в продажу."""
+        if change_on_steam:
+            return await self.change_account_password_steam(
+                account_id,
+                new_password=new_password,
+                target_status="free",
+                reason="Ручной возврат в продажу",
+                raise_on_error=True,
+            )
         async with self._lock:
             acc = next((a for a in self.accounts if a.get("id") == account_id), None)
             if not acc:
@@ -968,6 +1003,8 @@ class SteamRentalPlugin(BasePlugin):
                 acc["password"] = new_password.strip()
             acc["status"] = "free"
             acc["current_rent_id"] = ""
+            acc["password_changing"] = False
+            acc["last_password_error"] = ""
             acc["updated_at"] = time.time()
             for r in self.rentals:
                 if r.get("account_id") == account_id and r.get("status") in ("active", "expired"):
@@ -978,6 +1015,120 @@ class SteamRentalPlugin(BasePlugin):
         if grp:
             await self._sync_group_lots_visibility(grp)
         return acc
+
+    def _spawn_bg_task(self, coro: Any) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def change_account_password_steam(
+        self,
+        account_id: str,
+        *,
+        new_password: str = "",
+        target_status: str | None = None,
+        reason: str = "Вручную",
+        raise_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Реально меняет пароль Steam-аккаунта через .maFile и сохраняет новый пароль в базу."""
+        pwd_lock = self._pwd_locks.setdefault(account_id, asyncio.Lock())
+        async with pwd_lock:
+            async with self._lock:
+                acc = next((a for a in self.accounts if a.get("id") == account_id), None)
+                if not acc:
+                    raise ValueError("Аккаунт не найден")
+                if acc.get("status") == "rented":
+                    raise ValueError("Нельзя менять пароль во время активной аренды — сначала завершите аренду")
+                prev_status = str(acc.get("status") or "free")
+                snap = {
+                    "login": str(acc.get("login") or "").strip(),
+                    "old_password": str(acc.get("password") or ""),
+                    "shared_secret": str(acc.get("shared_secret") or "").strip(),
+                    "identity_secret": str(acc.get("identity_secret") or "").strip(),
+                    "steam_id": str(acc.get("steam_id") or "").strip(),
+                    "device_id": str(acc.get("device_id") or "").strip(),
+                }
+                acc["password_changing"] = True
+                acc["last_password_error"] = ""
+                acc["updated_at"] = time.time()
+                self._persist_all()
+
+            pwd_len = max(12, min(28, int(self.config.get("auto_password_length") or 16)))
+            applied_pwd = ""
+            err_msg = ""
+            try:
+                applied_pwd = await change_steam_password(
+                    login=snap["login"],
+                    old_password=snap["old_password"],
+                    shared_secret=snap["shared_secret"],
+                    identity_secret=snap["identity_secret"],
+                    steam_id=snap["steam_id"],
+                    device_id=snap["device_id"],
+                    new_password=str(new_password or "").strip(),
+                    password_length=pwd_len,
+                )
+            except (SteamPasswordChangeError, Exception) as exc:
+                err_msg = str(exc) or exc.__class__.__name__
+
+            grp = None
+            async with self._lock:
+                acc = next((a for a in self.accounts if a.get("id") == account_id), None)
+                if not acc:
+                    raise ValueError("Аккаунт был удалён во время смены пароля")
+                acc["password_changing"] = False
+                acc["updated_at"] = time.time()
+                grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                if err_msg:
+                    acc["last_password_error"] = err_msg
+                    # Безопасность: не возвращаем старый пароль в продажу при автосмене после аренды
+                    acc["status"] = "check_needed" if target_status is not None else prev_status
+                    self._persist_all()
+                    self._add_log(
+                        f"Ошибка смены пароля Steam ({snap['login']}, {reason}): {err_msg}",
+                        "ERROR",
+                    )
+                else:
+                    acc["password"] = applied_pwd
+                    acc["last_password_change_at"] = time.time()
+                    acc["last_password_error"] = ""
+                    if target_status is not None:
+                        acc["status"] = target_status
+                        acc["current_rent_id"] = ""
+                        if target_status == "free":
+                            for r in self.rentals:
+                                if r.get("account_id") == account_id and r.get("status") in ("active", "expired"):
+                                    r["status"] = "finished"
+                    self._persist_all()
+                    self._add_log(
+                        f"🔐 Пароль Steam для {snap['login']} автоматически обновлён ({reason})"
+                        + (" — аккаунт возвращён в продажу" if acc.get("status") == "free" else "")
+                    )
+
+            if grp:
+                await self._sync_group_lots_visibility(grp)
+            if err_msg:
+                if not raise_on_error:
+                    await self._notify_tg(
+                        f"⚠️ RentSteam: не удалось автоматически сменить пароль Steam у аккаунта {snap['login']} ({reason}).\n"
+                        f"Причина: {err_msg}\n"
+                        "Аккаунт переведён в «Нужна проверка», чтобы предыдущий покупатель не сохранил доступ."
+                    )
+                else:
+                    raise ValueError(err_msg)
+            return acc
+
+    def _prepare_account_end_of_rental(self, acc: dict[str, Any], now: float) -> bool:
+        """Готовит аккаунт после конца аренды. Возвращает True, если нужна смена пароля в Steam."""
+        acc["current_rent_id"] = ""
+        acc["updated_at"] = now
+        if self.config.get("auto_change_password", True):
+            # Блокируем повторную выдачу старого пароля на время смены
+            acc["status"] = "check_needed"
+            acc["password_changing"] = True
+            return True
+        acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+        return False
 
     # --- Blacklist CRUD ---
     def add_blacklist_entry(self, buyer: str, chat_id: str = "", reason: str = "") -> dict[str, Any]:
@@ -1756,6 +1907,8 @@ class SteamRentalPlugin(BasePlugin):
         if not oid:
             return
         changed_groups: list[dict[str, Any]] = []
+        to_rotate: list[str] = []
+        now = time.time()
         async with self._lock:
             for r in self.rentals:
                 if r.get("order_id") == oid and r.get("status") == "active":
@@ -1763,14 +1916,24 @@ class SteamRentalPlugin(BasePlugin):
                     r["paused"] = False
                     acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
                     if acc:
-                        acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
-                        acc["current_rent_id"] = ""
-                        acc["updated_at"] = time.time()
-                        grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
-                        if grp:
-                            changed_groups.append(grp)
+                        if self._prepare_account_end_of_rental(acc, now):
+                            to_rotate.append(str(acc["id"]))
+                        else:
+                            grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                            if grp:
+                                changed_groups.append(grp)
                     self._add_log(f"Возврат по заказу #{oid} — аренда {r.get('login')} остановлена", "WARN")
             self._persist_all()
+        target_st = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+        for aid in to_rotate:
+            self._spawn_bg_task(
+                self.change_account_password_steam(
+                    aid,
+                    target_status=target_st,
+                    reason=f"Возврат заказа #{oid}",
+                    raise_on_error=False,
+                )
+            )
         for grp in changed_groups:
             await self._sync_group_lots_visibility(grp)
 
@@ -1792,7 +1955,7 @@ class SteamRentalPlugin(BasePlugin):
             self._persist_all()
         if notify_chat and r.get("chat_id"):
             exp_str = datetime.fromtimestamp(float(r["expires_at"])).strftime("%d.%m %H:%M")
-            rem_str = format_duration_ru(float(r["expires_at"]) - time.time())
+            rem_str = format_duration_ru(max(0.0, float(r["expires_at"]) - time.time() + 10))
             msg = self._render_tpl(
                 "extended",
                 buyer=r.get("buyer"),
@@ -1810,18 +1973,20 @@ class SteamRentalPlugin(BasePlugin):
 
     async def finish_rental(self, rental_id: str, notify_chat: bool = True) -> dict[str, Any]:
         grp = None
+        acc_to_rotate = ""
+        now = time.time()
         async with self._lock:
             r = next((x for x in self.rentals if x.get("id") == rental_id), None)
             if not r:
                 raise ValueError("Аренда не найдена")
             r["status"] = "expired"
-            r["expires_at"] = min(float(r.get("expires_at") or time.time()), time.time())
+            r["expires_at"] = min(float(r.get("expires_at") or now), now)
             acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
             if acc:
-                acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
-                acc["current_rent_id"] = ""
-                acc["updated_at"] = time.time()
-                grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                if self._prepare_account_end_of_rental(acc, now):
+                    acc_to_rotate = str(acc["id"])
+                else:
+                    grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
             self._persist_all()
         if notify_chat and r.get("chat_id"):
             msg = self._render_tpl(
@@ -1834,7 +1999,15 @@ class SteamRentalPlugin(BasePlugin):
             )
             await self._send_fp_chat(r["chat_id"], msg)
         self._add_log(f"Аренда {r.get('login')} завершена досрочно")
-        if grp:
+        if acc_to_rotate:
+            target_st = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+            await self.change_account_password_steam(
+                acc_to_rotate,
+                target_status=target_st,
+                reason="Досрочное завершение",
+                raise_on_error=False,
+            )
+        elif grp:
             await self._sync_group_lots_visibility(grp)
         return r
 
@@ -2110,13 +2283,20 @@ class SteamRentalPlugin(BasePlugin):
             if remaining_minutes is not None:
                 mins = max(1, int(remaining_minutes))
                 r["expires_at"] = now + mins * 60
+                r["started_at"] = now
                 if r.get("paused"):
                     r["paused_remaining_sec"] = float(mins * 60)
-                if r.get("status") in ("expired", "waiting"):
+                if r.get("status") in ("expired", "finished", "waiting", "cancelled"):
                     r["status"] = "active"
+                cur_acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+                if cur_acc and cur_acc.get("status") != "rented":
+                    cur_acc["status"] = "rented"
+                    cur_acc["current_rent_id"] = r["id"]
+                    cur_acc["updated_at"] = now
                 self._reset_warn_stages(r, now)
             elif add_minutes is not None and int(add_minutes) != 0:
-                delta = int(add_minutes) * 60
+                delta_min = int(add_minutes)
+                delta = delta_min * 60
                 if r.get("paused"):
                     cur_rem = max(60.0, float(r.get("paused_remaining_sec") or 60) + delta)
                     r["paused_remaining_sec"] = cur_rem
@@ -2124,6 +2304,13 @@ class SteamRentalPlugin(BasePlugin):
                 else:
                     base = max(now, float(r.get("expires_at") or now))
                     r["expires_at"] = max(now + 60, base + delta)
+                if delta_min > 0 and r.get("status") in ("expired", "finished", "waiting", "cancelled"):
+                    r["status"] = "active"
+                    cur_acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+                    if cur_acc and cur_acc.get("status") != "rented":
+                        cur_acc["status"] = "rented"
+                        cur_acc["current_rent_id"] = r["id"]
+                        cur_acc["updated_at"] = now
                 self._reset_warn_stages(r, now)
 
             if account_id is not None and str(account_id).strip() and str(account_id).strip() != r.get("account_id"):
@@ -2161,11 +2348,28 @@ class SteamRentalPlugin(BasePlugin):
         elif notify_chat and r.get("chat_id") and (remaining_minutes is not None or (add_minutes is not None and int(add_minutes) != 0)):
             exp_ts = float(r.get("expires_at") or time.time())
             exp_str = datetime.fromtimestamp(exp_ts).strftime("%d.%m %H:%M")
-            rem_str = format_duration_ru(max(0.0, exp_ts - time.time()))
-            await self._send_fp_chat(
-                r["chat_id"],
-                f"⏱ Продавец обновил срок аренды {r.get('login')} (заказ #{r.get('order_id')}): до {exp_str} (осталось {rem_str}).",
-            )
+            if remaining_minutes is not None:
+                rem_str = format_duration_ru(max(1, int(remaining_minutes)) * 60)
+                chat_note = (
+                    f"⏱ Продавец обновил срок аренды {r.get('login')} (заказ #{r.get('order_id')}): "
+                    f"установлено {rem_str} — до {exp_str}."
+                )
+            else:
+                delta_min = int(add_minutes or 0)
+                delta_str = format_duration_ru(abs(delta_min) * 60)
+                rem_sec = float(r["paused_remaining_sec"]) if r.get("paused") else max(0.0, exp_ts - time.time() + 10)
+                rem_str = format_duration_ru(rem_sec)
+                if delta_min > 0:
+                    chat_note = (
+                        f"⏳ Продавец добавил +{delta_str} к аренде {r.get('login')} (заказ #{r.get('order_id')}): "
+                        f"до {exp_str} (осталось {rem_str})."
+                    )
+                else:
+                    chat_note = (
+                        f"⏱ Продавец уменьшил срок аренды {r.get('login')} (заказ #{r.get('order_id')}) на -{delta_str}: "
+                        f"до {exp_str} (осталось {rem_str})."
+                    )
+            await self._send_fp_chat(r["chat_id"], chat_note)
         self._add_log(f"Вручную обновлена аренда {r.get('login')} (#{r.get('order_id')})")
         return r
 
@@ -2614,12 +2818,11 @@ class SteamRentalPlugin(BasePlugin):
                             r["status"] = "expired"
                             acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
                             grp = None
+                            needs_pwd_rotate = False
                             if acc:
-                                acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
-                                acc["current_rent_id"] = ""
-                                acc["updated_at"] = now
+                                needs_pwd_rotate = self._prepare_account_end_of_rental(acc, now)
                                 grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
-                            to_expire.append((dict(r), grp))
+                            to_expire.append((dict(r), grp, needs_pwd_rotate))
                             changed = True
                         elif warn_stages:
                             done_stages = r.get("warned_stages")
@@ -2653,7 +2856,7 @@ class SteamRentalPlugin(BasePlugin):
                         )
                         await self._send_fp_chat(r["chat_id"], msg)
 
-                for r, grp in to_expire:
+                for r, grp, needs_pwd_rotate in to_expire:
                     if r.get("chat_id"):
                         msg = self._render_tpl(
                             "expired",
@@ -2665,18 +2868,32 @@ class SteamRentalPlugin(BasePlugin):
                         )
                         await self._send_fp_chat(r["chat_id"], msg)
                     auto_ret = bool(self.config.get("auto_return_to_sale"))
-                    self._add_log(
-                        f"Аренда {r.get('login')} ({r.get('buyer')}) завершена — "
-                        + ("аккаунт возвращён в продажу" if auto_ret else "ожидает проверки доступа"),
-                        "INFO" if auto_ret else "WARN",
-                    )
-                    if not auto_ret:
-                        await self._notify_tg(
-                            f"🔓 RentSteam: аренда {r.get('login')} ({r.get('buyer')}) истекла.\n"
-                            "Проверьте доступ / смените пароль и верните аккаунт в продажу в интерфейсе."
+                    if needs_pwd_rotate and r.get("account_id"):
+                        self._add_log(
+                            f"Аренда {r.get('login')} ({r.get('buyer')}) завершена — запускаю смену пароля в Steam"
                         )
-                    if grp:
-                        await self._sync_group_lots_visibility(grp)
+                        target_st = "free" if auto_ret else "check_needed"
+                        self._spawn_bg_task(
+                            self.change_account_password_steam(
+                                str(r["account_id"]),
+                                target_status=target_st,
+                                reason="Истечение аренды",
+                                raise_on_error=False,
+                            )
+                        )
+                    else:
+                        self._add_log(
+                            f"Аренда {r.get('login')} ({r.get('buyer')}) завершена — "
+                            + ("аккаунт возвращён в продажу" if auto_ret else "ожидает проверки доступа"),
+                            "INFO" if auto_ret else "WARN",
+                        )
+                        if not auto_ret:
+                            await self._notify_tg(
+                                f"🔓 RentSteam: аренда {r.get('login')} ({r.get('buyer')}) истекла.\n"
+                                "Проверьте доступ / смените пароль и верните аккаунт в продажу в интерфейсе."
+                            )
+                        if grp:
+                            await self._sync_group_lots_visibility(grp)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

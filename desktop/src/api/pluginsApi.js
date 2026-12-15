@@ -215,7 +215,12 @@ export async function fetchRentSteamCode(accountId) {
 }
 
 export async function releaseRentSteamAccount(accountId, payload = {}) {
-  const { data } = await getClient().post(`/api/rentsteam/accounts/${encodeURIComponent(accountId)}/release`, payload);
+  const { data } = await getClient().post(`/api/rentsteam/accounts/${encodeURIComponent(accountId)}/release`, payload, { timeout: 60000 });
+  return data;
+}
+
+export async function changeRentSteamPassword(accountId, payload = {}) {
+  const { data } = await getClient().post(`/api/rentsteam/accounts/${encodeURIComponent(accountId)}/change-password`, payload, { timeout: 60000 });
   return data;
 }
 
@@ -235,7 +240,7 @@ export async function extendRentSteamRental(rentalId, addMinutes = 60, notifyCha
 export async function finishRentSteamRental(rentalId, notifyChat = true) {
   const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/finish`, {
     notify_chat: notifyChat,
-  });
+  }, { timeout: 60000 });
   return data;
 }
 
