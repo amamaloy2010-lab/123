@@ -1652,7 +1652,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
           <div className={`${cardCls} space-y-3`}>
             <h3 className="text-sm font-semibold text-white">Симулятор команд покупателя (без отправки в FunPay)</h3>
             <div className="grid sm:grid-cols-12 gap-2">
-              <input value={simText} onChange={(e) => setSimText(e.target.value)} placeholder="!код, !код 1, !время, !аккаунты, !бонус, !правила" className={`${inputCls} sm:col-span-5`} />
+              <input value={simText} onChange={(e) => setSimText(e.target.value)} placeholder="!код логин, !время, !аккаунты, !бонус, !правила" className={`${inputCls} sm:col-span-5`} />
               <input value={simBuyer} onChange={(e) => setSimBuyer(e.target.value)} placeholder="Ник покупателя" className={`${inputCls} sm:col-span-3`} />
               <input value={simChatId} onChange={(e) => setSimChatId(e.target.value)} placeholder="chat_id" className={`${inputCls} sm:col-span-2`} />
               <button
@@ -1875,8 +1875,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
             <h3 className="text-sm font-semibold text-white">💬 Команды покупателя и продление 2+ аккаунтов</h3>
             <ul className="space-y-1.5 text-zinc-400">
               <li>
-                • <code className="text-cyan-300">!код</code> / <code className="text-cyan-300">! код</code> /{" "}
-                <code className="text-cyan-300">!код 1</code> / <code className="text-cyan-300">!код логин</code> — выдать 2FA Steam Guard код без ограничения количества, но с кулдауном (по умолч. <b className="text-zinc-200">1 раз в 3 минуты</b> для каждого аккаунта отдельно). Пробел после <code className="text-white">!</code> допустим во всех командах.
+                • <code className="text-cyan-300">!код логин</code> / <code className="text-cyan-300">! код логин</code>{" "}
+                (при 1 аренде работает и просто <code className="text-cyan-300">!код</code>) — выдать 2FA Steam Guard код без ограничения количества, но с кулдауном (по умолч. <b className="text-zinc-200">1 раз в 3 минуты</b> для каждого аккаунта отдельно). Пробел после <code className="text-white">!</code> допустим во всех командах.
               </li>
               <li>
                 • <code className="text-cyan-300">!аккаунты</code> — показывает игры и наличие каждого аккаунта (🟢 свободен / 🔴 занят) без раскрытия логинов и паролей. Работает даже до покупки!

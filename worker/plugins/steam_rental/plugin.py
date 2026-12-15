@@ -50,21 +50,18 @@ DEFAULT_TEMPLATES: dict[str, str] = {
         "👤 Логин: {login}\n"
         "🔑 Пароль: {password}\n"
         "⏳ Аренда до: {expires_at} (осталось {remaining})\n\n"
-        "📌 Управление арендой в этом чате:\n"
-        "• !код — получить код Steam Guard (в любое время до конца срока)\n"
-        "• !время — сколько времени осталось\n"
-        "• !аккаунты — какие игры и аккаунты сейчас свободны\n"
-        "• !данные — логин и пароль вашей текущей аренды\n"
-        "• !правила — памятка по аккаунту\n\n"
-        "💡 1 заказ = 1 аккаунт (кол-во шт. умножает время). Чтобы взять 2+ аккаунта — оплачивайте лоты по отдельности."
+        "📌 Команды:\n"
+        "• !код {login} — получить код Steam Guard\n"
+        "• !время — остаток  • !данные — логин и пароль\n"
+        "• !правила — памятка  • !аккаунты — наличие"
         "{review_bonus_block}"
         "{group_notes_block}"
     ),
     "extended": (
-        "⏳ Аренда аккаунта {login} продлена по заказу #{order_id}!\n"
+        "⏳ Аренда {login} продлена (заказ #{order_id})!\n"
         "➕ Добавлено: {added_time}\n"
-        "🕒 Новый срок окончания: {expires_at} (осталось {remaining})\n\n"
-        "Запросить код Steam Guard: !код"
+        "🕒 До: {expires_at} (осталось {remaining})\n\n"
+        "🔐 Код Steam Guard: !код {login}"
     ),
     "multi_extend_prompt": (
         "⏳ Заказ #{order_id} оплачен (+{added_time} продления в «{group_name}»).\n\n"
@@ -78,25 +75,23 @@ DEFAULT_TEMPLATES: dict[str, str] = {
         "⏱ Действует ~{code_ttl} сек. • До конца аренды: {remaining}"
     ),
     "multi_guard_prompt": (
-        "📋 У вас сейчас несколько активных аккаунтов ({active_count}):\n"
+        "📋 Ваши активные аккаунты ({active_count}):\n"
         "{accounts_numbered}\n\n"
-        "Чтобы получить код, укажите номер или логин:\n"
-        "например: !код 1  или  !код {example_login}"
+        "Напишите: !код <логин> (напр.: !код {example_login})"
     ),
     "status_info": (
         "📊 Ваши активные аренды ({active_count}):\n"
         "{accounts_numbered}\n\n"
-        "Для кода входа напишите !код (или !код <номер>)"
+        "Код входа: !код <логин>"
     ),
     "catalog_info": (
-        "🎮 Наличие аккаунтов по играм:\n\n"
-        "{games_availability}\n\n"
-        "💡 Чтобы арендовать 2+ аккаунта (например, два по 2 часа), покупайте лоты по отдельности."
+        "🎮 Наличие аккаунтов:\n\n"
+        "{games_availability}"
     ),
     "account_info": (
-        "🔑 Данные ваших активных аренд ({active_count}):\n"
+        "🔑 Ваши активные аренды ({active_count}):\n"
         "{accounts_credentials}\n\n"
-        "Для получения кода Steam Guard напишите !код (или !код <номер>)"
+        "Код входа: !код <логин>"
     ),
     "review_bonus": (
         "⭐ Спасибо за отзыв ({rating}★) по заказу #{order_id}!\n"
@@ -105,8 +100,8 @@ DEFAULT_TEMPLATES: dict[str, str] = {
     ),
     "followup": (
         "👋 {username}, всё ли получилось со входом на {login}?\n"
-        "Если уже зашли в игру — пожалуйста, подтвердите заказ #{order_id} и оставьте отзыв{review_bonus_hint}!\n"
-        "Напоминаем: новый код Steam Guard можно запросить в любой момент командой !код"
+        "Если зашли в игру — подтвердите заказ #{order_id} и оставьте отзыв{review_bonus_hint}.\n"
+        "Код Steam Guard: !код {login}"
     ),
     "expiring_soon": (
         "⚠️ Напоминание: до конца аренды аккаунта {login} осталось {remaining} (до {expires_at}).\n"
@@ -146,6 +141,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "templates_v2": True,
     "templates_v3": True,
     "templates_v4": True,
+    "templates_v5": True,
     # --- Бонус времени за отзыв ---
     "review_bonus_enabled": True,
     "review_bonus_minutes": 60,
@@ -382,6 +378,24 @@ class SteamRentalPlugin(BasePlugin):
                 tpls["delivered"] = DEFAULT_TEMPLATES["delivered"]
             cfg["templates"] = tpls
             cfg["templates_v4"] = True
+            self._save_json(CONFIG_PATH, cfg)
+        if not (isinstance(raw_cfg, dict) and raw_cfg.get("templates_v5")):
+            if "управление арендой в этом чате" in str(tpls.get("delivered") or "").lower() or "1 заказ = 1 аккаунт" in str(tpls.get("delivered") or "").lower():
+                tpls["delivered"] = DEFAULT_TEMPLATES["delivered"]
+            if "!код {login}" not in str(tpls.get("extended") or ""):
+                tpls["extended"] = DEFAULT_TEMPLATES["extended"]
+            if "укажите номер или логин" in str(tpls.get("multi_guard_prompt") or "").lower():
+                tpls["multi_guard_prompt"] = DEFAULT_TEMPLATES["multi_guard_prompt"]
+            if "!код <номер>" in str(tpls.get("status_info") or "").lower():
+                tpls["status_info"] = DEFAULT_TEMPLATES["status_info"]
+            if "!код <номер>" in str(tpls.get("account_info") or "").lower():
+                tpls["account_info"] = DEFAULT_TEMPLATES["account_info"]
+            if "по отдельности" in str(tpls.get("catalog_info") or "").lower():
+                tpls["catalog_info"] = DEFAULT_TEMPLATES["catalog_info"]
+            if "!код {login}" not in str(tpls.get("followup") or ""):
+                tpls["followup"] = DEFAULT_TEMPLATES["followup"]
+            cfg["templates"] = tpls
+            cfg["templates_v5"] = True
             self._save_json(CONFIG_PATH, cfg)
         cfg["templates"] = tpls
         if not isinstance(cfg.get("processed_orders"), list):
@@ -2438,7 +2452,7 @@ class SteamRentalPlugin(BasePlugin):
                 note = str((g or {}).get("notes") or "").strip() or "Не меняйте пароль, почту и не используйте запрещённый софт."
                 lines.append(f"{idx}) {r.get('login')} ({r.get('group_name')}): {note}")
             p = self._prefix()
-            lines.append(f"\nКоманды: {p}код • {p}время • {p}аккаунты • {p}бонус • {p}позвать")
+            lines.append(f"\nКоманды: {p}код <логин> • {p}время • {p}аккаунты • {p}бонус • {p}позвать")
             return {"kind": "rules_info", "reply": "\n".join(lines)}
 
         if is_call_cmd:
@@ -2477,32 +2491,53 @@ class SteamRentalPlugin(BasePlugin):
                 ),
             }
 
-        # Команда !код [номер | логин]
+        # Команда !код [логин | номер]
+        clean_arg = ""
+        if args:
+            first_tok = args.strip().split()[0]
+            clean_arg = re.sub(r"^[(\[\"'#@]+|[)\]\"'.,!?;:]+$", "", first_tok).strip().lower()
+
         chosen: dict[str, Any] | None = None
-        if len(active) == 1 and not args:
+        if len(active) == 1 and not clean_arg:
             chosen = active[0]
-        elif args:
-            if args.isdigit():
-                idx = int(args) - 1
-                if 0 <= idx < len(active):
-                    chosen = active[idx]
-            else:
-                q = args.lower()
+        elif clean_arg:
+            # 1) Точное совпадение по логину или метке аккаунта
+            for r in active:
+                if clean_arg == str(r.get("login") or "").strip().lower() or clean_arg == str(r.get("account_label") or "").strip().lower():
+                    chosen = r
+                    break
+            # 2) Частичное совпадение (если не просто число)
+            if chosen is None and not clean_arg.isdigit():
                 for r in active:
-                    if q in str(r.get("login") or "").lower() or q in str(r.get("account_label") or "").lower():
+                    if clean_arg in str(r.get("login") or "").lower() or clean_arg in str(r.get("account_label") or "").lower():
                         chosen = r
                         break
+            # 3) Порядковый номер (если ввели 1, 2...)
+            if chosen is None and clean_arg.isdigit():
+                idx = int(clean_arg) - 1
+                if 0 <= idx < len(active):
+                    chosen = active[idx]
+
         if chosen is None:
+            if len(active) == 1:
+                only_login = str(active[0].get("login") or "login")
+                return {
+                    "kind": "guard_not_found",
+                    "reply": f"❌ Аккаунт «{clean_arg}» не найден. Для вашего аккаунта напишите: {self._prefix()}код {only_login}",
+                }
+            prompt = self._render_tpl(
+                "multi_guard_prompt",
+                buyer=buyer,
+                chat_id=chat_id,
+                active_count=len(active),
+                accounts_numbered=self._format_rentals_lines(active, with_passwords=False),
+                example_login=active[0].get("login") or "login",
+            )
+            if clean_arg:
+                prompt = f"❌ Аккаунт «{clean_arg}» не найден.\n\n{prompt}"
             return {
                 "kind": "multi_prompt",
-                "reply": self._render_tpl(
-                    "multi_guard_prompt",
-                    buyer=buyer,
-                    chat_id=chat_id,
-                    active_count=len(active),
-                    accounts_numbered=self._format_rentals_lines(active, with_passwords=False),
-                    example_login=active[0].get("login") or "login",
-                ),
+                "reply": prompt,
             }
 
         acc = next((a for a in self.accounts if a.get("id") == chosen.get("account_id")), None)
