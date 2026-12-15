@@ -1,7 +1,17 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.83",
+  "version": "1.0.84",
   "releases": [
+    {
+      "version": "1.0.84",
+      "channel": "Stable",
+      "date": "2026-12-15T13:05:00Z",
+      "title": "Desktop и Worker 1.0.84",
+      "heading": "RentSteam: очередь заказов и ручное управление как в AutoRobux API",
+      "changelog": [
+        "Вкладка «Аренды» в RentSteam переделана в 2-колоночную очередь заказов и аренд в стиле AutoRobux API: фильтры, чеклист этапов и удобные кнопки ручного управления (выдача, данные, код Guard, +1ч, пауза, перезапуск, замена аккаунта, ЧС)"
+      ]
+    },
     {
       "version": "1.0.83",
       "channel": "Stable",

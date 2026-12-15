@@ -225,6 +225,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
 
   // Ручная выдача и полное ручное редактирование аренды
   const [rentalSearch, setRentalSearch] = useState("");
+  const [rentalFilter, setRentalFilter] = useState("all"); // all | waiting | active | history
+  const [selectedRentalId, setSelectedRentalId] = useState("");
   const [editModal, setEditModal] = useState(null); // {rental, remaining_minutes, add_minutes, max_codes, buyer, chat_id, account_id, custom_msg, notify_chat}
   const [fulfillPickMap, setFulfillPickMap] = useState({});
   const [manualModal, setManualModal] = useState(false);
@@ -400,13 +402,28 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
     () => rentals.filter((r) => r.status !== "waiting" && (r.status !== "active" || (!r.paused && Number(r.expires_at || 0) <= nowSec))),
     [rentals, nowSec]
   );
-  const filteredActiveRentals = useMemo(() => {
+  const queueRentals = useMemo(
+    () => [...waitingRentals, ...activeRentals, ...historyRentals],
+    [waitingRentals, activeRentals, historyRentals]
+  );
+  const filteredQueueRentals = useMemo(() => {
+    let base = queueRentals;
+    if (rentalFilter === "waiting") base = waitingRentals;
+    else if (rentalFilter === "active") base = activeRentals;
+    else if (rentalFilter === "history") base = historyRentals;
     const q = rentalSearch.trim().toLowerCase();
-    if (!q) return activeRentals;
-    return activeRentals.filter((r) =>
-      `${r.order_id} ${r.buyer} ${r.login} ${r.group_name}`.toLowerCase().includes(q)
+    if (!q) return base;
+    return base.filter((r) =>
+      `${r.order_id} ${r.buyer} ${r.login} ${r.group_name} ${r.status}`.toLowerCase().includes(q)
     );
-  }, [activeRentals, rentalSearch]);
+  }, [queueRentals, waitingRentals, activeRentals, historyRentals, rentalFilter, rentalSearch]);
+  const selectedRental = useMemo(() => {
+    if (selectedRentalId) {
+      const hit = filteredQueueRentals.find((r) => r.id === selectedRentalId) || queueRentals.find((r) => r.id === selectedRentalId);
+      if (hit) return hit;
+    }
+    return filteredQueueRentals[0] || null;
+  }, [selectedRentalId, filteredQueueRentals, queueRentals]);
   const filteredAccounts = useMemo(() => {
     return accounts.filter((a) => {
       if (accFilterGroup !== "all" && a.group_id !== accFilterGroup) return false;
@@ -563,36 +580,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
           <div className={`${cardCls} space-y-3`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold text-white">Активные аренды ({activeRentals.length})</h3>
-                <p className="text-[11px] text-zinc-400">
-                  Полное ручное управление: таймер, пауза, замена аккаунта, повторная отправка данных, код Guard и чат.
-                </p>
+                <h3 className="text-sm font-semibold text-white">Очередь заказов и аренд</h3>
+                <p className="text-[11px] text-zinc-400">Откройте заказ слева, чтобы увидеть этапы и управлять выдачей вручную.</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <input
-                  value={rentalSearch}
-                  onChange={(e) => setRentalSearch(e.target.value)}
-                  placeholder="Поиск #ID / ник / логин..."
-                  className="w-44 bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]"
-                />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      const res = await syncRentSteamOrders();
-                      applyNewState(res.state, `Проверено оплаченных заказов FunPay: ${res.checked || 0}`);
-                    } catch (e) {
-                      setNotice(formatWorkerError(e, "Не удалось синхронизировать заказы"));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50"
-                >
-                  📥 Синхр. заказы
-                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -608,22 +599,145 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     });
                     setManualModal(true);
                   }}
-                  className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition"
+                  className="text-xs px-2.5 py-1 rounded-lg bg-[#121C15] border border-[#22C55E]/40 text-[#22C55E] hover:border-[#22C55E] font-medium"
                 >
-                  + Выдать вручную
+                  📝 + Выдать вручную
+                </button>
+                {historyRentals.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      if (!window.confirm("Очистить завершённые и истёкшие заказы из истории очереди? Активные аренды сохранятся.")) return;
+                      setBusy(true);
+                      try {
+                        const res = await clearRentSteamRentals("all_non_active");
+                        applyNewState(res.state, `Очищено записей: ${res.removed || 0}`);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="text-xs px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-zinc-300 hover:border-red-400/60 hover:text-red-300"
+                  >
+                    🧹 Очистить историю
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await syncRentSteamOrders();
+                      applyNewState(res.state, `Проверено оплаченных заказов FunPay: ${res.checked || 0}`);
+                    } catch (e) {
+                      setNotice(formatWorkerError(e, "Не удалось синхронизировать заказы"));
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="text-xs text-zinc-300 hover:text-[#22C55E] ml-1"
+                >
+                  {busy ? "Сверка..." : "Сверка заказов →"}
                 </button>
               </div>
             </div>
 
-            {filteredActiveRentals.length === 0 ? (
-              <div className="py-8 text-center text-xs text-zinc-500 border border-dashed border-[#23232A] rounded-xl">
-                {activeRentals.length === 0
-                  ? "Сейчас нет активных аренд. Оплаченные заказы появятся здесь автоматически или после «Синхр. заказы»."
-                  : "По запросу ничего не найдено."}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <input
+                type="text"
+                value={rentalSearch}
+                onChange={(e) => setRentalSearch(e.target.value)}
+                placeholder="🔍 Заказ #ID, ник, логин..."
+                className="w-full sm:w-64 bg-[#0C0C0E] border border-[#1F1F24] rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]/60"
+              />
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {[
+                  { id: "all", label: `Все ${queueRentals.length}` },
+                  { id: "waiting", label: `Ожидают (${waitingRentals.length})` },
+                  { id: "active", label: `Активные (${activeRentals.length})` },
+                  { id: "history", label: `История (${historyRentals.length})` },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setRentalFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-lg transition ${
+                      rentalFilter === f.id ? "bg-[#18181B] text-white border border-[#27272A]" : "text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
               </div>
-            ) : (
-              <div className="space-y-2.5">
-                {filteredActiveRentals.map((r) => {
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              {/* Левая колонка: список заказов/аренд */}
+              <div className="lg:col-span-5 space-y-2 max-h-[430px] overflow-y-auto pr-1">
+                {filteredQueueRentals.length === 0 ? (
+                  <div className="py-12 text-center text-xs text-zinc-500 border border-[#1F1F24] rounded-xl">
+                    {queueRentals.length === 0
+                      ? "Заказов пока нет. Нажмите «Сверка заказов →» или «+ Выдать вручную»."
+                      : "По фильтру ничего не найдено."}
+                  </div>
+                ) : (
+                  filteredQueueRentals.map((r) => {
+                    const isSel = selectedRental?.id === r.id;
+                    const isAct = r.status === "active" && (r.paused || Number(r.expires_at || 0) > nowSec);
+                    const isWait = r.status === "waiting";
+                    const leftSec = r.paused ? Number(r.paused_remaining_sec || 0) : Math.max(0, Number(r.expires_at || nowSec) - nowSec);
+                    const badgeTxt = isWait
+                      ? "Ожидает акк"
+                      : isAct
+                      ? r.paused
+                        ? "Пауза"
+                        : formatLeft(leftSec)
+                      : r.status === "cancelled"
+                      ? "Возврат"
+                      : r.status === "finished"
+                      ? "Завершён"
+                      : "Истекла";
+                    const badgeCls = isWait
+                      ? "text-sky-400"
+                      : isAct
+                      ? r.paused
+                        ? "text-amber-400"
+                        : "text-[#22C55E]"
+                      : r.status === "cancelled"
+                      ? "text-rose-400"
+                      : "text-zinc-400";
+                    return (
+                      <div
+                        key={r.id}
+                        onClick={() => setSelectedRentalId(r.id)}
+                        className={`cursor-pointer rounded-xl border p-3 flex items-center justify-between gap-2 transition ${
+                          isSel ? "border-[#22C55E]/60 bg-[#121C15]" : "border-[#1F1F24] bg-[#0D0D10] hover:border-[#2E2E38]"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white truncate">
+                            #{r.order_id || "MANUAL"} · {r.login || "Ожидает"}
+                          </div>
+                          <div className="text-[11px] text-zinc-400 truncate">
+                            {r.buyer || "Покупатель"} · {r.group_name || "Без группы"}
+                          </div>
+                        </div>
+                        <span className={`text-[11px] shrink-0 font-medium ${badgeCls}`}>• {badgeTxt} &gt;</span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Правая колонка: детали выбранного заказа + кнопки ручного управления */}
+              <div className="lg:col-span-7 bg-[#0D0D10] border border-[#1F1F24] rounded-xl p-4">
+                {!selectedRental ? (
+                  <div className="py-16 text-center text-xs text-zinc-500">Выберите заказ или аренду слева</div>
+                ) : (() => {
+                  const r = selectedRental;
+                  const isAct = r.status === "active" && (r.paused || Number(r.expires_at || 0) > nowSec);
+                  const isWait = r.status === "waiting";
                   const startTs = Number(r.started_at || nowSec);
                   const expTs = Number(r.expires_at || nowSec);
                   const totalSpan = Math.max(60, expTs - startTs);
@@ -636,14 +750,18 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     : leftSec < 900
                     ? "bg-amber-400"
                     : "bg-[#22C55E]";
+                  const hasAccount = Boolean(r.account_id);
+                  const stepIdx = isWait ? 1 : isAct ? (r.delivered_sent ? 3 : 2) : 4;
+                  const freeAccs = accounts.filter((a) => a.status === "free");
+                  const pickedAcc = fulfillPickMap[r.id] || "";
                   return (
-                    <div key={r.id} className={`bg-[#0C0C0E] border rounded-xl p-3.5 space-y-2.5 ${r.paused ? "border-amber-500/40" : "border-[#1F1F24]"}`}>
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-bold text-white">{r.login}</span>
-                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                              {r.group_name}
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
+                            <span>Заказ #{r.order_id || "MANUAL"}</span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-medium">
+                              {r.group_name || "Без группы"}
                             </span>
                             {r.paused && (
                               <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/40">
@@ -655,24 +773,156 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 ⭐ +{r.review_bonus_minutes}м за отзыв
                               </span>
                             )}
-                            <span className="text-[11px] text-zinc-400">
-                              Покупатель: <b className="text-zinc-200">{r.buyer}</b> • #{r.order_id}
-                            </span>
                           </div>
-                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
-                            <span>
-                              Осталось: <b className="text-[#22C55E] font-mono">{formatLeft(leftSec)}</b> {!r.paused && `(до ${formatTs(r.expires_at)})`}
-                            </span>
-                            <span>Кодов: {r.codes_issued || 0}</span>
-                            {r.extended_count > 0 && <span>Продлений: {r.extended_count}</span>}
-                            {r.chat_id && <span>Чат #{r.chat_id}</span>}
+                          <div className="text-[11px] text-zinc-400 mt-0.5">
+                            {r.buyer || "Покупатель"}{r.chat_id ? ` · Чат #${r.chat_id}` : ""}
                           </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-zinc-500">
+                          {r.started_at ? formatTs(r.started_at) : ""}
+                        </span>
+                      </div>
+
+                      {/* Чеклист этапов (как в AutoRobux API) */}
+                      <div className="space-y-2 text-xs">
+                        {[
+                          { t: "Оплата получена", s: `Подгруппа «${r.group_name || "—"}»` },
+                          { t: "Выбор Steam-аккаунта", s: hasAccount ? `Аккаунт: ${r.login}` : "Ожидает свободный аккаунт (или выберите вручную ниже)" },
+                          { t: "Отправка данных в чат", s: r.delivered_sent ? "Логин, пароль и команды отправлены" : "Ожидает отправки данных покупателю" },
+                          {
+                            t: isAct ? "Аренда активна" : isWait ? "Выдача" : "Итог",
+                            s: isAct
+                              ? `Осталось ${formatLeft(leftSec)} (до ${formatTs(r.expires_at)})`
+                              : isWait
+                              ? "Нажмите «Выдать аккаунт» после выбора"
+                              : r.status === "cancelled"
+                              ? "Возврат по заказу"
+                              : "Аренда завершена, аккаунт возвращён",
+                          },
+                        ].map((st, idx) => {
+                          const done = idx < stepIdx || (!isAct && !isWait);
+                          const activeStep = idx === stepIdx && (isAct || isWait);
+                          return (
+                            <div key={st.t} className="flex items-start gap-2.5">
+                              <span
+                                className={`w-3.5 h-3.5 rounded-full mt-0.5 shrink-0 border flex items-center justify-center text-[9px] ${
+                                  done
+                                    ? "bg-[#22C55E] border-[#22C55E] text-black"
+                                    : activeStep
+                                    ? "border-[#22C55E] bg-[#22C55E]/20"
+                                    : "border-zinc-700"
+                                }`}
+                              >
+                                {done ? "✓" : ""}
+                              </span>
+                              <div>
+                                <div className={done || activeStep ? "text-white font-medium" : "text-zinc-500"}>{st.t}</div>
+                                <div className="text-[11px] text-zinc-400">{st.s}</div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Инфо-блок в 3 колонки */}
+                      <div className="grid grid-cols-3 gap-2 pt-3 border-t border-[#1F1F24] text-[11px]">
+                        <div>
+                          <div className="text-zinc-500">Аккаунт Steam</div>
+                          <div className="text-white font-medium truncate">{r.login || "Ожидает"}</div>
+                        </div>
+                        <div>
+                          <div className="text-zinc-500">{isAct ? "Осталось" : isWait ? "Срок" : "Завершена"}</div>
+                          <div className="text-white font-medium font-mono">
+                            {isAct ? formatLeft(leftSec) : isWait ? `${r.planned_minutes || 60}м` : formatTs(r.expires_at)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-zinc-500">Коды / Продл.</div>
+                          <div className="text-white font-medium">
+                            {r.codes_issued || 0} код. / {r.extended_count || 0} продл.
+                          </div>
+                        </div>
+                      </div>
+
+                      {isAct && (
+                        <div className="h-1.5 w-full bg-[#18181D] rounded-full overflow-hidden">
+                          <div className={`h-full ${barColor} transition-all duration-500`} style={{ width: `${pct}%` }} />
+                        </div>
+                      )}
+
+                      {/* Ручная выдача для заказа в ожидании (waiting) */}
+                      {isWait && (
+                        <div className="bg-sky-500/10 border border-sky-500/30 rounded-xl p-3 space-y-2">
+                          <div className="text-[11px] font-semibold text-sky-300">Выберите аккаунт для ручной выдачи:</div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              value={pickedAcc}
+                              onChange={(e) => setFulfillPickMap((m) => ({ ...m, [r.id]: e.target.value }))}
+                              className="flex-1 min-w-[180px] bg-[#111114] border border-[#27272A] rounded-lg px-2.5 py-1.5 text-xs text-white [color-scheme:dark]"
+                            >
+                              <option value="">Авто (свободный из «{r.group_name}»)</option>
+                              {freeAccs.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.login} ({groupMap[a.group_id]?.name || "без группы"})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const next = await fulfillWaitingRentSteam(r.id, pickedAcc, null, true);
+                                  applyNewState(next, `Заказ #${r.order_id} выдан покупателю!`);
+                                } catch (e) {
+                                  setNotice(formatWorkerError(e, "Не удалось выдать заказ"));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-[#22C55E] text-[#09090B] text-xs font-semibold hover:brightness-110"
+                            >
+                              🚀 Выдать сейчас
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  applyNewState(await finishRentSteamRental(r.id, false), `Ожидание #${r.order_id} отменено`);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-rose-400 hover:border-rose-500/50"
+                            >
+                              ✕ Отменить
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Кнопки ручного управления в стиле AutoRobux API */}
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {r.order_id && !String(r.order_id).startsWith("MANUAL") && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const u = `https://funpay.com/orders/${r.order_id}/`;
+                              if (window.electronAPI?.openExternal) window.electronAPI.openExternal(u);
+                              else window.open(u, "_blank", "noopener,noreferrer");
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
+                          >
+                            Открыть на FunPay ↗
+                          </button>
+                        )}
+                        {!isWait && (
                           <button
                             type="button"
                             disabled={busy || !r.chat_id}
-                            title="Повторно отправить логин, пароль и инструкцию в чат"
                             onClick={async () => {
                               setBusy(true);
                               try {
@@ -684,107 +934,139 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 setBusy(false);
                               }
                             }}
-                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-200 hover:border-[#22C55E]/50 disabled:opacity-40"
+                            className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50 disabled:opacity-40"
                           >
-                            💬 Данные
+                            💬 Написать данные заново
                           </button>
-                          <button
-                            type="button"
-                            disabled={busy || !r.chat_id}
-                            onClick={async () => {
-                              setBusy(true);
-                              try {
-                                const res = await sendRentSteamRentalCode(r.id);
-                                applyNewState(res.state, `Код ${res.code} отправлен в чат #${r.chat_id}`);
-                              } catch (e) {
-                                setNotice(formatWorkerError(e, "Ошибка отправки кода"));
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50 disabled:opacity-40"
-                          >
-                            🔐 Код
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={async () => {
-                              setBusy(true);
-                              try {
-                                const next = await extendRentSteamRental(r.id, 60, true);
-                                applyNewState(next, `Аренда ${r.login} продлена на +60 мин.`);
-                              } catch (e) {
-                                setNotice(formatWorkerError(e, "Ошибка продления"));
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-[#22C55E] hover:border-[#22C55E]/50"
-                          >
-                            +1ч
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            title="Пауза / Возобновление таймера"
-                            onClick={async () => {
-                              setBusy(true);
-                              try {
-                                const next = await pauseRentSteamRental(r.id, !r.paused);
-                                applyNewState(next, r.paused ? `Аренда ${r.login} возобновлена` : `Аренда ${r.login} на паузе`);
-                              } catch (e) {
-                                setNotice(formatWorkerError(e, "Ошибка паузы"));
-                              } finally {
-                                setBusy(false);
-                              }
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-amber-300 hover:border-amber-400/50"
-                          >
-                            {r.paused ? "▶" : "⏸"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            title="Полное ручное управление: время, замена аккаунта, сообщение в чат"
-                            onClick={() =>
-                              setEditModal({
-                                rental: r,
-                                remaining_minutes: Math.max(1, Math.round(leftSec / 60)),
-                                add_minutes: 0,
-                                buyer: r.buyer || "",
-                                chat_id: r.chat_id || "",
-                                account_id: r.account_id || "",
-                                custom_msg: "",
-                                notify_chat: true,
-                              })
-                            }
-                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-purple-500/40 text-[11px] text-purple-300 hover:border-purple-400"
-                          >
-                            ✏️ Управлять
-                          </button>
+                        )}
+                        {isAct && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy || !r.chat_id}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await sendRentSteamRentalCode(r.id);
+                                  applyNewState(res.state, `Код ${res.code} отправлен в чат #${r.chat_id}`);
+                                } catch (e) {
+                                  setNotice(formatWorkerError(e, "Ошибка отправки кода"));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50 disabled:opacity-40"
+                            >
+                              🔐 Выдать код Guard
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const next = await extendRentSteamRental(r.id, 60, true);
+                                  applyNewState(next, `Аренда ${r.login} продлена на +60 мин.`);
+                                } catch (e) {
+                                  setNotice(formatWorkerError(e, "Ошибка продления"));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-[#22C55E] hover:border-[#22C55E]"
+                            >
+                              ⏳ +1ч
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const next = await pauseRentSteamRental(r.id, !r.paused);
+                                  applyNewState(next, r.paused ? `Аренда ${r.login} возобновлена` : `Аренда ${r.login} на паузе`);
+                                } catch (e) {
+                                  setNotice(formatWorkerError(e, "Ошибка паузы"));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className={`px-3 py-1.5 rounded-lg bg-[#18181B] border text-xs ${
+                                r.paused
+                                  ? "border-[#22C55E]/50 text-[#22C55E]"
+                                  : "border-amber-500/40 text-amber-400 hover:border-amber-400"
+                              }`}
+                            >
+                              {r.paused ? "▶ Продолжить" : "⏸ Пауза"}
+                            </button>
+                          </>
+                        )}
+                        {!isWait && (
                           <button
                             type="button"
                             disabled={busy}
                             onClick={async () => {
+                              if (!window.confirm(`Перезапустить выдачу по заказу #${r.order_id} (${r.login}) с нуля и заново отправить данные покупателю?`)) return;
                               setBusy(true);
                               try {
-                                const next = await finishRentSteamRental(r.id, true);
-                                applyNewState(next, `Аренда ${r.login} завершена`);
+                                const next = await resetRentSteamRental(r.id, null, true);
+                                applyNewState(next, `Выдача #${r.order_id} перезапущена, данные отправлены`);
                               } catch (e) {
-                                setNotice(formatWorkerError(e, "Ошибка завершения"));
+                                setNotice(formatWorkerError(e, "Ошибка перезапуска выдачи"));
                               } finally {
                                 setBusy(false);
                               }
                             }}
-                            className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-rose-400 hover:border-rose-500/50"
+                            className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-sky-400 hover:border-sky-400"
                           >
-                            ⏹
+                            🔄 Начать выдачу заново
                           </button>
+                        )}
+                        {isAct && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                setEditModal({
+                                  rental: r,
+                                  remaining_minutes: Math.max(1, Math.round(leftSec / 60)),
+                                  add_minutes: 0,
+                                  buyer: r.buyer || "",
+                                  chat_id: r.chat_id || "",
+                                  account_id: r.account_id || "",
+                                  custom_msg: "",
+                                  notify_chat: true,
+                                })
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-purple-500/40 text-xs text-purple-300 hover:border-purple-400"
+                            >
+                              ✏️ Изменить / Выдать другой
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const next = await finishRentSteamRental(r.id, true);
+                                  applyNewState(next, `Аренда ${r.login} завершена`);
+                                } catch (e) {
+                                  setNotice(formatWorkerError(e, "Ошибка завершения"));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-rose-500/40 text-xs text-rose-400 hover:border-rose-400"
+                            >
+                              ⏹ Завершить и вернуть
+                            </button>
+                          </>
+                        )}
+                        {r.buyer && (
                           <button
                             type="button"
                             disabled={busy}
-                            title="Добавить покупателя в чёрный список"
                             onClick={async () => {
                               setBusy(true);
                               try {
@@ -800,73 +1082,17 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 setBusy(false);
                               }
                             }}
-                            className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-400 hover:text-rose-400"
+                            className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-zinc-400 hover:text-rose-400 hover:border-rose-400/50"
                           >
-                            🚫
+                            🚫 В ЧС
                           </button>
-                        </div>
-                      </div>
-                      <div className="h-1.5 w-full bg-[#18181D] rounded-full overflow-hidden">
-                        <div className={`h-full ${barColor} transition-all duration-500`} style={{ width: `${pct}%` }} />
+                        )}
                       </div>
                     </div>
                   );
-                })}
+                })()}
               </div>
-            )}
-          </div>
-
-          <div className={`${cardCls} space-y-2.5`}>
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-white">История аренд ({historyRentals.length})</h3>
-              {historyRentals.length > 0 && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      const res = await clearRentSteamRentals("all_non_active");
-                      applyNewState(res.state, `Очищено записей: ${res.removed || 0}`);
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:border-rose-500/40"
-                >
-                  🗑 Очистить историю
-                </button>
-              )}
             </div>
-            {historyRentals.length === 0 ? (
-              <div className="text-xs text-zinc-500">История пока пуста</div>
-            ) : (
-              <div className="max-h-72 overflow-y-auto divide-y divide-[#1A1A20]">
-                {historyRentals.slice(0, 50).map((r) => (
-                  <div key={r.id} className="py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <div className="text-zinc-300">
-                      <b>{r.login}</b> • {r.buyer} (#{r.order_id}) • <span className="text-zinc-500">{r.group_name}</span>
-                      {r.review_bonus_granted && <span className="ml-2 text-amber-300">⭐ +{r.review_bonus_minutes}м</span>}
-                    </div>
-                    <div className="flex items-center gap-2 text-zinc-400">
-                      <span>кодов: {r.codes_issued || 0}</span>
-                      <span>до {formatTs(r.expires_at)}</span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] border ${
-                          r.status === "cancelled"
-                            ? "text-rose-300 border-rose-500/30 bg-rose-500/10"
-                            : r.status === "finished"
-                            ? "text-[#22C55E] border-[#22C55E]/30 bg-[#22C55E]/10"
-                            : "text-amber-300 border-amber-500/30 bg-amber-500/10"
-                        }`}
-                      >
-                        {r.status === "cancelled" ? "Возврат" : r.status === "finished" ? "Возвращён" : "Истекла"}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         </div>
       );
