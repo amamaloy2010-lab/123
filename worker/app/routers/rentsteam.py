@@ -77,6 +77,8 @@ class PauseRentalReq(BaseModel):
 class ResetRentalReq(BaseModel):
     minutes: int | None = None
     notify_chat: bool = True
+    new_account: bool = False
+    account_id: str = ""
 
 
 class FulfillWaitingReq(BaseModel):
@@ -445,8 +447,14 @@ async def rentsteam_pause_rental(rental_id: str, req: PauseRentalReq, request: R
 async def rentsteam_reset_rental(rental_id: str, req: ResetRentalReq, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
     try:
-        await p.reset_rental(rental_id, minutes=req.minutes, notify_chat=req.notify_chat)
-        return p.get_state()
+        res = await p.reset_rental(
+            rental_id,
+            minutes=req.minutes,
+            notify_chat=req.notify_chat,
+            new_account=req.new_account,
+            account_id=req.account_id,
+        )
+        return {**p.get_state(), "reset_result": res}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

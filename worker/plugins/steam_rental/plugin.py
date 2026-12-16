@@ -524,18 +524,71 @@ class SteamRentalPlugin(BasePlugin):
             pass
         return "", ""
 
-    async def _send_fp_chat(self, chat_id: int | str, text: str) -> bool:
-        if not chat_id or not str(text or "").strip():
-            return False
+    async def _send_fp_chat_detailed(self, chat_id: int | str, text: str) -> tuple[bool, str]:
+        if not chat_id:
+            return False, "Не указан chat_id покупателя"
+        if not str(text or "").strip():
+            return False, "Пустой текст сообщения"
+        clean_cid = str(chat_id).lstrip("#").strip()
+        if not clean_cid.isdigit():
+            return False, f"Некорректный chat_id: {chat_id}"
         gk, ua = await self._get_fp_auth()
         if not gk:
-            self._add_log(f"Нет авторизации FunPay — сообщение в чат #{chat_id} не отправлено", "WARN")
-            return False
+            self._add_log(f"Нет авторизации FunPay — сообщение в чат #{clean_cid} не отправлено", "WARN")
+            return False, "Нет активной авторизации FunPay"
         try:
-            return await send_chat_sequence(gk, ua, int(chat_id), str(text))
+            sent = await send_chat_sequence(gk, ua, int(clean_cid), str(text))
+            if not sent:
+                return False, "Сообщение не было отправлено в FunPay"
+            return True, ""
         except Exception as exc:
-            self._add_log(f"Ошибка отправки в чат #{chat_id}: {exc}", "ERROR")
-            return False
+            err = str(exc) or exc.__class__.__name__
+            self._add_log(f"Ошибка отправки в чат #{clean_cid}: {err}", "ERROR")
+            return False, err
+
+    async def _send_fp_chat(self, chat_id: int | str, text: str) -> bool:
+        ok, _ = await self._send_fp_chat_detailed(chat_id, text)
+        return ok
+
+    async def _resolve_buyer_chat_id(
+        self,
+        buyer: str = "",
+        seed_chat_id: int | str = "",
+    ) -> str:
+        raw_cid = str(seed_chat_id or "").lstrip("#").strip()
+        if raw_cid.isdigit() and int(raw_cid) > 0:
+            return raw_cid
+        b_name = str(buyer or "").strip()
+        if not b_name:
+            return ""
+        b_low = b_name.lower()
+        for existing in reversed(self.rentals):
+            if str(existing.get("buyer") or "").strip().lower() == b_low:
+                ex_cid = str(existing.get("chat_id") or "").lstrip("#").strip()
+                if ex_cid.isdigit() and int(ex_cid) > 0:
+                    return ex_cid
+        try:
+            from app.cache import get_cache  # noqa: PLC0415
+
+            cached_chats = get_cache("chats") or []
+            for c in cached_chats:
+                if str(c.get("name") or "").strip().lower() == b_low and c.get("chat_id"):
+                    c_cid = str(c["chat_id"]).lstrip("#").strip()
+                    if c_cid.isdigit() and int(c_cid) > 0:
+                        return c_cid
+        except Exception:
+            pass
+        try:
+            from app.routers.chats import _find_chat_by_username_sync  # noqa: PLC0415
+
+            gk, ua = await self._get_fp_auth()
+            if gk:
+                found = await asyncio.to_thread(_find_chat_by_username_sync, gk, ua, b_name)
+                if found:
+                    return str(found)
+        except Exception:
+            pass
+        return ""
 
     @staticmethod
     def _collect_lot_int_ids(*objs: dict[str, Any] | None) -> set[int]:
@@ -1693,6 +1746,7 @@ class SteamRentalPlugin(BasePlugin):
                 "account_label": acc.get("label") or acc["login"],
                 "login": acc["login"],
                 "amount": 1,
+                "planned_minutes": dur_min,
                 "started_at": now,
                 "expires_at": expires_at,
                 "codes_issued": 0,
@@ -1705,6 +1759,7 @@ class SteamRentalPlugin(BasePlugin):
                 "status": "active",
                 "warned_expiring": False,
                 "delivered_at": now,
+                "delivered_sent": False,
             }
             self._reset_warn_stages(rental, now)
             acc["status"] = "rented"
@@ -1737,7 +1792,9 @@ class SteamRentalPlugin(BasePlugin):
                 review_bonus_block=bonus_block,
                 group_notes_block=notes_block,
             )
-            await self._send_fp_chat(chat_id, msg)
+            if await self._send_fp_chat(chat_id, msg):
+                rental["delivered_sent"] = True
+                self._persist_all()
         self._add_log(f"Выдан аккаунт {acc['login']} покупателю {rental['buyer']} по заказу #{oid} на {dur_min} мин.")
         affected_lots = self._collect_lot_int_ids(grp, acc)
         if affected_lots:
@@ -1862,28 +1919,7 @@ class SteamRentalPlugin(BasePlugin):
                 pass
 
         buyer = str(order.get("buyer") or "Покупатель")
-        chat_id = order.get("buyer_chat_id") or ""
-        if not chat_id and buyer:
-            try:
-                from app.cache import get_cache  # noqa: PLC0415
-
-                cached_chats = get_cache("chats") or []
-                b_low = buyer.strip().lower()
-                for c in cached_chats:
-                    if str(c.get("name") or "").strip().lower() == b_low and c.get("chat_id"):
-                        chat_id = c["chat_id"]
-                        break
-            except Exception:
-                pass
-        if not chat_id and buyer:
-            try:
-                from app.routers.chats import _find_chat_by_username_sync  # noqa: PLC0415
-
-                gk, ua = await self._get_fp_auth()
-                if gk:
-                    chat_id = await asyncio.to_thread(_find_chat_by_username_sync, gk, ua, buyer) or ""
-            except Exception:
-                pass
+        chat_id = await self._resolve_buyer_chat_id(buyer, order.get("buyer_chat_id") or "")
         self._seeded_paid_orders.add(oid)
 
         # Проверка чёрного списка
@@ -2069,6 +2105,7 @@ class SteamRentalPlugin(BasePlugin):
                         "account_label": acc.get("label") or acc["login"],
                         "login": acc["login"],
                         "amount": amount,
+                        "planned_minutes": add_minutes,
                         "started_at": now,
                         "expires_at": expires_at,
                         "codes_issued": 0,
@@ -2385,6 +2422,7 @@ class SteamRentalPlugin(BasePlugin):
                     "account_label": free_acc.get("label") or free_acc["login"],
                     "login": free_acc["login"],
                     "amount": 1,
+                    "planned_minutes": add_min,
                     "started_at": now,
                     "expires_at": exp_ts,
                     "codes_issued": 0,
@@ -2538,14 +2576,24 @@ class SteamRentalPlugin(BasePlugin):
 
     async def resend_credentials(self, rental_id: str) -> dict[str, Any]:
         """Повторно отправляет логин, пароль и инструкцию покупателю в чат FunPay."""
+        r_snap = next((x for x in self.rentals if x.get("id") == rental_id), None)
+        if not r_snap:
+            raise ValueError("Аренда не найдена")
+        resolved_cid = ""
+        if not r_snap.get("chat_id") and r_snap.get("buyer"):
+            resolved_cid = await self._resolve_buyer_chat_id(str(r_snap.get("buyer") or ""))
+
         async with self._lock:
             r = next((x for x in self.rentals if x.get("id") == rental_id), None)
             if not r:
                 raise ValueError("Аренда не найдена")
+            if not r.get("chat_id") and resolved_cid:
+                r["chat_id"] = resolved_cid
+                self._persist_all()
             acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
             if not acc:
                 raise ValueError("К аренде не привязан аккаунт Steam")
-            cid = r.get("chat_id") or ""
+            cid = str(r.get("chat_id") or "").strip()
             if not cid:
                 raise ValueError("Не указан chat_id покупателя")
             grp = next((g for g in self.groups if g.get("id") == r.get("group_id")), None)
@@ -2568,12 +2616,21 @@ class SteamRentalPlugin(BasePlugin):
                 review_bonus_block=bonus_block,
                 group_notes_block=notes_block,
             )
-        sent = await self._send_fp_chat(cid, msg)
+            acc_login = str(acc["login"])
+        sent, err_msg = await self._send_fp_chat_detailed(cid, msg)
         if sent:
-            r["delivered_sent"] = True
-            self._persist_all()
-        self._add_log(f"Повторно отправлены данные {acc['login']} в чат #{cid}")
-        return {"ok": sent}
+            async with self._lock:
+                r_cur = next((x for x in self.rentals if x.get("id") == rental_id), None)
+                if r_cur:
+                    r_cur["delivered_sent"] = True
+                    self._persist_all()
+            self._add_log(f"Повторно отправлены данные {acc_login} в чат #{cid}")
+        else:
+            self._add_log(
+                f"Не удалось отправить данные {acc_login} в чат #{cid}: {err_msg or 'ошибка FunPay'}",
+                "WARN",
+            )
+        return {"ok": sent, "chat_id": cid, "error": err_msg}
 
     async def edit_rental_manual(
         self,
@@ -2729,48 +2786,217 @@ class SteamRentalPlugin(BasePlugin):
         self._add_log(f"Аренда {r.get('login')} {'поставлена на паузу' if r.get('paused') else 'возобновлена'}")
         return r
 
-    async def reset_rental(self, rental_id: str, minutes: int | None = None, notify_chat: bool = True) -> dict[str, Any]:
-        """Начинает отсчёт аренды заново и сбрасывает счётчик кодов."""
+    async def reset_rental(
+        self,
+        rental_id: str,
+        minutes: int | None = None,
+        notify_chat: bool = True,
+        new_account: bool = False,
+        account_id: str = "",
+    ) -> dict[str, Any]:
+        """Начинает выдачу/отсчёт аренды заново, сбрасывает счётчики и (опционально) перевыдаёт аккаунт и данные в чат."""
+        r_snap = next((x for x in self.rentals if x.get("id") == rental_id), None)
+        if not r_snap:
+            raise ValueError("Аренда не найдена")
+        resolved_cid = ""
+        if notify_chat and not r_snap.get("chat_id") and r_snap.get("buyer"):
+            resolved_cid = await self._resolve_buyer_chat_id(str(r_snap.get("buyer") or ""))
+
+        old_acc_to_rotate = ""
+        affected_lots: set[int] = set()
+        switched_account = False
+        chosen_acc_login = ""
+        chosen_acc_id = ""
+        dur_min = 60
+        order_id_val = ""
+        chat_id_out = ""
+
         async with self._lock:
             r = next((x for x in self.rentals if x.get("id") == rental_id), None)
             if not r:
                 raise ValueError("Аренда не найдена")
+            if not r.get("chat_id") and resolved_cid:
+                r["chat_id"] = resolved_cid
+
             grp = next((g for g in self.groups if g.get("id") == r.get("group_id")), None)
-            dur_min = max(1, int(minutes or r.get("planned_minutes") or (grp or {}).get("rent_minutes") or 60))
+            if minutes is not None and int(minutes) > 0:
+                dur_min = int(minutes)
+            elif r.get("planned_minutes"):
+                dur_min = max(1, int(r["planned_minutes"]))
+            elif (
+                not r.get("extended_count")
+                and not r.get("review_bonus_granted")
+                and float(r.get("expires_at") or 0) > float(r.get("started_at") or 0)
+            ):
+                dur_min = max(1, round((float(r["expires_at"]) - float(r["started_at"])) / 60))
+            else:
+                dur_min = max(1, int((grp or {}).get("rent_minutes") or 60))
+
+            old_acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+            target_aid = str(account_id or "").strip()
+            chosen_acc: dict[str, Any] | None = None
+
+            def _is_usable_existing(a: dict[str, Any] | None) -> bool:
+                if a is None:
+                    return False
+                if a.get("status") == "disabled" or a.get("password_changing"):
+                    return False
+                if a.get("status") == "rented" and a.get("current_rent_id") not in ("", r["id"]):
+                    return False
+                return True
+
+            if target_aid and target_aid != str(r.get("account_id") or ""):
+                cand = next((a for a in self.accounts if a.get("id") == target_aid), None)
+                if not cand:
+                    raise ValueError("Выбранный Steam-аккаунт не найден")
+                if cand.get("status") == "disabled":
+                    raise ValueError(f"Аккаунт {cand.get('login')} отключён")
+                if cand.get("password_changing"):
+                    raise ValueError(f"У аккаунта {cand.get('login')} сейчас меняется пароль Steam")
+                if cand.get("status") == "rented" and cand.get("current_rent_id") not in ("", r["id"]):
+                    raise ValueError(f"Аккаунт {cand.get('login')} уже занят в другой аренде")
+                chosen_acc = cand
+                switched_account = True
+            elif new_account:
+                free_list = self._eligible_free_accounts(str(r.get("group_id") or ""))
+                diff_free = [a for a in free_list if a.get("id") != r.get("account_id")]
+                if not diff_free:
+                    raise ValueError("Нет другого свободного аккаунта в этой подгруппе")
+                chosen_acc = diff_free[0]
+                switched_account = True
+            elif _is_usable_existing(old_acc):
+                chosen_acc = old_acc
+            else:
+                free_list = self._eligible_free_accounts(str(r.get("group_id") or ""))
+                if free_list:
+                    chosen_acc = free_list[0]
+                    switched_account = True
+                elif old_acc is None:
+                    raise ValueError("К аренде не привязан аккаунт Steam, а свободных аккаунтов в группе нет")
+                elif old_acc.get("password_changing"):
+                    raise ValueError(f"У аккаунта {old_acc.get('login')} сейчас выполняется смена пароля Steam")
+                elif old_acc.get("status") == "rented":
+                    raise ValueError(f"Аккаунт {old_acc.get('login')} уже занят другой арендой, свободных замен нет")
+                else:
+                    raise ValueError(f"Аккаунт {old_acc.get('login')} отключён, свободных замен нет")
+
+            assert chosen_acc is not None
             now = time.time()
+            if switched_account and old_acc is not None and old_acc.get("id") != chosen_acc.get("id"):
+                if old_acc.get("status") == "rented" and old_acc.get("current_rent_id") in ("", r["id"]):
+                    if self._prepare_account_end_of_rental(old_acc, now):
+                        old_acc_to_rotate = str(old_acc["id"])
+                    else:
+                        old_grp = next((g for g in self.groups if g.get("id") == old_acc.get("group_id")), None)
+                        affected_lots.update(self._collect_lot_int_ids(old_grp, old_acc))
+
+            was_unrented_here = (
+                chosen_acc.get("status") != "rented" or chosen_acc.get("current_rent_id") != r["id"]
+            )
+            chosen_acc["status"] = "rented"
+            chosen_acc["current_rent_id"] = r["id"]
+            chosen_acc["last_buyer"] = r.get("buyer") or ""
+            chosen_acc["last_rent_at"] = now
+            if switched_account or (was_unrented_here and r.get("status") in ("expired", "finished", "cancelled", "waiting")):
+                chosen_acc["total_rents"] = int(chosen_acc.get("total_rents") or 0) + 1
+            chosen_acc["updated_at"] = now
+            chosen_acc.pop("last_guard_code_at", None)
+            self._guard_cooldowns.pop(chosen_acc["id"], None)
+
+            r["account_id"] = chosen_acc["id"]
+            r["account_label"] = chosen_acc.get("label") or chosen_acc["login"]
+            r["login"] = chosen_acc["login"]
+            r["planned_minutes"] = dur_min
             r["started_at"] = now
             r["expires_at"] = now + dur_min * 60
+            r["delivered_at"] = now
+            r["last_reset_at"] = now
+            r["delivered_sent"] = False
             r["codes_issued"] = 0
+            r["extended_count"] = 0
             self._reset_warn_stages(r, now)
             r["followup_sent"] = False
             r["review_bonus_granted"] = False
+            r["review_bonus_minutes"] = 0
+            r["review_bonus_stars"] = 0
             r["paused"] = False
             r["paused_remaining_sec"] = 0.0
             r["status"] = "active"
-            acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
-            if acc:
-                acc["status"] = "rented"
-                acc["current_rent_id"] = r["id"]
-                acc["updated_at"] = now
+
+            chosen_grp = next((g for g in self.groups if g.get("id") == chosen_acc.get("group_id")), None) or grp
+            affected_lots.update(self._collect_lot_int_ids(chosen_grp, chosen_acc))
+            chosen_acc_login = str(chosen_acc["login"])
+            chosen_acc_id = str(chosen_acc["id"])
+            order_id_val = str(r.get("order_id") or "")
+            chat_id_out = str(r.get("chat_id") or "")
             self._persist_all()
-        if acc:
-            affected_lots = self._collect_lot_int_ids(grp, acc)
-            if affected_lots:
-                self._schedule_lots_sync(affected_lots, force=False)
-        if notify_chat and r.get("chat_id"):
-            await self.resend_credentials(rental_id)
-        self._add_log(f"Аренда {r.get('login')} (#{r.get('order_id')}) начата заново на {dur_min} мин.")
-        return r
+
+        if old_acc_to_rotate:
+            target_st = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+            self._spawn_bg_task(
+                self.change_account_password_steam(
+                    old_acc_to_rotate,
+                    target_status=target_st,
+                    reason=f"Перезапуск выдачи #{order_id_val}",
+                    raise_on_error=False,
+                )
+            )
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=False)
+
+        chat_sent = False
+        chat_error = ""
+        if notify_chat:
+            if not chat_id_out:
+                chat_error = "Не найден chat_id покупателя — укажите chat_id или дождитесь сообщения от покупателя"
+            else:
+                try:
+                    send_res = await self.resend_credentials(rental_id)
+                    chat_sent = bool(send_res.get("ok"))
+                    chat_error = str(send_res.get("error") or "")
+                    chat_id_out = str(send_res.get("chat_id") or chat_id_out)
+                except ValueError as exc:
+                    chat_error = str(exc)
+
+        if notify_chat and not chat_sent:
+            self._add_log(
+                f"Аренда {chosen_acc_login} (#{order_id_val}) перезапущена на {dur_min} мин., но данные в чат не отправлены ({chat_error or 'ошибка'})",
+                "WARN",
+            )
+        else:
+            self._add_log(
+                f"Аренда {chosen_acc_login} (#{order_id_val}) начата заново на {dur_min} мин."
+                + (f" → чат #{chat_id_out}" if chat_sent else "")
+            )
+        return {
+            "ok": True,
+            "rental": r,
+            "account_id": chosen_acc_id,
+            "account_login": chosen_acc_login,
+            "switched_account": switched_account,
+            "duration_minutes": dur_min,
+            "chat_sent": chat_sent,
+            "chat_id": chat_id_out,
+            "chat_error": chat_error,
+        }
 
     async def fulfill_waiting_rental(
         self, rental_id: str, account_id: str = "", minutes: int | None = None, notify_chat: bool = True
     ) -> dict[str, Any]:
         """Вручную выдаёт аккаунт по ожидающему заказу (status='waiting')."""
+        r_snap = next((x for x in self.rentals if x.get("id") == rental_id), None)
+        if not r_snap:
+            raise ValueError("Заказ/аренда не найдена")
+        resolved_cid = ""
+        if notify_chat and not r_snap.get("chat_id") and r_snap.get("buyer"):
+            resolved_cid = await self._resolve_buyer_chat_id(str(r_snap.get("buyer") or ""))
         grp = None
         async with self._lock:
             r = next((x for x in self.rentals if x.get("id") == rental_id), None)
             if not r:
                 raise ValueError("Заказ/аренда не найдена")
+            if not r.get("chat_id") and resolved_cid:
+                r["chat_id"] = resolved_cid
             if account_id:
                 acc = next((a for a in self.accounts if a.get("id") == account_id and a.get("status") == "free"), None)
                 if not acc:
@@ -2784,6 +3010,7 @@ class SteamRentalPlugin(BasePlugin):
             r["account_id"] = acc["id"]
             r["account_label"] = acc.get("label") or acc["login"]
             r["login"] = acc["login"]
+            r["planned_minutes"] = dur_min
             r["started_at"] = now
             r["expires_at"] = now + dur_min * 60
             r["status"] = "active"

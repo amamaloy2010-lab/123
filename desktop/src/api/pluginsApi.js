@@ -312,10 +312,12 @@ export async function pauseRentSteamRental(rentalId, paused = null) {
   return data;
 }
 
-export async function resetRentSteamRental(rentalId, minutes = null, notifyChat = true) {
+export async function resetRentSteamRental(rentalId, minutes = null, notifyChat = true, options = {}) {
   const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/reset`, {
     minutes,
     notify_chat: notifyChat,
+    new_account: Boolean(options?.newAccount),
+    account_id: String(options?.accountId || ""),
   });
   return data;
 }

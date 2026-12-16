@@ -203,7 +203,12 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
   const [draftCfg, setDraftCfg] = useState(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState(null);
+  const [rentalFeedback, setRentalFeedback] = useState(null);
+  const [resetModal, setResetModal] = useState(null);
+  const [resetError, setResetError] = useState("");
+  const serverOffsetRef = useRef(0);
+  const stateGenRef = useRef(0);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   // Группы
@@ -253,14 +258,32 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
   const [simResult, setSimResult] = useState(null);
   const [warnText, setWarnText] = useState("15, 10, 5");
 
+  const setBanner = (msg, type = "success") => {
+    if (!msg) {
+      setNotice(null);
+      return;
+    }
+    setNotice(typeof msg === "string" ? { type, text: msg } : msg);
+  };
+
+  const syncServerClock = (data) => {
+    if (typeof data?.server_now === "number" && data.server_now > 0) {
+      serverOffsetRef.current = data.server_now - Date.now() / 1000;
+      setNowSec(Math.floor(data.server_now));
+    }
+  };
+
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
+    const reqGen = stateGenRef.current;
     try {
       const data = await fetchRentSteamState();
+      if (silent && reqGen !== stateGenRef.current) return;
+      syncServerClock(data);
       setState(data);
       setDraftCfg((prev) => (silent && prev ? prev : JSON.parse(JSON.stringify(data.config || {}))));
     } catch (e) {
-      setNotice(formatWorkerError(e, "Не удалось загрузить RentSteam"));
+      if (!silent) setBanner(formatWorkerError(e, "Не удалось загрузить RentSteam"), "error");
     } finally {
       if (!silent) setLoading(false);
     }
@@ -273,7 +296,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
   }, []);
 
   useEffect(() => {
-    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000 + serverOffsetRef.current)), 1000);
     return () => clearInterval(t);
   }, []);
 
@@ -312,8 +335,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
     }
   };
 
-  const applyNewState = (next, msg = "") => {
+  const applyNewState = (next, msg = "", type = "success", rentalId = "") => {
     if (next) {
+      stateGenRef.current += 1;
+      syncServerClock(next);
       setState(next);
       setDraftCfg(JSON.parse(JSON.stringify(next.config || {})));
       const wl = Array.isArray(next?.config?.warn_minutes_list) && next.config.warn_minutes_list.length > 0
@@ -324,7 +349,57 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
         onPluginToggled?.(next.config.enabled);
       }
     }
-    if (msg) setNotice(msg);
+    if (msg) {
+      setBanner(msg, type);
+      if (rentalId) {
+        setRentalFeedback({ rentalId, type, text: msg, ts: Date.now() });
+      }
+    }
+  };
+
+  const handleResetResultFeedback = (next, rental, notifyChat) => {
+    const rr = next?.reset_result;
+    if (rentalFilter === "history") {
+      setRentalFilter("all");
+    }
+    setSelectedRentalId(rental.id);
+    if (!rr) {
+      applyNewState(next, `Выдача #${rental.order_id} перезапущена`, "success", rental.id);
+      return;
+    }
+    const durTxt = rr.duration_minutes ? `${rr.duration_minutes} мин.` : "";
+    const accTxt = rr.account_login ? `, акк: ${rr.account_login}` : "";
+    if (!notifyChat) {
+      applyNewState(
+        next,
+        `Выдача #${rental.order_id} начата заново (${durTxt}${accTxt}, без отправки в чат)`,
+        "success",
+        rental.id
+      );
+    } else if (rr.chat_sent) {
+      applyNewState(
+        next,
+        `Выдача #${rental.order_id} начата заново (${durTxt}${accTxt}), данные отправлены в чат #${rr.chat_id}`,
+        "success",
+        rental.id
+      );
+    } else {
+      applyNewState(
+        next,
+        `Выдача #${rental.order_id} сброшена (${durTxt}${accTxt}), но сообщение в чат не отправлено: ${rr.chat_error || "проверьте chat_id и авторизацию FunPay"}`,
+        "warn",
+        rental.id
+      );
+    }
+  };
+
+  const reportRentalError = (rentalId, err, fallback) => {
+    const text = formatWorkerError(err, fallback);
+    setBanner(text, "error");
+    if (rentalId) {
+      setRentalFeedback({ rentalId, type: "error", text, ts: Date.now() });
+    }
+    return text;
   };
 
   const saveConfig = async (patch, okMsg = "Настройки сохранены") => {
@@ -787,6 +862,11 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 ⭐ +{r.review_bonus_minutes}м за отзыв
                               </span>
                             )}
+                            {r.last_reset_at && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                                🔄 Сброшен {formatTs(r.last_reset_at)}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-zinc-400 mt-0.5">
                             {r.buyer || "Покупатель"}{r.chat_id ? ` · Чат #${r.chat_id}` : ""}
@@ -888,9 +968,9 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 setBusy(true);
                                 try {
                                   const next = await fulfillWaitingRentSteam(r.id, pickedAcc, null, true);
-                                  applyNewState(next, `Заказ #${r.order_id} выдан покупателю!`);
+                                  applyNewState(next, `Заказ #${r.order_id} выдан покупателю!`, "success", r.id);
                                 } catch (e) {
-                                  setNotice(formatWorkerError(e, "Не удалось выдать заказ"));
+                                  reportRentalError(r.id, e, "Не удалось выдать заказ");
                                 } finally {
                                   setBusy(false);
                                 }
@@ -936,14 +1016,24 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                         {!isWait && (
                           <button
                             type="button"
-                            disabled={busy || !r.chat_id}
+                            disabled={busy || (!r.chat_id && !r.buyer)}
                             onClick={async () => {
                               setBusy(true);
                               try {
                                 const res = await resendRentSteamCredentials(r.id);
-                                applyNewState(res.state, res.ok ? `Данные повторно отправлены в чат #${r.chat_id}` : "Не отправлено");
+                                const targetCid = res.chat_id || r.chat_id;
+                                if (res.ok) {
+                                  applyNewState(res.state, `Данные повторно отправлены в чат #${targetCid}`, "success", r.id);
+                                } else {
+                                  applyNewState(
+                                    res.state,
+                                    `Не удалось отправить данные: ${res.error || "проверьте авторизацию FunPay"}`,
+                                    "warn",
+                                    r.id
+                                  );
+                                }
                               } catch (e) {
-                                setNotice(formatWorkerError(e, "Ошибка отправки данных"));
+                                reportRentalError(r.id, e, "Ошибка отправки данных");
                               } finally {
                                 setBusy(false);
                               }
@@ -962,9 +1052,9 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 setBusy(true);
                                 try {
                                   const res = await sendRentSteamRentalCode(r.id);
-                                  applyNewState(res.state, `Код ${res.code} отправлен в чат #${r.chat_id}`);
+                                  applyNewState(res.state, `Код ${res.code} отправлен в чат #${r.chat_id}`, "success", r.id);
                                 } catch (e) {
-                                  setNotice(formatWorkerError(e, "Ошибка отправки кода"));
+                                  reportRentalError(r.id, e, "Ошибка отправки кода");
                                 } finally {
                                   setBusy(false);
                                 }
@@ -992,9 +1082,14 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 setBusy(true);
                                 try {
                                   const next = await pauseRentSteamRental(r.id, !r.paused);
-                                  applyNewState(next, r.paused ? `Аренда ${r.login} возобновлена` : `Аренда ${r.login} на паузе`);
+                                  applyNewState(
+                                    next,
+                                    r.paused ? `Аренда ${r.login} возобновлена` : `Аренда ${r.login} на паузе`,
+                                    "success",
+                                    r.id
+                                  );
                                 } catch (e) {
-                                  setNotice(formatWorkerError(e, "Ошибка паузы"));
+                                  reportRentalError(r.id, e, "Ошибка паузы");
                                 } finally {
                                   setBusy(false);
                                 }
@@ -1013,17 +1108,14 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={async () => {
-                              if (!window.confirm(`Перезапустить выдачу по заказу #${r.order_id} (${r.login}) с нуля и заново отправить данные покупателю?`)) return;
-                              setBusy(true);
-                              try {
-                                const next = await resetRentSteamRental(r.id, null, true);
-                                applyNewState(next, `Выдача #${r.order_id} перезапущена, данные отправлены`);
-                              } catch (e) {
-                                setNotice(formatWorkerError(e, "Ошибка перезапуска выдачи"));
-                              } finally {
-                                setBusy(false);
-                              }
+                            onClick={() => {
+                              setResetError("");
+                              setResetModal({
+                                rental: r,
+                                accountMode: "keep",
+                                accountId: "",
+                                notifyChat: true,
+                              });
                             }}
                             className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-[#27272A] text-xs text-sky-400 hover:border-sky-400"
                           >
@@ -1058,9 +1150,9 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 setBusy(true);
                                 try {
                                   const next = await finishRentSteamRental(r.id, true);
-                                  applyNewState(next, `Аренда ${r.login} завершена`);
+                                  applyNewState(next, `Аренда ${r.login} завершена`, "success", r.id);
                                 } catch (e) {
-                                  setNotice(formatWorkerError(e, "Ошибка завершения"));
+                                  reportRentalError(r.id, e, "Ошибка завершения");
                                 } finally {
                                   setBusy(false);
                                 }
@@ -1083,9 +1175,9 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                   chat_id: String(r.chat_id || ""),
                                   reason: `Добавлен из аренды #${r.order_id}`,
                                 });
-                                applyNewState(next, `${r.buyer} добавлен в чёрный список`);
+                                applyNewState(next, `${r.buyer} добавлен в чёрный список`, "success", r.id);
                               } catch (e) {
-                                setNotice(formatWorkerError(e, "Ошибка ЧС"));
+                                reportRentalError(r.id, e, "Ошибка ЧС");
                               } finally {
                                 setBusy(false);
                               }
@@ -1096,6 +1188,27 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                           </button>
                         )}
                       </div>
+
+                      {rentalFeedback && rentalFeedback.rentalId === r.id && (
+                        <div
+                          className={`rounded-xl border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+                            rentalFeedback.type === "error"
+                              ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                              : rentalFeedback.type === "warn"
+                              ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                              : "border-[#22C55E]/35 bg-[#22C55E]/10 text-[#22C55E]"
+                          }`}
+                        >
+                          <span>{rentalFeedback.text}</span>
+                          <button
+                            type="button"
+                            onClick={() => setRentalFeedback(null)}
+                            className="text-current opacity-70 hover:opacity-100 shrink-0"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      )}
 
                       {timeBoxOpen && !isWait && (
                         <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2.5 text-xs">
@@ -1137,10 +1250,12 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                       });
                                       applyNewState(
                                         next,
-                                        `Время для ${r.login} изменено (${b.label})${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`
+                                        `Время для ${r.login} изменено (${b.label})${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`,
+                                        "success",
+                                        r.id
                                       );
                                     } catch (e) {
-                                      setNotice(formatWorkerError(e, "Не удалось изменить время"));
+                                      reportRentalError(r.id, e, "Не удалось изменить время");
                                     } finally {
                                       setBusy(false);
                                     }
@@ -1184,10 +1299,12 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                       });
                                       applyNewState(
                                         next,
-                                        `Установлено ровно ${p.label} для ${r.login}${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`
+                                        `Установлено ровно ${p.label} для ${r.login}${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`,
+                                        "success",
+                                        r.id
                                       );
                                     } catch (e) {
-                                      setNotice(formatWorkerError(e, "Не удалось установить время"));
+                                      reportRentalError(r.id, e, "Не удалось установить время");
                                     } finally {
                                       setBusy(false);
                                     }
@@ -1228,11 +1345,13 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                     });
                                     applyNewState(
                                       next,
-                                      `Установлено ровно ${rawNum}${timeUnit === "h" ? "ч" : "м"} для ${r.login}${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`
+                                      `Установлено ровно ${rawNum}${timeUnit === "h" ? "ч" : "м"} для ${r.login}${timeNotify && r.chat_id ? ", покупатель уведомлён" : ""}`,
+                                      "success",
+                                      r.id
                                     );
                                     setTimeBoxOpen(false);
                                   } catch (e) {
-                                    setNotice(formatWorkerError(e, "Не удалось установить время"));
+                                    reportRentalError(r.id, e, "Не удалось установить время");
                                   } finally {
                                     setBusy(false);
                                   }
@@ -2539,11 +2658,21 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
         </div>
       </div>
 
-      {notice && (
-        <div className="rounded-xl border border-[#22C55E]/35 bg-[#22C55E]/10 px-3.5 py-2 text-xs text-[#22C55E]">
-          {notice}
-        </div>
-      )}
+      {notice && (() => {
+        const nObj = typeof notice === "string" ? { type: "success", text: notice } : notice;
+        const cls =
+          nObj.type === "error"
+            ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+            : nObj.type === "warn"
+            ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+            : "border-[#22C55E]/35 bg-[#22C55E]/10 text-[#22C55E]";
+        return (
+          <div className={`rounded-xl border px-3.5 py-2 text-xs flex items-center justify-between gap-2 ${cls}`}>
+            <span>{nObj.text}</span>
+            <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100 shrink-0">✕</button>
+          </div>
+        );
+      })()}
 
       {/* Сводка KPI */}
       <div className="grid grid-cols-2 sm:grid-cols-5 border border-[#1F1F24] rounded-2xl divide-x divide-[#1F1F24] bg-[#111114] overflow-hidden">
@@ -3380,10 +3509,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 setBusy(true);
                 try {
                   const next = await resetRentSteamRental(editModal.rental.id, null, editModal.notify_chat);
-                  applyNewState(next, `Аренда ${editModal.rental.login} начата заново`);
+                  handleResetResultFeedback(next, editModal.rental, editModal.notify_chat);
                   setEditModal(null);
                 } catch (e) {
-                  setNotice(formatWorkerError(e, "Ошибка сброса"));
+                  reportRentalError(editModal.rental.id, e, "Ошибка сброса");
                 } finally {
                   setBusy(false);
                 }
@@ -3404,10 +3533,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                       rating: 5,
                       notify_chat: editModal.notify_chat,
                     });
-                    applyNewState(next, "Бонус за отзыв начислен");
+                    applyNewState(next, "Бонус за отзыв начислен", "success", editModal.rental.id);
                     setEditModal(null);
                   } catch (e) {
-                    setNotice(formatWorkerError(e, "Не удалось начислить бонус"));
+                    reportRentalError(editModal.rental.id, e, "Не удалось начислить бонус");
                   } finally {
                     setBusy(false);
                   }
@@ -3430,10 +3559,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     account_id: editModal.account_id,
                     notify_chat: editModal.notify_chat,
                   });
-                  applyNewState(next, `Изменения по #${editModal.rental.order_id} сохранены`);
+                  applyNewState(next, `Изменения по #${editModal.rental.order_id} сохранены`, "success", editModal.rental.id);
                   setEditModal(null);
                 } catch (e) {
-                  setNotice(formatWorkerError(e, "Ошибка сохранения"));
+                  reportRentalError(editModal.rental.id, e, "Ошибка сохранения");
                 } finally {
                   setBusy(false);
                 }
@@ -3460,10 +3589,15 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                   setBusy(true);
                   try {
                     const res = await sendCustomRentSteamMessage(editModal.rental.id, editModal.custom_msg);
-                    applyNewState(res.state, res.ok ? "Сообщение отправлено в чат" : "Не отправлено");
+                    applyNewState(
+                      res.state,
+                      res.ok ? "Сообщение отправлено в чат" : "Сообщение не отправлено",
+                      res.ok ? "success" : "warn",
+                      editModal.rental.id
+                    );
                     setEditModal((prev) => ({ ...prev, custom_msg: "" }));
                   } catch (e) {
-                    setNotice(formatWorkerError(e, "Ошибка отправки сообщения"));
+                    reportRentalError(editModal.rental.id, e, "Ошибка отправки сообщения");
                   } finally {
                     setBusy(false);
                   }
@@ -3476,6 +3610,139 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
           </div>
         </Modal>
       )}
+
+      {/* Модал перезапуска выдачи заново */}
+      {resetModal && (() => {
+        const rr = resetModal.rental;
+        const grpObj = groupMap[rr.group_id];
+        const freeSameGroup = accounts.filter(
+          (a) => a.status === "free" && a.id !== rr.account_id && a.group_id === rr.group_id
+        );
+        const freeOther = accounts.filter(
+          (a) => a.status === "free" && a.id !== rr.account_id && a.group_id !== rr.group_id
+        );
+        const freeChoices = [...freeSameGroup, ...freeOther];
+        const plannedMin = Number(rr.planned_minutes || grpObj?.rent_minutes || 60);
+        return (
+          <Modal onClose={() => !busy && setResetModal(null)} maxWidth="max-w-md">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-bold text-white">
+                🔄 Начать выдачу заново — #{rr.order_id || "MANUAL"}
+              </div>
+              <button type="button" disabled={busy} onClick={() => setResetModal(null)} className="text-zinc-400 hover:text-white">
+                ✕
+              </button>
+            </div>
+            <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 text-xs text-zinc-300 space-y-1">
+              <div>• Таймер аренды обнулится и запустится заново на <b className="text-white">{plannedMin} мин.</b></div>
+              <div>• Счётчики кодов Guard, продлений, бонуса и напоминаний сбросятся.</div>
+              <div>• Статус заказа вернётся в <b className="text-[#22C55E]">«Активна»</b>.</div>
+            </div>
+            <div className="space-y-2 text-xs">
+              <div className="text-[11px] text-zinc-400">Какой Steam-аккаунт использовать:</div>
+              <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
+                <input
+                  type="radio"
+                  name="resetAccMode"
+                  checked={resetModal.accountMode === "keep"}
+                  onChange={() => setResetModal({ ...resetModal, accountMode: "keep", accountId: "" })}
+                />
+                <span>Оставить текущий ({rr.login || "автоподбор свободного"})</span>
+              </label>
+              {freeSameGroup.length > 0 && (
+                <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="resetAccMode"
+                    checked={resetModal.accountMode === "auto_new"}
+                    onChange={() => setResetModal({ ...resetModal, accountMode: "auto_new", accountId: "" })}
+                  />
+                  <span>Выдать другой свободный из «{rr.group_name || "группы"}»</span>
+                </label>
+              )}
+              {freeChoices.length > 0 && (
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="resetAccMode"
+                      checked={resetModal.accountMode === "pick"}
+                      onChange={() =>
+                        setResetModal({
+                          ...resetModal,
+                          accountMode: "pick",
+                          accountId: resetModal.accountId || freeChoices[0]?.id || "",
+                        })
+                      }
+                    />
+                    <span>Выбрать конкретный свободный аккаунт</span>
+                  </label>
+                  {resetModal.accountMode === "pick" && (
+                    <select
+                      value={resetModal.accountId}
+                      onChange={(e) => setResetModal({ ...resetModal, accountId: e.target.value })}
+                      className={`${inputCls} [color-scheme:dark]`}
+                    >
+                      {freeChoices.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.login} ({groupMap[a.group_id]?.name || "без группы"})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+            </div>
+            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={resetModal.notifyChat}
+                onChange={(e) => setResetModal({ ...resetModal, notifyChat: e.target.checked })}
+              />
+              Отправить логин, пароль и инструкцию покупателю в чат FunPay
+            </label>
+            {resetError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {resetError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setResetModal(null)}
+                className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setResetError("");
+                  try {
+                    const next = await resetRentSteamRental(rr.id, null, resetModal.notifyChat, {
+                      newAccount: resetModal.accountMode === "auto_new",
+                      accountId: resetModal.accountMode === "pick" ? resetModal.accountId : "",
+                    });
+                    handleResetResultFeedback(next, rr, resetModal.notifyChat);
+                    setResetModal(null);
+                  } catch (e) {
+                    const msg = reportRentalError(rr.id, e, "Ошибка перезапуска выдачи");
+                    setResetError(msg);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-sky-400 text-[#09090B] text-xs font-semibold hover:brightness-110 disabled:opacity-50"
+              >
+                {busy ? "Перезапуск..." : "🔄 Перезапустить выдачу"}
+              </button>
+            </div>
+          </Modal>
+        );
+      })()}
     </div>
   );
 }
