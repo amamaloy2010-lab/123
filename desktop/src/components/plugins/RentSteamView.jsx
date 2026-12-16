@@ -393,6 +393,47 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
     }
   };
 
+  const handleFinishResultFeedback = (next, rental) => {
+    const fr = next?.finish_result;
+    if (!fr) {
+      applyNewState(next, `Аренда ${rental.login} завершена`, "success", rental.id);
+      return;
+    }
+    const loginTxt = fr.account_login || rental.login || "аккаунт";
+    if (fr.password_rotated) {
+      applyNewState(
+        next,
+        `Аренда ${loginTxt} завершена, пароль Steam автоматически изменён` +
+          (fr.account_status === "free" ? " и аккаунт возвращён в продажу" : ""),
+        "success",
+        rental.id
+      );
+    } else if (fr.password_attempted && fr.password_error) {
+      applyNewState(
+        next,
+        `Аренда ${loginTxt} завершена, но пароль Steam НЕ сменился: ${fr.password_error}`,
+        "error",
+        rental.id
+      );
+    } else if (!fr.auto_change_enabled) {
+      applyNewState(
+        next,
+        `Аренда ${loginTxt} завершена без смены пароля (автосмена отключена в настройках)`,
+        "warn",
+        rental.id
+      );
+    } else if (fr.skipped_reason) {
+      applyNewState(
+        next,
+        `Аренда ${loginTxt} завершена (${fr.skipped_reason})`,
+        "warn",
+        rental.id
+      );
+    } else {
+      applyNewState(next, `Аренда ${loginTxt} завершена`, "success", rental.id);
+    }
+  };
+
   const reportRentalError = (rentalId, err, fallback) => {
     const text = formatWorkerError(err, fallback);
     setBanner(text, "error");
@@ -774,6 +815,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                   filteredQueueRentals.map((r) => {
                     const isSel = selectedRental?.id === r.id;
                     const isAct = r.status === "active" && (r.paused || Number(r.expires_at || 0) > nowSec);
+                    const isOverdueAct = r.status === "active" && !isAct;
                     const isWait = r.status === "waiting";
                     const leftSec = r.paused ? Number(r.paused_remaining_sec || 0) : Math.max(0, Number(r.expires_at || nowSec) - nowSec);
                     const badgeTxt = isWait
@@ -782,6 +824,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                       ? r.paused
                         ? "Пауза"
                         : formatLeft(leftSec)
+                      : isOverdueAct
+                      ? enabled
+                        ? "Завершается..."
+                        : "Вышло время"
                       : r.status === "cancelled"
                       ? "Возврат"
                       : r.status === "finished"
@@ -793,6 +839,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                       ? r.paused
                         ? "text-amber-400"
                         : "text-[#22C55E]"
+                      : isOverdueAct
+                      ? "text-amber-400"
                       : r.status === "cancelled"
                       ? "text-rose-400"
                       : "text-zinc-400";
@@ -826,7 +874,9 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 ) : (() => {
                   const r = selectedRental;
                   const isAct = r.status === "active" && (r.paused || Number(r.expires_at || 0) > nowSec);
+                  const isOverdueActive = r.status === "active" && !isAct;
                   const isWait = r.status === "waiting";
+                  const rentAcc = accounts.find((a) => a.id === r.account_id);
                   const startTs = Number(r.started_at || nowSec);
                   const expTs = Number(r.expires_at || nowSec);
                   const totalSpan = Math.max(60, expTs - startTs);
@@ -891,11 +941,21 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                               ? "Нажмите «Выдать аккаунт» после выбора"
                               : r.status === "cancelled"
                               ? "Возврат по заказу"
+                              : isOverdueActive
+                              ? enabled
+                                ? "Время вышло — ожидается фоновая обработка завершения..."
+                                : "Время вышло, но автоаренда остановлена — нажмите «⏹ Завершить и вернуть»"
+                              : rentAcc?.password_changing
+                              ? "Идёт автоматическая смена пароля Steam..."
+                              : rentAcc?.last_password_error
+                              ? `Пароль Steam НЕ изменён: ${rentAcc.last_password_error}`
+                              : rentAcc?.status === "check_needed"
+                              ? "Аренда завершена, аккаунт в «Нужна проверка»"
                               : "Аренда завершена, аккаунт возвращён",
                           },
                         ].map((st, idx) => {
-                          const done = idx < stepIdx || (!isAct && !isWait);
-                          const activeStep = idx === stepIdx && (isAct || isWait);
+                          const done = idx < stepIdx || (!isAct && !isWait && !isOverdueActive && !rentAcc?.password_changing && !rentAcc?.last_password_error);
+                          const activeStep = (idx === stepIdx && (isAct || isWait)) || (idx === 3 && (isOverdueActive || rentAcc?.password_changing));
                           return (
                             <div key={st.t} className="flex items-start gap-2.5">
                               <span
@@ -941,6 +1001,56 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                       {isAct && (
                         <div className="h-1.5 w-full bg-[#18181D] rounded-full overflow-hidden">
                           <div className={`h-full ${barColor} transition-all duration-500`} style={{ width: `${pct}%` }} />
+                        </div>
+                      )}
+
+                      {!isWait && rentAcc?.password_changing && (
+                        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                          🔐 Выполняется автоматическая смена пароля Steam для <b>{rentAcc.login}</b>...
+                        </div>
+                      )}
+
+                      {!isWait && rentAcc && !rentAcc.password_changing && rentAcc.last_password_error && (
+                        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            ⚠️ Пароль Steam для <b>{rentAcc.login}</b> не изменён: {rentAcc.last_password_error}
+                          </span>
+                          {rentAcc.status !== "rented" && rentAcc.has_mafile_secrets && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                setBanner(`Повторно меняем пароль Steam для ${rentAcc.login}...`, "info");
+                                try {
+                                  const next = await changeRentSteamPassword(rentAcc.id, {
+                                    generate_password: true,
+                                    return_to_sale: rentAcc.status === "check_needed" ? true : null,
+                                  });
+                                  applyNewState(next, `🔐 Пароль Steam для ${rentAcc.login} обновлён!`, "success", r.id);
+                                } catch (e) {
+                                  reportRentalError(r.id, e, "Не удалось сменить пароль Steam");
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-cyan-500/40 text-[11px] text-cyan-300 hover:border-cyan-400 shrink-0"
+                            >
+                              🔐 Повторить смену пароля
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {!isWait && rentAcc && !rentAcc.password_changing && !rentAcc.last_password_error && cfg.auto_change_password !== false && !rentAcc.has_mafile_secrets && (
+                        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                          ⚠️ У аккаунта <b>{rentAcc.login}</b> не заполнены <code>shared_secret</code> / <code>identity_secret</code> из <code>.maFile</code> — автосмена пароля не сможет запуститься.
+                        </div>
+                      )}
+
+                      {isOverdueActive && !enabled && (
+                        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                          ⏸ Время аренды вышло, но автоаренда остановлена — нажмите «⏹ Завершить и вернуть», чтобы завершить заказ и сменить пароль Steam.
                         </div>
                       )}
 
@@ -1122,7 +1232,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                             🔄 Начать выдачу заново
                           </button>
                         )}
-                        {isAct && (
+                        {r.status === "active" && (
                           <>
                             <button
                               type="button"
@@ -1150,7 +1260,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 setBusy(true);
                                 try {
                                   const next = await finishRentSteamRental(r.id, true);
-                                  applyNewState(next, `Аренда ${r.login} завершена`, "success", r.id);
+                                  handleFinishResultFeedback(next, r);
                                 } catch (e) {
                                   reportRentalError(r.id, e, "Ошибка завершения");
                                 } finally {
@@ -1885,7 +1995,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                             title="Автоматически войти в Steam по .maFile, подтвердить и сменить пароль на новый"
                             onClick={async () => {
                               setBusy(true);
-                              setNotice(`Меняем пароль Steam для ${acc.login}...`);
+                              setBanner(`Меняем пароль Steam для ${acc.login}...`, "info");
                               try {
                                 const next = await changeRentSteamPassword(acc.id, {
                                   generate_password: true,
@@ -1893,7 +2003,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 });
                                 applyNewState(next, `🔐 Пароль Steam для ${acc.login} обновлён!`);
                               } catch (e) {
-                                setNotice(formatWorkerError(e, "Не удалось сменить пароль Steam"));
+                                setBanner(formatWorkerError(e, "Не удалось сменить пароль Steam"), "error");
                               } finally {
                                 setBusy(false);
                               }
@@ -2665,6 +2775,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
             ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
             : nObj.type === "warn"
             ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+            : nObj.type === "info"
+            ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
             : "border-[#22C55E]/35 bg-[#22C55E]/10 text-[#22C55E]";
         return (
           <div className={`rounded-xl border px-3.5 py-2 text-xs flex items-center justify-between gap-2 ${cls}`}>

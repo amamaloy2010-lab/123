@@ -19,9 +19,10 @@ import struct
 import time
 import uuid
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
+from yarl import URL
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -272,23 +273,26 @@ class SteamPasswordChanger:
         self.help_url = base_help_url.rstrip("/")
         self.timeout_sec = float(timeout_sec)
         self._time_offset = 0
+        self._last_totp_chunk = -1
+        self._access_token = ""
 
-    def _get_sessionid(self, session: aiohttp.ClientSession, url: str) -> str:
+    def _get_cookie_value(self, session: aiohttp.ClientSession, name: str, url: str) -> str:
         host = (urlparse(url).hostname or "").lower()
-        fallback = ""
+        domainless = ""
         for cookie in session.cookie_jar:
-            if cookie.key != "sessionid":
+            if cookie.key != name:
                 continue
             dom = str(cookie.get("domain") or "").lstrip(".").lower()
             if not dom:
-                if not fallback:
-                    fallback = cookie.value
+                if not domainless:
+                    domainless = cookie.value
                 continue
             if host == dom or host.endswith("." + dom):
                 return cookie.value
-            if not fallback:
-                fallback = cookie.value
-        return fallback
+        return domainless
+
+    def _get_sessionid(self, session: aiohttp.ClientSession, url: str) -> str:
+        return self._get_cookie_value(session, "sessionid", url)
 
     async def _server_time(self, session: aiohttp.ClientSession) -> int:
         try:
@@ -321,11 +325,13 @@ class SteamPasswordChanger:
             raise SteamPasswordChangeError("Steam не вернул RSA-ключ авторизации")
         return mod, exp, ts
 
-    async def _login_to_steam(self, session: aiohttp.ClientSession) -> None:
-        # Step 1: Hydrate initial sessionid cookie
-        async with session.get(self.community_url, headers={"User-Agent": BROWSER_UA}) as resp:
-            await resp.read()
-
+    async def _authenticate_jwt(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        platform_type: int = 2,
+        website_id: str = "Community",
+    ) -> tuple[str, str]:
         mod, exp, rsa_ts = await self._get_auth_rsa_key(session)
         enc_pwd = rsa_encrypt_pkcs1_v15(self.old_password, mod, exp)
 
@@ -335,9 +341,9 @@ class SteamPasswordChanger:
             _pb_field_str(3, enc_pwd),
             _pb_field_varint(4, rsa_ts),
             _pb_field_varint(5, 1),  # remember_login = True
-            _pb_field_varint(6, 2),  # k_EAuthTokenPlatformType_WebBrowser = 2
+            _pb_field_varint(6, platform_type),  # 2 = WebBrowser, 3 = MobileApp
             _pb_field_varint(7, 1),  # k_ESessionPersistence_Persistent = 1
-            _pb_field_str(8, "Community"),
+            _pb_field_str(8, website_id),
         ])
         async with session.post(
             f"{self.api_url}/IAuthenticationService/BeginAuthSessionViaCredentials/v1",
@@ -367,9 +373,15 @@ class SteamPasswordChanger:
         if not client_id or not request_id:
             raise SteamPasswordChangeError("Steam не выдал auth session (возможно неверный пароль или капча)")
 
-        # If DeviceCode (3) is required/allowed, submit TOTP using shared_secret
         if 3 in allowed_types or not allowed_types:
             server_ts = await self._server_time(session)
+            cur_chunk = int(server_ts) // 30
+            if self._last_totp_chunk == cur_chunk:
+                wait_sec = 31 - (int(server_ts) % 30)
+                await asyncio.sleep(max(1, min(32, wait_sec)))
+                server_ts = await self._server_time(session)
+                cur_chunk = int(server_ts) // 30
+            self._last_totp_chunk = cur_chunk
             code = generate_totp_code(self.shared_secret, server_ts)
             upd_req = b"".join([
                 _pb_field_varint(1, client_id),
@@ -388,6 +400,7 @@ class SteamPasswordChanger:
             raise SteamPasswordChangeError("На аккаунте включён Steam Guard по почте вместо мобильного .maFile")
 
         refresh_token = ""
+        access_token = ""
         for attempt in range(4):
             poll_req = b"".join([
                 _pb_field_varint(1, client_id),
@@ -404,7 +417,9 @@ class SteamPasswordChanger:
                 poll_raw = await resp.read()
             poll_fields = _pb_decode(poll_raw)
             rt_bytes = _pb_first(poll_fields, 3, b"") or b""
+            at_bytes = _pb_first(poll_fields, 4, b"") or b""
             refresh_token = rt_bytes.decode("utf-8", errors="ignore")
+            access_token = at_bytes.decode("utf-8", errors="ignore")
             if refresh_token:
                 break
             if attempt < 3:
@@ -412,6 +427,18 @@ class SteamPasswordChanger:
 
         if not refresh_token:
             raise SteamPasswordChangeError("Steam не вернул refresh_token после ввода кода Steam Guard")
+        return refresh_token, access_token
+
+    async def _login_to_steam(self, session: aiohttp.ClientSession) -> None:
+        # Step 1: Hydrate initial sessionid cookie
+        async with session.get(self.community_url, headers={"User-Agent": BROWSER_UA}) as resp:
+            await resp.read()
+
+        refresh_token, access_token = await self._authenticate_jwt(
+            session, platform_type=2, website_id="Community"
+        )
+        if access_token:
+            self._access_token = access_token
 
         comm_sessionid = self._get_sessionid(session, self.community_url) or secrets.token_hex(12)
         async with session.post(
@@ -445,14 +472,39 @@ class SteamPasswordChanger:
                     "auth": str(t_params.get("auth") or ""),
                     "steamID": str(self.steam_id),
                 },
-                headers={"User-Agent": BROWSER_UA},
+                headers={
+                    "User-Agent": BROWSER_UA,
+                    "Origin": self.community_url,
+                    "Referer": f"{self.community_url}/",
+                },
             ) as resp:
                 await resp.read()
 
+        # Ensure help.steampowered.com and store.steampowered.com have steamLoginSecure before warm-up GETs
+        comm_sls = self._get_cookie_value(session, "steamLoginSecure", self.community_url)
+        if not comm_sls and self.steam_id and self._access_token:
+            comm_sls = f"{self.steam_id}%7C%7C{self._access_token}"
+        if comm_sls:
+            for dom_u in (self.store_url, self.help_url):
+                if not self._get_cookie_value(session, "steamLoginSecure", dom_u):
+                    session.cookie_jar.update_cookies(
+                        {"steamLoginSecure": comm_sls},
+                        response_url=URL(dom_u),
+                    )
+
         # Touch store and help domains so sessionid cookies are initialized on them
-        for domain_url in (self.store_url, f"{self.help_url}/en/"):
-            async with session.get(domain_url, headers={"User-Agent": BROWSER_UA}) as resp:
-                await resp.read()
+        for base_u, init_u in (
+            (self.community_url, self.community_url),
+            (self.store_url, self.store_url),
+            (self.help_url, f"{self.help_url}/en/"),
+        ):
+            session.cookie_jar.update_cookies(
+                {"Steam_Language": "english"},
+                response_url=URL(base_u),
+            )
+            if init_u != self.community_url:
+                async with session.get(init_u, headers={"User-Agent": BROWSER_UA}) as resp:
+                    await resp.read()
 
     async def _json_call(
         self,
@@ -484,19 +536,105 @@ class SteamPasswordChanger:
         except Exception as exc:
             err = _extract_html_error(text)
             raise SteamPasswordChangeError(err or f"{stage}: некорректный ответ сервера") from exc
-        if isinstance(payload, dict) and payload.get("errorMsg"):
-            raise SteamPasswordChangeError(str(payload["errorMsg"]))
+        if isinstance(payload, dict):
+            if payload.get("errorMsg"):
+                raise SteamPasswordChangeError(str(payload["errorMsg"]))
+            if payload.get("error") and isinstance(payload["error"], str):
+                raise SteamPasswordChangeError(str(payload["error"]))
+            suc = payload.get("success")
+            if suc is False:
+                err_txt = str(payload.get("message") or payload.get("msg") or "Steam вернул success=false")
+                raise SteamPasswordChangeError(f"{stage}: {err_txt}")
+            if isinstance(suc, int) and not isinstance(suc, bool) and suc != 1:
+                hint = _ERESULT_HINTS.get(suc, f"EResult={suc}")
+                raise SteamPasswordChangeError(f"{stage}: {hint}")
         return payload if isinstance(payload, dict) else {}
+
+    async def _get_rsa_key_for_help(
+        self,
+        session: aiohttp.ClientSession,
+        help_sid: str,
+        stage: str,
+    ) -> tuple[str, str, str]:
+        try:
+            rsa = await self._json_call(
+                session,
+                "POST",
+                f"{self.help_url}/en/login/getrsakey/",
+                data={"sessionid": help_sid, "username": self.login},
+                stage=stage,
+            )
+            mod = str(rsa.get("publickey_mod") or "").strip()
+            exp = str(rsa.get("publickey_exp") or "").strip()
+            ts = str(rsa.get("timestamp") or "").strip()
+            if mod and exp:
+                return mod, exp, ts
+        except Exception:
+            pass
+        mod, exp, ts_int = await self._get_auth_rsa_key(session)
+        return mod, exp, str(ts_int)
+
+    @staticmethod
+    def _extract_wizard_params(html_body: str, real_url: Any) -> dict[str, str]:
+        q = real_url.query if real_url else {}
+        s_val = str(q.get("s") or "").strip()
+        acc_val = str(q.get("account") or "").strip()
+        reset_val = str(q.get("reset") or "").strip()
+        issue_val = str(q.get("issueid") or "").strip()
+        lost_val = str(q.get("lost") or "").strip()
+
+        if not s_val or not acc_val:
+            for m in re.finditer(
+                r"(?:HelpWithLoginInfoEnterCode|HelpWithLoginInfoReset|HelpChangePassword)\?([^\"'<>\s]+)",
+                html_body or "",
+                flags=re.I,
+            ):
+                qs = parse_qs(html_lib.unescape(m.group(1)))
+                cand_s = str((qs.get("s") or [""])[0]).strip()
+                cand_acc = str((qs.get("account") or [""])[0]).strip()
+                if cand_s and cand_acc:
+                    s_val = cand_s
+                    acc_val = cand_acc
+                    reset_val = reset_val or str((qs.get("reset") or [""])[0]).strip()
+                    issue_val = issue_val or str((qs.get("issueid") or [""])[0]).strip()
+                    lost_val = lost_val or str((qs.get("lost") or [""])[0]).strip()
+                    break
+
+        if not s_val or not acc_val:
+            m_sa = re.search(
+                r"[?&]s=(\d+)&(?:amp;)?account=([^&\"'\s<>]+)",
+                html_body or "",
+                flags=re.I,
+            )
+            if m_sa:
+                s_val = m_sa.group(1).strip()
+                acc_val = html_lib.unescape(m_sa.group(2)).strip()
+
+        g_sid = ""
+        m_sid = re.search(r"g_sessionID\s*=\s*[\"']([^\"']+)[\"']", html_body or "")
+        if m_sid:
+            g_sid = m_sid.group(1).strip()
+
+        return {
+            "s": s_val,
+            "account": acc_val,
+            "reset": reset_val or "1",
+            "issueid": issue_val,
+            "lost": lost_val or "0",
+            "g_sessionID": g_sid,
+        }
 
     async def _confirm_password_change_in_mobileconf(
         self,
         session: aiohttp.ClientSession,
-        creator_id: int,
+        creator_id: str,
     ) -> bool:
         if not self.steam_id:
             raise SteamPasswordChangeError("Не определён SteamID64 аккаунта для мобильного подтверждения")
 
         last_err = ""
+        mobile_refreshed = False
+        now_start = int(time.time())
         for attempt in range(6):
             server_ts = await self._server_time(session)
             conf_hash = build_confirmation_hash(self.identity_secret, server_ts, tag="conf")
@@ -519,45 +657,85 @@ class SteamPasswordChanger:
                 headers={"User-Agent": BROWSER_UA},
             ) as resp:
                 txt = await resp.text()
+                http_status = resp.status
             try:
                 res = json.loads(txt)
             except Exception:
                 res = {}
 
-            if res.get("success") is False:
+            if res.get("needauth") and not mobile_refreshed:
+                mobile_refreshed = True
+                try:
+                    _, mob_at = await self._authenticate_jwt(
+                        session, platform_type=3, website_id="Mobile"
+                    )
+                    if mob_at and self.steam_id:
+                        session.cookie_jar.update_cookies(
+                            {"steamLoginSecure": f"{self.steam_id}%7C%7C{mob_at}"},
+                            response_url=URL(self.community_url),
+                        )
+                        continue
+                except Exception as mob_exc:
+                    last_err = f"mobileconf needauth ({mob_exc})"
+            if res.get("needauth"):
+                last_err = "Steam mobileconf отклонил сессию (needauth=true)"
+            elif res.get("success") is False:
                 last_err = str(res.get("message") or res.get("detail") or "mobileconf error")
             else:
-                for conf in res.get("conf") or []:
-                    if str(conf.get("creator_id") or "") == str(creator_id):
-                        allow_ts = await self._server_time(session)
-                        allow_hash = build_confirmation_hash(self.identity_secret, allow_ts, tag="allow")
-                        async with session.get(
-                            f"{self.community_url}/mobileconf/ajaxop",
-                            cookies={
-                                "mobileClient": "ios",
-                                "mobileClientVersion": "2.0.20",
-                            },
-                            params={
-                                "op": "allow",
-                                "p": self.device_id,
-                                "a": str(self.steam_id),
-                                "k": allow_hash,
-                                "t": str(allow_ts),
-                                "m": "react",
-                                "tag": "allow",
-                                "cid": str(conf.get("id") or ""),
-                                "ck": str(conf.get("nonce") or ""),
-                            },
-                            headers={"User-Agent": BROWSER_UA},
-                        ) as op_resp:
-                            op_txt = await op_resp.text()
-                        try:
-                            op_json = json.loads(op_txt)
-                        except Exception:
-                            op_json = {}
-                        if op_json.get("success"):
-                            return True
-                        last_err = str(op_json.get("message") or "Не удалось подтвердить смену пароля")
+                confs = res.get("conf") or []
+                target_conf = next(
+                    (c for c in confs if str(c.get("creator_id") or "").strip() == str(creator_id).strip()),
+                    None,
+                )
+                if target_conf is None:
+                    for c in confs:
+                        ctype = int(c.get("type") or 0) if str(c.get("type") or "").isdigit() else 0
+                        ctime = int(c.get("creation_time") or 0) if str(c.get("creation_time") or "").isdigit() else 0
+                        htext = f"{c.get('headline') or ''} {' '.join(c.get('summary') or [])}".lower()
+                        if ctype in (2, 3):
+                            continue
+                        if ctype in (5, 6, 12) or (
+                            ctime >= (now_start - 180)
+                            and any(k in htext for k in ("password", "recover", "парол", "восстанов", "account"))
+                        ):
+                            target_conf = c
+                            break
+                if target_conf is not None:
+                    allow_ts = await self._server_time(session)
+                    allow_hash = build_confirmation_hash(self.identity_secret, allow_ts, tag="allow")
+                    async with session.get(
+                        f"{self.community_url}/mobileconf/ajaxop",
+                        cookies={
+                            "mobileClient": "ios",
+                            "mobileClientVersion": "2.0.20",
+                            "steamid": str(self.steam_id),
+                            "Steam_Language": "english",
+                        },
+                        params={
+                            "op": "allow",
+                            "p": self.device_id,
+                            "a": str(self.steam_id),
+                            "k": allow_hash,
+                            "t": str(allow_ts),
+                            "m": "react",
+                            "tag": "allow",
+                            "cid": str(target_conf.get("id") or ""),
+                            "ck": str(target_conf.get("nonce") or ""),
+                        },
+                        headers={"User-Agent": BROWSER_UA},
+                    ) as op_resp:
+                        op_txt = await op_resp.text()
+                    try:
+                        op_json = json.loads(op_txt)
+                    except Exception:
+                        op_json = {}
+                    if op_json.get("success"):
+                        return True
+                    last_err = str(op_json.get("message") or op_json.get("detail") or "Не удалось подтвердить смену пароля")
+                elif http_status >= 400:
+                    last_err = f"mobileconf HTTP {http_status}"
+                elif confs:
+                    last_err = f"В mobileconf есть {len(confs)} подтв., но ни одно не совпало с creator_id={creator_id}"
             if attempt < 5:
                 await asyncio.sleep(2.0)
 
@@ -596,7 +774,7 @@ class SteamPasswordChanger:
 
             # 1. Start HelpChangePassword wizard
             async with session.get(
-                f"{self.help_url}/wizard/HelpChangePassword",
+                f"{self.help_url}/en/wizard/HelpChangePassword",
                 params={"redir": "store/account/"},
                 headers={
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -606,20 +784,28 @@ class SteamPasswordChanger:
                 allow_redirects=True,
             ) as resp:
                 html_body = await resp.text()
-                q = resp.real_url.query if resp.real_url else {}
-                s_val = str(q.get("s") or "").strip()
-                acc_val = str(q.get("account") or "").strip()
-                reset_val = str(q.get("reset") or "1").strip()
-                issue_val = str(q.get("issueid") or "").strip()
-                lost_val = str(q.get("lost") or "0").strip()
+                wiz = self._extract_wizard_params(html_body, resp.real_url)
+                final_url_str = str(resp.real_url or "")
+
+            s_val = wiz["s"]
+            acc_val = wiz["account"]
+            reset_val = wiz["reset"]
+            issue_val = wiz["issueid"]
+            lost_val = wiz["lost"]
 
             if not s_val or not acc_val:
                 html_err = _extract_html_error(html_body)
+                if not html_err and ("login" in final_url_str.lower() or "HelpWithLogin" in final_url_str):
+                    html_err = "Steam отклонил веб-сессию на help.steampowered.com (требуется повторная авторизация)"
                 raise SteamPasswordChangeError(
                     html_err or "Steam не открыл форму смены пароля (возможно, сессия отклонена или сработал лимит)"
                 )
 
-            help_sid = self._get_sessionid(session, self.help_url) or self._get_sessionid(session, self.community_url)
+            help_sid = (
+                wiz["g_sessionID"]
+                or self._get_sessionid(session, self.help_url)
+                or self._get_sessionid(session, self.community_url)
+            )
             referer_url = (
                 f"{self.help_url}/en/wizard/HelpWithLoginInfoEnterCode"
                 f"?s={s_val}&account={acc_val}&reset={reset_val}&lost={lost_val}&issueid={issue_val}"
@@ -643,7 +829,7 @@ class SteamPasswordChanger:
                 await resp.read()
 
             # 3. Trigger mobile confirmation request (method=8)
-            send_res = await self._json_call(
+            await self._json_call(
                 session,
                 "POST",
                 f"{self.help_url}/en/wizard/AjaxSendAccountRecoveryCode",
@@ -659,31 +845,40 @@ class SteamPasswordChanger:
                 referer=referer_url,
                 stage="Отправка подтверждения смены пароля",
             )
-            suc = send_res.get("success")
-            if isinstance(suc, int) and not isinstance(suc, bool) and suc != 1:
-                hint = _ERESULT_HINTS.get(suc, f"EResult={suc}")
-                raise SteamPasswordChangeError(f"AjaxSendAccountRecoveryCode: {hint}")
 
             # 4. Approve mobile confirmation using identity_secret
-            await self._confirm_password_change_in_mobileconf(session, int(s_val))
+            await self._confirm_password_change_in_mobileconf(session, s_val)
 
             # 5. Poll confirmation & advance recovery wizard
-            await self._json_call(
-                session,
-                "POST",
-                f"{self.help_url}/en/wizard/AjaxPollAccountRecoveryConfirmation",
-                data={
-                    "sessionid": help_sid,
-                    "wizard_ajax": "1",
-                    "s": s_val,
-                    "reset": reset_val,
-                    "lost": lost_val,
-                    "method": "8",
-                    "issueid": issue_val,
-                    "gamepad": "0",
-                },
-                stage="Опрос подтверждения Steam",
-            )
+            last_poll_exc: SteamPasswordChangeError | None = None
+            for poll_attempt in range(5):
+                try:
+                    await self._json_call(
+                        session,
+                        "POST",
+                        f"{self.help_url}/en/wizard/AjaxPollAccountRecoveryConfirmation",
+                        data={
+                            "sessionid": help_sid,
+                            "wizard_ajax": "1",
+                            "s": s_val,
+                            "reset": reset_val,
+                            "lost": lost_val,
+                            "method": "8",
+                            "issueid": issue_val,
+                            "gamepad": "0",
+                        },
+                        referer=referer_url,
+                        stage="Опрос подтверждения Steam",
+                    )
+                    last_poll_exc = None
+                    break
+                except SteamPasswordChangeError as exc:
+                    last_poll_exc = exc
+                    if poll_attempt < 4:
+                        await asyncio.sleep(1.0)
+            if last_poll_exc is not None:
+                raise last_poll_exc
+
             await self._json_call(
                 session,
                 "GET",
@@ -699,6 +894,7 @@ class SteamPasswordChanger:
                     "wizard_ajax": 1,
                     "gamepad": 0,
                 },
+                referer=referer_url,
                 stage="Проверка восстановления Steam",
             )
             await self._json_call(
@@ -714,18 +910,15 @@ class SteamPasswordChanger:
                     "issueid": issue_val,
                     "lost": "2",
                 },
+                referer=referer_url,
                 stage="Переход к проверке текущего пароля",
             )
 
             # 6. Verify old password on help.steampowered.com
-            rsa1 = await self._json_call(
-                session,
-                "POST",
-                f"{self.help_url}/en/login/getrsakey/",
-                data={"sessionid": help_sid, "username": self.login},
-                stage="Получение RSA ключа (старый пароль)",
+            mod1, exp1, ts1 = await self._get_rsa_key_for_help(
+                session, help_sid, "Получение RSA ключа (старый пароль)"
             )
-            enc_old = rsa_encrypt_pkcs1_v15(self.old_password, rsa1["publickey_mod"], rsa1["publickey_exp"])
+            enc_old = rsa_encrypt_pkcs1_v15(self.old_password, mod1, exp1)
             await self._json_call(
                 session,
                 "POST",
@@ -736,8 +929,9 @@ class SteamPasswordChanger:
                     "lost": "2",
                     "reset": "1",
                     "password": enc_old,
-                    "rsatimestamp": str(rsa1["timestamp"]),
+                    "rsatimestamp": ts1,
                 },
+                referer=referer_url,
                 stage="Проверка старого пароля Steam",
             )
 
@@ -747,19 +941,16 @@ class SteamPasswordChanger:
                 "POST",
                 f"{self.help_url}/en/wizard/AjaxCheckPasswordAvailable/",
                 data={"sessionid": help_sid, "wizard_ajax": "1", "password": target_pwd},
+                referer=referer_url,
                 stage="Проверка допустимости нового пароля",
             )
             if avail.get("available") is False:
                 raise SteamPasswordChangeError("Steam отклонил сгенерированный пароль (available=false)")
 
-            rsa2 = await self._json_call(
-                session,
-                "POST",
-                f"{self.help_url}/en/login/getrsakey/",
-                data={"sessionid": help_sid, "username": self.login},
-                stage="Получение RSA ключа (новый пароль)",
+            mod2, exp2, ts2 = await self._get_rsa_key_for_help(
+                session, help_sid, "Получение RSA ключа (новый пароль)"
             )
-            enc_new = rsa_encrypt_pkcs1_v15(target_pwd, rsa2["publickey_mod"], rsa2["publickey_exp"])
+            enc_new = rsa_encrypt_pkcs1_v15(target_pwd, mod2, exp2)
             await self._json_call(
                 session,
                 "POST",
@@ -770,8 +961,9 @@ class SteamPasswordChanger:
                     "s": s_val,
                     "account": acc_val,
                     "password": enc_new,
-                    "rsatimestamp": str(rsa2["timestamp"]),
+                    "rsatimestamp": ts2,
                 },
+                referer=referer_url,
                 stage="Сохранение нового пароля Steam",
             )
             return target_pwd

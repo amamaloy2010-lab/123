@@ -1,7 +1,19 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.88",
+  "version": "1.0.89",
   "releases": [
+    {
+      "version": "1.0.89",
+      "channel": "Stable",
+      "date": "2026-12-16T16:25:00Z",
+      "title": "Desktop и Worker 1.0.89",
+      "heading": "RentSteam: исправлена автоматическая смена пароля Steam при завершении аренды",
+      "changelog": [
+        "Исправлен модуль смены пароля Steam (steam_changer.py): добавлен актуальный JWT RSA-фоллбэк через IAuthenticationService/GetPasswordRSAPublicKey (вместо устаревшего help.steampowered.com/en/login/getrsakey), проверка success в ответах help.steampowered.com, парсинг параметров мастера из HTML/URL и fallback-повтор мобильного подтверждения .maFile",
+        "Добавлена автосмена пароля освобождаемого аккаунта при его замене через «Изменить / Выдать другой», ускорен фоновый таймер автоистечения аренды (до 5 сек.) и добавлен отчёт finish_result при ручном завершении",
+        "В интерфейсе RentSteam больше не скрывается кнопка «⏹ Завершить и вернуть» для истёкших активных аренд, честно отображается ошибка/прогресс смены пароля Steam прямо на карточке заказа с кнопкой повтора"
+      ]
+    },
     {
       "version": "1.0.88",
       "channel": "Stable",

@@ -1390,6 +1390,17 @@ class SteamRentalPlugin(BasePlugin):
         acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
         return False
 
+    def _schedule_end_of_rental_password_rotation(self, account_id: str, reason: str) -> None:
+        target_st = "free" if self.config.get("auto_return_to_sale") else "check_needed"
+        self._spawn_bg_task(
+            self.change_account_password_steam(
+                account_id,
+                target_status=target_st,
+                reason=reason,
+                raise_on_error=False,
+            )
+        )
+
     # --- Blacklist CRUD ---
     def add_blacklist_entry(self, buyer: str, chat_id: str = "", reason: str = "") -> dict[str, Any]:
         b = str(buyer or "").strip()
@@ -2266,16 +2277,8 @@ class SteamRentalPlugin(BasePlugin):
                             affected_lots.update(self._collect_lot_int_ids(grp, acc))
                     self._add_log(f"Возврат по заказу #{oid} — аренда {r.get('login')} остановлена", "WARN")
             self._persist_all()
-        target_st = "free" if self.config.get("auto_return_to_sale") else "check_needed"
         for aid in to_rotate:
-            self._spawn_bg_task(
-                self.change_account_password_steam(
-                    aid,
-                    target_status=target_st,
-                    reason=f"Возврат заказа #{oid}",
-                    raise_on_error=False,
-                )
-            )
+            self._schedule_end_of_rental_password_rotation(aid, f"Возврат заказа #{oid}")
         if affected_lots:
             self._schedule_lots_sync(affected_lots, force=False)
 
@@ -2320,25 +2323,47 @@ class SteamRentalPlugin(BasePlugin):
         self._add_log(f"Аренда {r.get('login')} продлена на +{add_minutes} мин.")
         return r
 
-    async def finish_rental(self, rental_id: str, notify_chat: bool = True) -> dict[str, Any]:
+    async def finish_rental_with_report(
+        self, rental_id: str, notify_chat: bool = True
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         grp = None
         acc = None
         acc_to_rotate = ""
+        acc_login_hint = ""
+        auto_change_enabled = bool(self.config.get("auto_change_password", True))
+        skipped_reason = ""
         now = time.time()
         async with self._lock:
             r = next((x for x in self.rentals if x.get("id") == rental_id), None)
             if not r:
                 raise ValueError("Аренда не найдена")
+            was_active = r.get("status") == "active"
             r["status"] = "expired"
+            r["paused"] = False
             r["expires_at"] = min(float(r.get("expires_at") or now), now)
             acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
-            if acc:
-                if self._prepare_account_end_of_rental(acc, now):
+            if not acc:
+                skipped_reason = "Аккаунт Steam не привязан к этой аренде"
+            else:
+                acc_login_hint = str(acc.get("login") or r.get("login") or "")
+                cur_rid = str(acc.get("current_rent_id") or "")
+                other_active = (
+                    acc.get("status") == "rented"
+                    and cur_rid
+                    and cur_rid != r["id"]
+                    and any(x.get("id") == cur_rid and x.get("status") == "active" for x in self.rentals)
+                )
+                if other_active:
+                    skipped_reason = f"Аккаунт {acc_login_hint} уже занят другой активной арендой"
+                elif acc.get("password_changing"):
+                    skipped_reason = f"Для {acc_login_hint} уже выполняется смена пароля Steam"
+                elif self._prepare_account_end_of_rental(acc, now):
                     acc_to_rotate = str(acc["id"])
                 else:
+                    skipped_reason = "Автосмена пароля отключена в настройках RentSteam"
                     grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
             self._persist_all()
-        if notify_chat and r.get("chat_id"):
+        if notify_chat and r.get("chat_id") and was_active:
             msg = self._render_tpl(
                 "expired",
                 buyer=r.get("buyer"),
@@ -2361,6 +2386,25 @@ class SteamRentalPlugin(BasePlugin):
             affected_lots = self._collect_lot_int_ids(grp, acc)
             if affected_lots:
                 await self.sync_lots_visibility(lot_ids=affected_lots, force=False)
+
+        async with self._lock:
+            acc_after = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+            pwd_err = str(acc_after.get("last_password_error") or "") if (acc_after and acc_to_rotate) else ""
+            finish_report = {
+                "rental_id": str(r.get("id") or ""),
+                "account_id": str(r.get("account_id") or ""),
+                "account_login": str((acc_after or {}).get("login") or acc_login_hint or r.get("login") or ""),
+                "auto_change_enabled": auto_change_enabled,
+                "password_attempted": bool(acc_to_rotate),
+                "password_rotated": bool(acc_to_rotate and acc_after and not pwd_err),
+                "password_error": pwd_err,
+                "account_status": str((acc_after or {}).get("status") or ""),
+                "skipped_reason": skipped_reason,
+            }
+        return r, finish_report
+
+    async def finish_rental(self, rental_id: str, notify_chat: bool = True) -> dict[str, Any]:
+        r, _ = await self.finish_rental_with_report(rental_id, notify_chat=notify_chat)
         return r
 
     async def apply_pending_extension(
@@ -2646,6 +2690,9 @@ class SteamRentalPlugin(BasePlugin):
     ) -> dict[str, Any]:
         """Полное ручное редактирование аренды: время, лимит кодов, чат, замена аккаунта."""
         switched_acc: dict[str, Any] | None = None
+        old_acc_to_rotate = ""
+        rental_order_id = ""
+        edit_affected_lots: set[int] = set()
         async with self._lock:
             r = next((x for x in self.rentals if x.get("id") == rental_id), None)
             if not r:
@@ -2700,9 +2747,13 @@ class SteamRentalPlugin(BasePlugin):
                     raise ValueError("Выбранный аккаунт уже занят в другой аренде")
                 old_acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
                 if old_acc:
-                    old_acc["status"] = "free" if self.config.get("auto_return_to_sale") else "check_needed"
-                    old_acc["current_rent_id"] = ""
-                    old_acc["updated_at"] = now
+                    cur_rid = str(old_acc.get("current_rent_id") or "")
+                    if old_acc.get("status") != "rented" or cur_rid in ("", r["id"]):
+                        if self._prepare_account_end_of_rental(old_acc, now):
+                            old_acc_to_rotate = str(old_acc["id"])
+                        else:
+                            old_grp = next((g for g in self.groups if g.get("id") == old_acc.get("group_id")), None)
+                            edit_affected_lots.update(self._collect_lot_int_ids(old_grp, old_acc))
                 new_acc["status"] = "rented"
                 new_acc["current_rent_id"] = r["id"]
                 new_acc["last_buyer"] = r.get("buyer") or ""
@@ -2720,9 +2771,14 @@ class SteamRentalPlugin(BasePlugin):
                         r["expires_at"] = now + pm * 60
                 switched_acc = new_acc
 
+            rental_order_id = str(r.get("order_id") or "")
             self._persist_all()
 
-        edit_affected_lots: set[int] = set()
+        if old_acc_to_rotate:
+            self._schedule_end_of_rental_password_rotation(
+                old_acc_to_rotate,
+                f"Замена аккаунта в аренде #{rental_order_id}",
+            )
         if switched_acc is not None:
             edit_affected_lots.update(self._collect_lot_int_ids(
                 next((g for g in self.groups if g.get("id") == switched_acc.get("group_id")), None),
@@ -2932,14 +2988,9 @@ class SteamRentalPlugin(BasePlugin):
             self._persist_all()
 
         if old_acc_to_rotate:
-            target_st = "free" if self.config.get("auto_return_to_sale") else "check_needed"
-            self._spawn_bg_task(
-                self.change_account_password_steam(
-                    old_acc_to_rotate,
-                    target_status=target_st,
-                    reason=f"Перезапуск выдачи #{order_id_val}",
-                    raise_on_error=False,
-                )
+            self._schedule_end_of_rental_password_rotation(
+                old_acc_to_rotate,
+                f"Перезапуск выдачи #{order_id_val}",
             )
         if affected_lots:
             self._schedule_lots_sync(affected_lots, force=False)
@@ -3440,14 +3491,9 @@ class SteamRentalPlugin(BasePlugin):
                         self._add_log(
                             f"Аренда {r.get('login')} ({r.get('buyer')}) завершена — запускаю смену пароля в Steam"
                         )
-                        target_st = "free" if auto_ret else "check_needed"
-                        self._spawn_bg_task(
-                            self.change_account_password_steam(
-                                str(r["account_id"]),
-                                target_status=target_st,
-                                reason="Истечение аренды",
-                                raise_on_error=False,
-                            )
+                        self._schedule_end_of_rental_password_rotation(
+                            str(r["account_id"]),
+                            "Истечение аренды",
                         )
                     else:
                         self._add_log(
@@ -3467,7 +3513,7 @@ class SteamRentalPlugin(BasePlugin):
                 break
             except Exception as exc:
                 self._add_log(f"Ошибка фонового таймера: {exc}", "WARN")
-            await asyncio.sleep(20)
+            await asyncio.sleep(5)
 
     async def on_event(self, data: dict[str, Any]) -> None:
         acc = data.get("account") or {}

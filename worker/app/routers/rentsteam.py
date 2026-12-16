@@ -372,8 +372,8 @@ async def rentsteam_finish_rental(
 ) -> dict[str, Any]:
     p = _get_plugin(request)
     try:
-        await p.finish_rental(rental_id, notify_chat=req.notify_chat)
-        return p.get_state()
+        _, finish_res = await p.finish_rental_with_report(rental_id, notify_chat=req.notify_chat)
+        return {**p.get_state(), "finish_result": finish_res}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
