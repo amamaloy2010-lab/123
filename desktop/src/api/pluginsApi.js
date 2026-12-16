@@ -292,6 +292,11 @@ export async function syncRentSteamOrders() {
   return data;
 }
 
+export async function syncRentSteamLots() {
+  const { data } = await getClient().post("/api/rentsteam/sync-lots", {}, { timeout: 45000 });
+  return data;
+}
+
 export async function resendRentSteamCredentials(rentalId) {
   const { data } = await getClient().post(`/api/rentsteam/rentals/${encodeURIComponent(rentalId)}/resend`);
   return data;

@@ -39,7 +39,7 @@ class GroupReq(BaseModel):
     lot_ids: list[Any] = []
     account_ids: list[str] | None = None
     lot_keywords: str = ""
-    auto_hide_empty: bool = False
+    auto_hide_empty: bool = True
     notes: str = ""
 
 
@@ -108,7 +108,10 @@ class AccountReq(BaseModel):
     shared_secret: str = ""
     identity_secret: str = ""
     steam_id: str = ""
+    device_id: str = ""
     mafile_json: str = ""
+    lot_ids: list[Any] = []
+    auto_hide_empty: bool = True
     status: str = "free"
 
 
@@ -193,7 +196,7 @@ async def rentsteam_create_group(req: GroupReq, request: Request) -> dict[str, A
 async def rentsteam_update_group(group_id: str, req: GroupReq, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
     try:
-        p.update_group(group_id, req.model_dump())
+        p.update_group(group_id, req.model_dump(exclude_unset=True))
         try:
             await p.inspect_group_lots_tags(group_id)
         except Exception:
@@ -261,7 +264,7 @@ async def rentsteam_bulk_accounts(req: BulkAccountsReq, request: Request) -> dic
 async def rentsteam_update_account(account_id: str, req: AccountReq, request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
     try:
-        p.update_account(account_id, req.model_dump())
+        p.update_account(account_id, req.model_dump(exclude_unset=True))
         return p.get_state()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -530,3 +533,10 @@ async def rentsteam_delete_blacklist(entry_id: str, request: Request) -> dict[st
 @router.post("/simulate")
 async def rentsteam_simulate(req: SimulateCmdReq, request: Request) -> dict[str, Any]:
     return _get_plugin(request).simulate_command(req.text, chat_id=req.chat_id, buyer=req.buyer)
+
+
+@router.post("/sync-lots")
+async def rentsteam_sync_lots(request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    res = await p.sync_lots_visibility(force=True)
+    return {"ok": True, **res, "state": p.get_state()}

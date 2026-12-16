@@ -28,6 +28,7 @@ import {
   sendCustomRentSteamMessage,
   sendRentSteamRentalCode,
   simulateRentSteamCommand,
+  syncRentSteamLots,
   syncRentSteamOrders,
   updateRentSteamAccount,
   updateRentSteamConfig,
@@ -442,6 +443,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
   }, [accounts, accFilterGroup, accFilterStatus]);
 
   const groupMap = useMemo(() => Object.fromEntries(groups.map((g) => [g.id, g])), [groups]);
+  const lotInfoMap = useMemo(
+    () => Object.fromEntries(availableLots.map((l) => [String(l.id), l])),
+    [availableLots]
+  );
   const setCfgField = (k, v) => setDraftCfg((prev) => ({ ...(prev || cfg), [k]: v }));
   const setTplField = (k, v) =>
     setDraftCfg((prev) => ({
@@ -1257,32 +1262,57 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
             <div>
               <h3 className="text-sm font-semibold text-white">Подгруппы лотов (напр. CS 2, Dota 2)</h3>
               <p className="text-[11px] text-zinc-400">
-                Создайте подгруппу, привяжите к ней конкретные лоты FunPay и Steam-аккаунты. Внизу подробного описания лотов добавьте <code className="text-emerald-300">#Hours:1</code> и <code className="text-amber-300">#Review:1</code>.
+                Создайте подгруппу, привяжите к ней конкретные лоты FunPay и Steam-аккаунты. При 0 свободных аккаунтов привязанные лоты скрываются, при появлении свободного — снова включаются.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setLotSearch("");
-                setGrpModal({
-                  name: "",
-                  game_name: "",
-                  rent_minutes: 60,
-                  review_bonus_minutes: 0,
-                  max_codes_per_rent: 0,
-                  max_active_per_buyer: 0,
-                  lot_ids: [],
-                  account_ids: [],
-                  lot_keywords: "",
-                  auto_hide_empty: false,
-                  notes: "",
-                });
-                setAccPickSearch("");
-              }}
-              className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition"
-            >
-              + Создать подгруппу
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                title="Сверить свободные аккаунты и обновить активность привязанных лотов на FunPay"
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await syncRentSteamLots();
+                    const msg =
+                      res?.updated > 0
+                        ? `Лоты FunPay обновлены (${res.updated} изм.: +${res.activated?.length || 0} вкл., -${res.hidden?.length || 0} скрыто)`
+                        : `Все привязанные лоты (${res?.checked || 0}) уже актуальны`;
+                    applyNewState(res?.state, msg);
+                  } catch (e) {
+                    setNotice(formatWorkerError(e, "Не удалось синхронизировать лоты"));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50 transition disabled:opacity-50"
+              >
+                🔄 Синхронизировать лоты
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLotSearch("");
+                  setGrpModal({
+                    name: "",
+                    game_name: "",
+                    rent_minutes: 60,
+                    review_bonus_minutes: 0,
+                    max_codes_per_rent: 0,
+                    max_active_per_buyer: 0,
+                    lot_ids: [],
+                    account_ids: [],
+                    lot_keywords: "",
+                    auto_hide_empty: true,
+                    notes: "",
+                  });
+                  setAccPickSearch("");
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition"
+              >
+                + Создать подгруппу
+              </button>
+            </div>
           </div>
 
           {groups.length === 0 ? (
@@ -1399,21 +1429,37 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                         <div className="text-[11px] text-zinc-500">Лоты не привязаны — нажмите «Изменить» и выберите лоты</div>
                       ) : (
                         <div className="space-y-1 max-h-28 overflow-y-auto">
-                          {lots.map((l) => (
-                            <div key={l.id || l.title} className="flex items-center justify-between gap-2 text-[11px] bg-[#09090B] border border-[#1A1A20] rounded-lg px-2.5 py-1">
-                              <span className="text-zinc-200 truncate">{l.title || `#${l.id}`}</span>
-                              <div className="flex items-center gap-1 shrink-0 text-[10px]">
-                                {l.hours != null ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#22C55E]">#Hours:{l.hours}</span>
-                                ) : l.tags_checked_at ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">нет #Hours</span>
-                                ) : null}
-                                {l.review_hours != null && (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">#Review:{l.review_hours}</span>
-                                )}
+                          {lots.map((l) => {
+                            const liveLot = lotInfoMap[String(l.id)];
+                            return (
+                              <div key={l.id || l.title} className="flex items-center justify-between gap-2 text-[11px] bg-[#09090B] border border-[#1A1A20] rounded-lg px-2.5 py-1">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  {liveLot && (
+                                    <span
+                                      title={liveLot.active ? "Лот сейчас активен на FunPay" : "Лот сейчас скрыт (неактивен) на FunPay"}
+                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${liveLot.active ? "bg-[#22C55E]" : "bg-zinc-500"}`}
+                                    />
+                                  )}
+                                  <span className="text-zinc-200 truncate">{l.title || `#${l.id}`}</span>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0 text-[10px]">
+                                  {liveLot && (
+                                    <span className={liveLot.active ? "text-[#22C55E]" : "text-zinc-500"}>
+                                      {liveLot.active ? "Активен" : "Скрыт"}
+                                    </span>
+                                  )}
+                                  {l.hours != null ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#22C55E]">#Hours:{l.hours}</span>
+                                  ) : l.tags_checked_at ? (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">нет #Hours</span>
+                                  ) : null}
+                                  {l.review_hours != null && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300">#Review:{l.review_hours}</span>
+                                  )}
+                                </div>
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -1465,7 +1511,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          setLotSearch("");
                           setAccModal({
                             group_id: g.id,
                             label: "",
@@ -1475,9 +1522,11 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                             identity_secret: "",
                             steam_id: "",
                             mafile_json: "",
+                            lot_ids: [],
+                            auto_hide_empty: true,
                             status: "free",
-                          })
-                        }
+                          });
+                        }}
                         className="py-1.5 px-2 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-[#22C55E] hover:border-[#22C55E]/50"
                       >
                         + Новый аккаунт
@@ -1512,7 +1561,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
               </button>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  setLotSearch("");
                   setAccModal({
                     group_id: groups[0]?.id || "",
                     label: "",
@@ -1522,9 +1572,11 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     identity_secret: "",
                     steam_id: "",
                     mafile_json: "",
+                    lot_ids: [],
+                    auto_hide_empty: true,
                     status: "free",
-                  })
-                }
+                  });
+                }}
                 className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition"
               >
                 + Добавить аккаунт
@@ -1617,6 +1669,25 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                         {acc.last_password_error && (
                           <div className="mt-1.5 text-[10px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2 py-1 leading-snug">
                             ⚠️ Автосмена пароля: {acc.last_password_error}
+                          </div>
+                        )}
+                        {(acc.lot_ids || []).length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {(acc.lot_ids || []).map((l) => {
+                              const liveLot = lotInfoMap[String(l.id)];
+                              return (
+                                <span
+                                  key={l.id || l.title}
+                                  className="px-1.5 py-0.5 rounded bg-[#09090B] border border-[#23232A] text-[10px] text-zinc-300 inline-flex items-center gap-1 max-w-[180px]"
+                                  title={l.title || `#${l.id}`}
+                                >
+                                  {liveLot && (
+                                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${liveLot.active ? "bg-[#22C55E]" : "bg-zinc-500"}`} />
+                                  )}
+                                  <span className="truncate">{l.title || `#${l.id}`}</span>
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -1736,7 +1807,15 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                         )}
                         <button
                           type="button"
-                          onClick={() => setAccModal({ ...acc, mafile_json: "" })}
+                          onClick={() => {
+                            setLotSearch("");
+                            setAccModal({
+                              ...acc,
+                              mafile_json: "",
+                              lot_ids: acc.lot_ids || [],
+                              auto_hide_empty: acc.auto_hide_empty !== false,
+                            });
+                          }}
                           className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-200 hover:border-[#22C55E]/50"
                         >
                           Изменить
@@ -2659,9 +2738,12 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
               </label>
             </div>
 
-            <div className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs">
-              <span className="text-zinc-300">Скрывать привязанные лоты на FunPay, когда 0 свободных аккаунтов</span>
-              <Switch checked={Boolean(grpModal.auto_hide_empty)} onChange={(v) => setGrpModal({ ...grpModal, auto_hide_empty: v })} />
+            <div className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs gap-3">
+              <div>
+                <div className="text-zinc-200 font-medium">Авто-видимость привязанных лотов на FunPay</div>
+                <div className="text-[10px] text-zinc-500">Если хоть 1 аккаунт свободен — лоты активны; если все заняты — скрываются</div>
+              </div>
+              <Switch checked={grpModal.auto_hide_empty !== false} onChange={(v) => setGrpModal({ ...grpModal, auto_hide_empty: v })} />
             </div>
 
             <div className="space-y-1.5">
@@ -2716,7 +2798,8 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    setLotSearch("");
                     setAccModal({
                       group_id: grpModal.id || "",
                       label: "",
@@ -2726,10 +2809,12 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                       identity_secret: "",
                       steam_id: "",
                       mafile_json: "",
+                      lot_ids: [],
+                      auto_hide_empty: true,
                       status: "free",
                       attachToGrpModal: true,
-                    })
-                  }
+                    });
+                  }}
                   className="text-[11px] text-[#22C55E] hover:underline"
                 >
                   + Новый Steam-аккаунт
@@ -2894,6 +2979,64 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                   <span className="text-[#22C55E]">✓ Есть shared_secret и identity_secret — автоматическая смена пароля Steam доступна.</span>
                 ) : (
                   <span className="text-amber-300">⚠ Для автоматической смены пароля в Steam загрузите полный .maFile (нужен identity_secret).</span>
+                )}
+              </div>
+              <div className="sm:col-span-2 space-y-1.5 pt-1 border-t border-[#1F1F24]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-zinc-400">
+                    Привязанные лоты лично к аккаунту ({(accModal.lot_ids || []).length}, необяз.)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loadingLots}
+                    onClick={refreshFunPayLots}
+                    className="text-[11px] text-cyan-300 hover:underline disabled:opacity-50"
+                  >
+                    {loadingLots ? "Загрузка..." : "🔄 Загрузить лоты"}
+                  </button>
+                </div>
+                <input
+                  value={lotSearch}
+                  onChange={(e) => setLotSearch(e.target.value)}
+                  placeholder="Поиск лота (оставьте пустым, чтобы брать все лоты подгруппы)..."
+                  className={inputCls}
+                />
+                <div className="max-h-28 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+                  {availableLots.length === 0 ? (
+                    <div className="text-[11px] text-zinc-500 py-1.5 text-center">Нажмите «🔄 Загрузить лоты» выше</div>
+                  ) : (
+                    availableLots
+                      .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
+                      .map((l) => {
+                        const checked = (accModal.lot_ids || []).some((x) => String(x.id) === String(l.id));
+                        return (
+                          <label key={l.id} className="flex items-center gap-2 text-[11px] text-zinc-200 py-1 px-1.5 rounded hover:bg-[#18181B] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const prev = accModal.lot_ids || [];
+                                const next = e.target.checked
+                                  ? [...prev, { id: String(l.id), title: l.title }]
+                                  : prev.filter((x) => String(x.id) !== String(l.id));
+                                setAccModal({ ...accModal, lot_ids: next });
+                              }}
+                            />
+                            <span className="truncate flex-1">{l.title}</span>
+                            <span className="text-zinc-500 shrink-0">#{l.id}</span>
+                          </label>
+                        );
+                      })
+                  )}
+                </div>
+                {(accModal.lot_ids || []).length > 0 && (
+                  <div className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-[11px]">
+                    <span className="text-zinc-300">Скрывать привязанные лоты, когда аккаунт(ы) заняты</span>
+                    <Switch
+                      checked={accModal.auto_hide_empty !== false}
+                      onChange={(v) => setAccModal({ ...accModal, auto_hide_empty: v })}
+                    />
+                  </div>
                 )}
               </div>
             </div>

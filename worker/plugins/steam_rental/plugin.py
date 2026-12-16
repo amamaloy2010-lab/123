@@ -142,6 +142,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_return_to_sale": True,
     "auto_change_password": True,
     "auto_password_length": 16,
+    "auto_hide_v1": True,
     "logic_v2": True,
     "guard_cooldown_sec": 180,
     "guard_cooldown_v2": True,
@@ -319,6 +320,8 @@ class SteamRentalPlugin(BasePlugin):
         self._call_cooldowns: dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._pwd_locks: dict[str, asyncio.Lock] = {}
+        self._lots_sync_lock = asyncio.Lock()
+        self._last_lot_active: dict[int, bool] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._watcher_task: asyncio.Task | None = None
         self._seeded_paid_orders: set[str] = set()
@@ -425,6 +428,17 @@ class SteamRentalPlugin(BasePlugin):
                 if a.get("status") == "rented":
                     a["status"] = "check_needed"
 
+        if not (isinstance(raw_cfg, dict) and raw_cfg.get("auto_hide_v1")):
+            groups_changed = False
+            for g in self.groups:
+                if isinstance(g, dict) and not g.get("auto_hide_empty"):
+                    g["auto_hide_empty"] = True
+                    groups_changed = True
+            if groups_changed:
+                self._save_json(GROUPS_PATH, self.groups)
+            cfg["auto_hide_v1"] = True
+            self._save_json(CONFIG_PATH, cfg)
+
         rentals = self._read_json(RENTALS_PATH, [])
         self.rentals = rentals if isinstance(rentals, list) else []
 
@@ -523,44 +537,194 @@ class SteamRentalPlugin(BasePlugin):
             self._add_log(f"Ошибка отправки в чат #{chat_id}: {exc}", "ERROR")
             return False
 
-    async def _sync_group_lots_visibility(self, group: dict[str, Any]) -> None:
-        """Автоматически скрывает или включает лоты группы на FunPay по наличию свободных аккаунтов."""
-        if not group.get("auto_hide_empty"):
-            return
-        lot_items = group.get("lot_ids") or []
-        lot_ids = [
-            int(item["id"])
-            for item in lot_items
-            if isinstance(item, dict) and str(item.get("id", "")).isdigit()
-        ]
-        if not lot_ids:
-            return
-        free_count = sum(
-            1
-            for a in self.accounts
-            if a.get("group_id") == group.get("id") and a.get("status") == "free"
-        )
-        target_active = free_count > 0
-        gk, ua = await self._get_fp_auth()
-        if not gk:
-            return
-        try:
-            from app.routers.lots import _patch_lots_cache, _update_lot_sync  # noqa: PLC0415
+    @staticmethod
+    def _collect_lot_int_ids(*objs: dict[str, Any] | None) -> set[int]:
+        ids: set[int] = set()
+        for obj in objs:
+            if not isinstance(obj, dict):
+                continue
+            for item in obj.get("lot_ids") or []:
+                lid_str = str(item.get("id") if isinstance(item, dict) else item or "").strip()
+                if lid_str.isdigit():
+                    ids.add(int(lid_str))
+        return ids
 
-            updates = []
-            for lid in lot_ids:
+    def _compute_lot_visibility_map(self, filter_lot_ids: set[int] | None = None) -> dict[int, bool]:
+        """Рассчитывает целевую активность (True/False) каждого привязанного лота FunPay.
+
+        Лот считается связанным со всеми аккаунтами из всех подгрупп с включённым auto_hide_empty,
+        включающих этот лот (если у аккаунта не сужены собственные lot_ids), ПЛЮС со всеми
+        аккаунтами, к которым этот лот привязан напрямую (acc.lot_ids).
+        Если хотя бы 1 связанный аккаунт свободен (status == 'free') -> лот активен (True),
+        если все заняты / на проверке / выключены -> скрывается (False).
+        """
+        lot_accounts: dict[int, dict[str, dict[str, Any]]] = {}
+
+        for g in self.groups:
+            if not g.get("auto_hide_empty", True):
+                continue
+            gid = str(g.get("id") or "")
+            grp_accs = [a for a in self.accounts if str(a.get("group_id") or "") == gid]
+            for item in g.get("lot_ids") or []:
+                if not isinstance(item, dict):
+                    continue
+                lid_str = str(item.get("id") or "").strip()
+                if not lid_str.isdigit():
+                    continue
+                lid = int(lid_str)
+                if filter_lot_ids is not None and lid not in filter_lot_ids:
+                    continue
+                bucket = lot_accounts.setdefault(lid, {})
+                for a in grp_accs:
+                    a_lots = [
+                        str(x.get("id") or "").strip()
+                        for x in (a.get("lot_ids") or [])
+                        if isinstance(x, dict) and str(x.get("id") or "").strip()
+                    ]
+                    if not a_lots or lid_str in a_lots:
+                        bucket[str(a.get("id"))] = a
+
+        for a in self.accounts:
+            if not a.get("auto_hide_empty", True):
+                continue
+            for item in a.get("lot_ids") or []:
+                if not isinstance(item, dict):
+                    continue
+                lid_str = str(item.get("id") or "").strip()
+                if not lid_str.isdigit():
+                    continue
+                lid = int(lid_str)
+                if filter_lot_ids is not None and lid not in filter_lot_ids:
+                    continue
+                bucket = lot_accounts.setdefault(lid, {})
+                bucket[str(a.get("id"))] = a
+
+        return {
+            lid: any(acc.get("status") == "free" for acc in acc_map.values())
+            for lid, acc_map in lot_accounts.items()
+        }
+
+    def _schedule_lots_sync(self, lot_ids: set[int] | None = None, force: bool = False) -> None:
+        """Планирует асинхронную синхронизацию видимости лотов FunPay в фоне."""
+        try:
+            self._spawn_bg_task(self.sync_lots_visibility(lot_ids=lot_ids, force=force))
+        except RuntimeError:
+            pass
+
+    async def sync_lots_visibility(
+        self,
+        *,
+        lot_ids: set[int] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Синхронизирует активность лотов на FunPay по наличию свободных аккаунтов."""
+        async with self._lots_sync_lock:
+            targets = self._compute_lot_visibility_map(lot_ids)
+            if not targets:
+                return {"checked": 0, "updated": 0, "errors": 0, "activated": [], "hidden": []}
+            gk, ua = await self._get_fp_auth()
+            if not gk:
+                return {"checked": len(targets), "updated": 0, "errors": 0, "activated": [], "hidden": []}
+
+            try:
+                from app.cache import get_cache, set_cache  # noqa: PLC0415
+                from app.routers.lots import _patch_lots_cache, _update_lot_sync, fetch_funpay_profile_sync  # noqa: PLC0415
+            except Exception as exc:
+                self._add_log(f"Ошибка импорта модуля лотов: {exc}", "WARN")
+                return {"checked": len(targets), "updated": 0, "errors": len(targets), "activated": [], "hidden": []}
+
+            cached = None if force else get_cache("lots", max_age_seconds=180.0)
+            if cached is None:
                 try:
-                    await asyncio.to_thread(_update_lot_sync, gk, ua, lid, target_active, None)
-                    updates.append({"lot_id": lid, "active": target_active})
+                    profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua)
+                    cached = {
+                        "total_lots_count": profile["total_lots_count"],
+                        "active_lots_count": profile["active_lots_count"],
+                        "global_hidden": profile["global_hidden"],
+                        "lots": profile["lots"],
+                    }
+                    set_cache("lots", cached)
+                except Exception:
+                    cached = get_cache("lots") or {}
+
+            cached_active_by_id: dict[int, bool] = {}
+            for l_item in (cached or {}).get("lots") or []:
+                lid_s = str(l_item.get("id") or "").strip()
+                if lid_s.isdigit():
+                    cached_active_by_id[int(lid_s)] = bool(l_item.get("active"))
+
+            updates: list[dict[str, Any]] = []
+            activated: list[str] = []
+            hidden: list[str] = []
+            errors = 0
+
+            for lid, target_active in targets.items():
+                known_fp = cached_active_by_id.get(lid)
+                if force:
+                    # При ручной/начальной проверке пропускаем только если реальный кэш профиля подтвердил совпадение
+                    if known_fp is not None and known_fp == target_active:
+                        self._last_lot_active[lid] = target_active
+                        continue
+                else:
+                    if (
+                        known_fp is not None
+                        and known_fp == target_active
+                        and self._last_lot_active.get(lid) == target_active
+                    ):
+                        continue
+                try:
+                    res = await asyncio.to_thread(_update_lot_sync, gk, ua, lid, target_active, None)
+                    updates.append(res)
+                    self._last_lot_active[lid] = target_active
+                    if target_active:
+                        activated.append(f"#{lid}")
+                    else:
+                        hidden.append(f"#{lid}")
                 except Exception as exc:
-                    self._add_log(f"Не удалось {'показать' if target_active else 'скрыть'} лот #{lid}: {exc}", "WARN")
+                    errors += 1
+                    self._add_log(
+                        f"Не удалось {'включить' if target_active else 'скрыть'} лот #{lid}: {exc}",
+                        "WARN",
+                    )
+
             if updates:
                 _patch_lots_cache(updates)
-                self._add_log(
-                    f"Группа «{group.get('name')}»: лоты {'возвращены в продажу' if target_active else 'скрыты (0 свободных)'}"
-                )
-        except Exception as exc:
-            self._add_log(f"Ошибка управления лотами группы «{group.get('name')}»: {exc}", "WARN")
+                try:
+                    from app.sockets import sio  # noqa: PLC0415
+
+                    for upd in updates:
+                        await sio.emit("lots_update", {"action": "toggle", **upd})
+                except Exception:
+                    pass
+                parts: list[str] = []
+                if activated:
+                    parts.append(f"активированы {', '.join(activated)} (есть свободные акк.)")
+                if hidden:
+                    parts.append(f"скрыты {', '.join(hidden)} (все акк. заняты)")
+                if parts:
+                    self._add_log("Лоты FunPay синхронизированы: " + "; ".join(parts))
+
+            return {
+                "checked": len(targets),
+                "updated": len(updates),
+                "errors": errors,
+                "activated": activated,
+                "hidden": hidden,
+            }
+
+    async def _sync_group_lots_visibility(self, group: dict[str, Any] | None = None) -> None:
+        """Синхронизирует видимость лотов конкретной подгруппы (учитывая общие лоты и аккаунты)."""
+        lot_ids = self._collect_lot_int_ids(group)
+        if group is not None:
+            gid = str(group.get("id") or "")
+            for a in self.accounts:
+                if str(a.get("group_id") or "") == gid:
+                    lot_ids.update(self._collect_lot_int_ids(a))
+            if not lot_ids:
+                return
+            await self.sync_lots_visibility(lot_ids=lot_ids, force=False)
+        else:
+            await self.sync_lots_visibility(lot_ids=None, force=False)
 
     async def _notify_tg(self, text: str) -> None:
         try:
@@ -713,7 +877,7 @@ class SteamRentalPlugin(BasePlugin):
             "max_active_per_buyer": max(0, int(payload.get("max_active_per_buyer") or 0)),
             "lot_ids": self._normalize_lot_items(payload.get("lot_ids") or []),
             "lot_keywords": str(payload.get("lot_keywords") or "").strip(),
-            "auto_hide_empty": bool(payload.get("auto_hide_empty", False)),
+            "auto_hide_empty": bool(payload.get("auto_hide_empty", True)),
             "notes": str(payload.get("notes") or "").strip(),
             "created_at": time.time(),
         }
@@ -722,6 +886,9 @@ class SteamRentalPlugin(BasePlugin):
             self._sync_group_accounts(grp["id"], payload.get("account_ids"))
         self._persist_all()
         self._add_log(f"Создана группа лотов «{name}» ({grp['rent_minutes']} мин.)")
+        affected_lots = self._collect_lot_int_ids(grp)
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=True)
         return grp
 
     def _sync_group_accounts(self, group_id: str, account_ids: list[str] | None) -> None:
@@ -746,6 +913,7 @@ class SteamRentalPlugin(BasePlugin):
         grp = next((g for g in self.groups if g.get("id") == group_id), None)
         if not grp:
             raise ValueError("Группа лотов не найдена")
+        affected_lots = self._collect_lot_int_ids(grp)
         if "name" in payload and str(payload["name"]).strip():
             grp["name"] = str(payload["name"]).strip()
         if "game_name" in payload:
@@ -760,6 +928,7 @@ class SteamRentalPlugin(BasePlugin):
             grp["max_active_per_buyer"] = max(0, int(payload["max_active_per_buyer"] or 0))
         if "lot_ids" in payload:
             grp["lot_ids"] = self._normalize_lot_items(payload["lot_ids"] or [])
+            affected_lots.update(self._collect_lot_int_ids(grp))
         if "lot_keywords" in payload:
             grp["lot_keywords"] = str(payload["lot_keywords"] or "").strip()
         if "auto_hide_empty" in payload:
@@ -768,8 +937,13 @@ class SteamRentalPlugin(BasePlugin):
             grp["notes"] = str(payload["notes"] or "").strip()
         if "account_ids" in payload and payload.get("account_ids") is not None:
             self._sync_group_accounts(group_id, payload.get("account_ids"))
+        for a in self.accounts:
+            if a.get("group_id") == group_id:
+                affected_lots.update(self._collect_lot_int_ids(a))
         self._persist_all()
         self._add_log(f"Обновлена группа лотов «{grp['name']}»")
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=True)
         return grp
 
     def delete_group(self, group_id: str) -> None:
@@ -778,12 +952,15 @@ class SteamRentalPlugin(BasePlugin):
             raise ValueError("Группа не найдена")
         if any(a.get("group_id") == group_id and a.get("status") == "rented" for a in self.accounts):
             raise ValueError("Нельзя удалить группу, пока в ней есть аккаунт в активной аренде")
+        affected_lots = self._collect_lot_int_ids(grp)
         self.groups = [g for g in self.groups if g.get("id") != group_id]
         for acc in self.accounts:
             if acc.get("group_id") == group_id:
                 acc["group_id"] = ""
         self._persist_all()
         self._add_log(f"Удалена группа лотов «{grp.get('name')}»")
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=True)
 
     @staticmethod
     def _normalize_lot_items(items: list[Any]) -> list[dict[str, Any]]:
@@ -868,6 +1045,8 @@ class SteamRentalPlugin(BasePlugin):
             "identity_secret": str(payload.get("identity_secret") or parsed.get("identity_secret") or "").strip(),
             "steam_id": str(payload.get("steam_id") or parsed.get("steam_id") or "").strip(),
             "device_id": str(payload.get("device_id") or parsed.get("device_id") or "").strip(),
+            "lot_ids": self._normalize_lot_items(payload.get("lot_ids") or []),
+            "auto_hide_empty": bool(payload.get("auto_hide_empty", True)),
             "status": str(payload.get("status") or "free") if str(payload.get("status") or "free") in ("free", "disabled") else "free",
             "current_rent_id": "",
             "last_buyer": "",
@@ -882,6 +1061,10 @@ class SteamRentalPlugin(BasePlugin):
         self.accounts.append(acc)
         self._persist_all()
         self._add_log(f"Добавлен Steam-аккаунт {login}")
+        grp = next((g for g in self.groups if g.get("id") == group_id), None)
+        affected_lots = self._collect_lot_int_ids(grp, acc)
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=True)
         return acc
 
     def bulk_import_accounts(
@@ -943,6 +1126,11 @@ class SteamRentalPlugin(BasePlugin):
         acc = next((a for a in self.accounts if a.get("id") == account_id), None)
         if not acc:
             raise ValueError("Аккаунт не найден")
+        old_group_id = str(acc.get("group_id") or "")
+        affected_lots = self._collect_lot_int_ids(
+            next((g for g in self.groups if g.get("id") == old_group_id), None),
+            acc,
+        )
         if "mafile_json" in payload and str(payload["mafile_json"] or "").strip():
             parsed = parse_mafile_payload(str(payload["mafile_json"]))
             if parsed.get("shared_secret"):
@@ -961,13 +1149,25 @@ class SteamRentalPlugin(BasePlugin):
                 if field == "shared_secret" and val:
                     generate_steam_guard_code(val)
                 acc[field] = val
+        if "lot_ids" in payload:
+            acc["lot_ids"] = self._normalize_lot_items(payload.get("lot_ids") or [])
+        if "auto_hide_empty" in payload:
+            acc["auto_hide_empty"] = bool(payload.get("auto_hide_empty"))
         if "status" in payload and acc.get("status") != "rented":
             st = str(payload["status"] or "")
             if st in ("free", "check_needed", "disabled"):
                 acc["status"] = st
         acc["updated_at"] = time.time()
+        affected_lots.update(
+            self._collect_lot_int_ids(
+                next((g for g in self.groups if g.get("id") == acc.get("group_id")), None),
+                acc,
+            )
+        )
         self._persist_all()
         self._add_log(f"Обновлён аккаунт {acc.get('login')}")
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=True)
         return acc
 
     def delete_account(self, account_id: str) -> None:
@@ -976,9 +1176,13 @@ class SteamRentalPlugin(BasePlugin):
             raise ValueError("Аккаунт не найден")
         if acc.get("status") == "rented":
             raise ValueError("Нельзя удалить аккаунт во время активной аренды — сначала завершите аренду")
+        grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+        affected_lots = self._collect_lot_int_ids(grp, acc)
         self.accounts = [a for a in self.accounts if a.get("id") != account_id]
         self._persist_all()
         self._add_log(f"Удалён аккаунт {acc.get('login')}")
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=True)
 
     async def release_account_to_sale(
         self,
@@ -1012,8 +1216,9 @@ class SteamRentalPlugin(BasePlugin):
             self._persist_all()
             self._add_log(f"Аккаунт {acc.get('login')} проверен и возвращён в продажу")
             grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
-        if grp:
-            await self._sync_group_lots_visibility(grp)
+            affected_lots = self._collect_lot_int_ids(grp, acc)
+        if affected_lots:
+            await self.sync_lots_visibility(lot_ids=affected_lots, force=False)
         return acc
 
     def _spawn_bg_task(self, coro: Any) -> asyncio.Task:
@@ -1072,6 +1277,7 @@ class SteamRentalPlugin(BasePlugin):
                 err_msg = str(exc) or exc.__class__.__name__
 
             grp = None
+            affected_lots: set[int] = set()
             async with self._lock:
                 acc = next((a for a in self.accounts if a.get("id") == account_id), None)
                 if not acc:
@@ -1079,6 +1285,7 @@ class SteamRentalPlugin(BasePlugin):
                 acc["password_changing"] = False
                 acc["updated_at"] = time.time()
                 grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                affected_lots = self._collect_lot_int_ids(grp, acc)
                 if err_msg:
                     acc["last_password_error"] = err_msg
                     # Безопасность: не возвращаем старый пароль в продажу при автосмене после аренды
@@ -1105,8 +1312,8 @@ class SteamRentalPlugin(BasePlugin):
                         + (" — аккаунт возвращён в продажу" if acc.get("status") == "free" else "")
                     )
 
-            if grp:
-                await self._sync_group_lots_visibility(grp)
+            if affected_lots:
+                await self.sync_lots_visibility(lot_ids=affected_lots, force=False)
             if err_msg:
                 if not raise_on_error:
                     await self._notify_tg(
@@ -1249,6 +1456,42 @@ class SteamRentalPlugin(BasePlugin):
             raw = raw[: m.start()].strip()
         return raw, amount
 
+    def _eligible_free_accounts(
+        self, group_id: str, preferred_lot_id: str = ""
+    ) -> list[dict[str, Any]]:
+        """Возвращает свободные аккаунты, подходящие для выдачи по группе и (опционально) lot_id."""
+        gid = str(group_id or "").strip()
+        lot_id = str(preferred_lot_id or "").strip()
+        primary: list[dict[str, Any]] = []
+        secondary: list[dict[str, Any]] = []
+        for a in self.accounts:
+            if a.get("status") != "free":
+                continue
+            a_gid = str(a.get("group_id") or "").strip()
+            a_lots = [
+                str(x.get("id") or "").strip()
+                for x in (a.get("lot_ids") or [])
+                if isinstance(x, dict) and str(x.get("id") or "").strip()
+            ]
+            if gid and a_gid != gid:
+                # Аккаунт без группы может быть привязан напрямую по lot_id
+                if not (lot_id and lot_id in a_lots):
+                    continue
+            elif not gid and lot_id and lot_id not in a_lots:
+                continue
+
+            if lot_id:
+                if lot_id in a_lots:
+                    primary.append(a)
+                elif not a_lots and a_gid == gid:
+                    secondary.append(a)
+            else:
+                if not a_lots:
+                    primary.append(a)
+                else:
+                    secondary.append(a)
+        return primary + secondary
+
     def _match_group_for_order(
         self, order: dict[str, Any]
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
@@ -1258,9 +1501,7 @@ class SteamRentalPlugin(BasePlugin):
         low_desc = clean_desc.lower()
         order_lot_id = str(order.get("lot_id") or "").strip()
 
-        best_group: dict[str, Any] | None = None
-        best_lot: dict[str, Any] | None = None
-        best_score = 0
+        candidates: list[tuple[int, int, dict[str, Any], dict[str, Any] | None]] = []
 
         for grp in self.groups:
             score = 0
@@ -1287,11 +1528,56 @@ class SteamRentalPlugin(BasePlugin):
                 for kw in [k.strip().lower() for k in kw_raw.split(",") if k.strip()]:
                     if kw in low_desc:
                         score = max(score, 100 + len(kw))
-            if score > best_score:
-                best_score = score
-                best_group = grp
-                best_lot = grp_best_lot
+            if score > 0:
+                matched_lid = str((grp_best_lot or {}).get("id") or order_lot_id or "").strip()
+                free_bonus = 1 if self._eligible_free_accounts(str(grp.get("id") or ""), matched_lid) else 0
+                candidates.append((score, free_bonus, grp, grp_best_lot))
 
+        # Дополнительно проверяем лоты, привязанные напрямую к аккаунтам
+        for acc in self.accounts:
+            acc_lots = acc.get("lot_ids") or []
+            if not acc_lots:
+                continue
+            score = 0
+            acc_best_lot: dict[str, Any] | None = None
+            for item in acc_lots:
+                if not isinstance(item, dict):
+                    continue
+                lid = str(item.get("id") or "").strip()
+                ltitle = str(item.get("title") or "").strip().lower()
+                item_score = 0
+                if order_lot_id and lid and order_lot_id == lid:
+                    item_score = 1000
+                elif ltitle:
+                    clean_lot_title, _ = self._clean_order_desc(ltitle)
+                    if clean_lot_title and clean_lot_title == low_desc:
+                        item_score = 500 + len(clean_lot_title)
+                    elif clean_lot_title and (clean_lot_title in low_desc or low_desc in clean_lot_title):
+                        item_score = 200 + min(len(clean_lot_title), len(low_desc))
+                if item_score > score:
+                    score = item_score
+                    acc_best_lot = item
+            if score > 0:
+                parent_grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                if parent_grp is None:
+                    parent_grp = {
+                        "id": "",
+                        "name": str(acc.get("label") or acc.get("login") or "Steam"),
+                        "rent_minutes": 60,
+                        "review_bonus_minutes": 0,
+                        "max_codes_per_rent": 0,
+                        "max_active_per_buyer": 0,
+                        "lot_ids": acc_lots,
+                        "auto_hide_empty": bool(acc.get("auto_hide_empty", True)),
+                        "notes": "",
+                    }
+                free_bonus = 1 if acc.get("status") == "free" else 0
+                candidates.append((score, free_bonus, parent_grp, acc_best_lot))
+
+        if not candidates:
+            return None, None, amount
+        candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        _, _, best_group, best_lot = candidates[0]
         return best_group, best_lot, amount
 
     def _find_active_rentals_for_buyer(self, chat_id: int | str, buyer: str = "") -> list[dict[str, Any]]:
@@ -1453,7 +1739,9 @@ class SteamRentalPlugin(BasePlugin):
             )
             await self._send_fp_chat(chat_id, msg)
         self._add_log(f"Выдан аккаунт {acc['login']} покупателю {rental['buyer']} по заказу #{oid} на {dur_min} мин.")
-        await self._sync_group_lots_visibility(grp)
+        affected_lots = self._collect_lot_int_ids(grp, acc)
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=False)
         return rental
 
     async def grant_review_bonus(
@@ -1508,11 +1796,19 @@ class SteamRentalPlugin(BasePlugin):
             rental["review_bonus_minutes"] = int(rental.get("review_bonus_minutes") or 0) + added_min
             rental["review_bonus_stars"] = int(rating or 5)
             acc = next((a for a in self.accounts if a.get("id") == rental.get("account_id")), None)
+            reactivated_acc = False
             if acc and acc.get("status") != "disabled":
+                reactivated_acc = acc.get("status") != "rented"
                 acc["status"] = "rented"
                 acc["current_rent_id"] = rental["id"]
                 acc["updated_at"] = now
             self._persist_all()
+
+        if reactivated_acc and acc is not None:
+            grp_obj = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+            affected_lots = self._collect_lot_int_ids(grp_obj, acc)
+            if affected_lots:
+                self._schedule_lots_sync(affected_lots, force=False)
 
         target_cid = chat_id or rental.get("chat_id") or ""
         if notify_chat and target_cid:
@@ -1625,6 +1921,7 @@ class SteamRentalPlugin(BasePlugin):
             review_override = max(0, round(float(matched_lot["review_hours"]) * 60))
 
         max_codes_val = 0
+        matched_lot_id = str((matched_lot or {}).get("id") or order.get("lot_id") or "").strip()
 
         action_kind = ""
         rental: dict[str, Any] | None = None
@@ -1644,7 +1941,8 @@ class SteamRentalPlugin(BasePlugin):
                 if r.get("group_id") == grp.get("id")
             ]
             max_per_buyer = int(grp.get("max_active_per_buyer") or 0)
-            has_free = any(a.get("group_id") == grp.get("id") and a.get("status") == "free" for a in self.accounts)
+            eligible_free = self._eligible_free_accounts(str(grp.get("id") or ""), matched_lot_id)
+            has_free = len(eligible_free) > 0
             can_add_more = (max_per_buyer == 0 or len(active_in_group) < max_per_buyer)
             should_extend = (
                 (self.config.get("extension_mode", "extend_active") == "extend_active" and len(active_in_group) > 0)
@@ -1662,6 +1960,7 @@ class SteamRentalPlugin(BasePlugin):
                         "buyer": buyer,
                         "group_id": grp["id"],
                         "group_name": grp["name"],
+                        "preferred_lot_id": matched_lot_id,
                         "add_minutes": add_minutes,
                         "review_override": review_override,
                         "allow_new": True,
@@ -1715,6 +2014,7 @@ class SteamRentalPlugin(BasePlugin):
                             "buyer": buyer,
                             "group_id": grp["id"],
                             "group_name": grp["name"],
+                            "preferred_lot_id": matched_lot_id,
                             "add_minutes": add_minutes,
                             "review_override": review_override,
                             "allow_new": bool(has_free and can_add_more),
@@ -1723,10 +2023,7 @@ class SteamRentalPlugin(BasePlugin):
                         self.config.setdefault("pending_extensions", []).append(pending_ext)
                         action_kind = "pending_extension"
             else:
-                acc = next(
-                    (a for a in self.accounts if a.get("group_id") == grp.get("id") and a.get("status") == "free"),
-                    None,
-                )
+                acc = eligible_free[0] if eligible_free else None
                 if not acc:
                     rental = {
                         "id": _uid("rnt"),
@@ -1807,6 +2104,11 @@ class SteamRentalPlugin(BasePlugin):
             if chat_id:
                 msg = self._render_tpl("no_free_accounts", buyer=buyer, chat_id=chat_id, order_id=oid, group_name=grp["name"])
                 await self._send_fp_chat(chat_id, msg)
+            affected_lots = self._collect_lot_int_ids(grp)
+            if matched_lot_id.isdigit():
+                affected_lots.add(int(matched_lot_id))
+            if affected_lots:
+                self._schedule_lots_sync(affected_lots, force=False)
             return
 
         if action_kind == "pending_extension" and pending_ext is not None:
@@ -1900,13 +2202,17 @@ class SteamRentalPlugin(BasePlugin):
                 "WARN",
             )
         self._add_log(f"Автовыдача {acc['login']} для {buyer} (заказ #{oid}, {add_minutes} мин.)")
-        await self._sync_group_lots_visibility(grp)
+        affected_lots = self._collect_lot_int_ids(grp, acc)
+        if matched_lot_id.isdigit():
+            affected_lots.add(int(matched_lot_id))
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=False)
 
     async def _handle_refund_order(self, order_id: str) -> None:
         oid = str(order_id or "").lstrip("#").strip()
         if not oid:
             return
-        changed_groups: list[dict[str, Any]] = []
+        affected_lots: set[int] = set()
         to_rotate: list[str] = []
         now = time.time()
         async with self._lock:
@@ -1920,8 +2226,7 @@ class SteamRentalPlugin(BasePlugin):
                             to_rotate.append(str(acc["id"]))
                         else:
                             grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
-                            if grp:
-                                changed_groups.append(grp)
+                            affected_lots.update(self._collect_lot_int_ids(grp, acc))
                     self._add_log(f"Возврат по заказу #{oid} — аренда {r.get('login')} остановлена", "WARN")
             self._persist_all()
         target_st = "free" if self.config.get("auto_return_to_sale") else "check_needed"
@@ -1934,10 +2239,11 @@ class SteamRentalPlugin(BasePlugin):
                     raise_on_error=False,
                 )
             )
-        for grp in changed_groups:
-            await self._sync_group_lots_visibility(grp)
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=False)
 
     async def extend_rental(self, rental_id: str, add_minutes: int, notify_chat: bool = True) -> dict[str, Any]:
+        affected_lots: set[int] = set()
         async with self._lock:
             r = next((x for x in self.rentals if x.get("id") == rental_id), None)
             if not r:
@@ -1950,9 +2256,15 @@ class SteamRentalPlugin(BasePlugin):
             r["extended_count"] = int(r.get("extended_count") or 0) + 1
             acc = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
             if acc:
+                was_rented = acc.get("status") == "rented"
                 acc["status"] = "rented"
                 acc["current_rent_id"] = r["id"]
+                if not was_rented:
+                    grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
+                    affected_lots.update(self._collect_lot_int_ids(grp, acc))
             self._persist_all()
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=False)
         if notify_chat and r.get("chat_id"):
             exp_str = datetime.fromtimestamp(float(r["expires_at"])).strftime("%d.%m %H:%M")
             rem_str = format_duration_ru(max(0.0, float(r["expires_at"]) - time.time() + 10))
@@ -1973,6 +2285,7 @@ class SteamRentalPlugin(BasePlugin):
 
     async def finish_rental(self, rental_id: str, notify_chat: bool = True) -> dict[str, Any]:
         grp = None
+        acc = None
         acc_to_rotate = ""
         now = time.time()
         async with self._lock:
@@ -2007,8 +2320,10 @@ class SteamRentalPlugin(BasePlugin):
                 reason="Досрочное завершение",
                 raise_on_error=False,
             )
-        elif grp:
-            await self._sync_group_lots_visibility(grp)
+        else:
+            affected_lots = self._collect_lot_int_ids(grp, acc)
+            if affected_lots:
+                await self.sync_lots_visibility(lot_ids=affected_lots, force=False)
         return r
 
     async def apply_pending_extension(
@@ -2049,12 +2364,13 @@ class SteamRentalPlugin(BasePlugin):
             is_new_acc = sel_low in ("__new__", "новый", "new", "другой", "еще", "ещё", "аккаунт", "второй")
             is_all = sel_low in ("all", "все", "всё", "обоим", "поровну", "обоих")
 
+            issued_new_acc: dict[str, Any] | None = None
+            issued_new_grp: dict[str, Any] | None = None
             if is_new_acc:
                 gid = str(p.get("group_id") or "")
-                free_acc = next(
-                    (a for a in self.accounts if a.get("group_id") == gid and a.get("status") == "free"),
-                    None,
-                )
+                pref_lid = str(p.get("preferred_lot_id") or "")
+                free_list = self._eligible_free_accounts(gid, pref_lid)
+                free_acc = free_list[0] if free_list else None
                 if not free_acc:
                     raise ValueError("Свободные аккаунты в группе закончились")
                 exp_ts = now + add_min * 60
@@ -2095,6 +2411,8 @@ class SteamRentalPlugin(BasePlugin):
                 self._guard_cooldowns.pop(free_acc["id"], None)
                 self.rentals.append(new_rental)
                 grp_obj = next((g for g in self.groups if g.get("id") == gid), None)
+                issued_new_acc = free_acc
+                issued_new_grp = grp_obj
                 notes = str((grp_obj or {}).get("notes") or "").strip()
                 notes_block = f"\n\n📝 Примечание: {notes}" if notes else ""
                 bonus_block, _ = self._review_bonus_blocks(gid, review_override=rev_ovr)
@@ -2174,6 +2492,10 @@ class SteamRentalPlugin(BasePlugin):
             self.config["pending_extensions"] = pending_list
             self._persist_all()
 
+        if issued_new_acc is not None:
+            affected_lots = self._collect_lot_int_ids(issued_new_grp, issued_new_acc)
+            if affected_lots:
+                self._schedule_lots_sync(affected_lots, force=False)
         if notify_chat and target_cid and reply_msg:
             await self._send_fp_chat(target_cid, reply_msg)
         self._add_log(f"Продление #{oid} применено ({sel}) для {buyer}")
@@ -2343,6 +2665,20 @@ class SteamRentalPlugin(BasePlugin):
 
             self._persist_all()
 
+        edit_affected_lots: set[int] = set()
+        if switched_acc is not None:
+            edit_affected_lots.update(self._collect_lot_int_ids(
+                next((g for g in self.groups if g.get("id") == switched_acc.get("group_id")), None),
+                switched_acc,
+            ))
+        if remaining_minutes is not None or (add_minutes is not None and int(add_minutes) > 0):
+            cur_acc_obj = next((a for a in self.accounts if a.get("id") == r.get("account_id")), None)
+            if cur_acc_obj:
+                cur_grp_obj = next((g for g in self.groups if g.get("id") == cur_acc_obj.get("group_id")), None)
+                edit_affected_lots.update(self._collect_lot_int_ids(cur_grp_obj, cur_acc_obj))
+        if edit_affected_lots:
+            self._schedule_lots_sync(edit_affected_lots, force=False)
+
         if notify_chat and r.get("chat_id") and switched_acc is not None:
             await self.resend_credentials(rental_id)
         elif notify_chat and r.get("chat_id") and (remaining_minutes is not None or (add_minutes is not None and int(add_minutes) != 0)):
@@ -2417,6 +2753,10 @@ class SteamRentalPlugin(BasePlugin):
                 acc["current_rent_id"] = r["id"]
                 acc["updated_at"] = now
             self._persist_all()
+        if acc:
+            affected_lots = self._collect_lot_int_ids(grp, acc)
+            if affected_lots:
+                self._schedule_lots_sync(affected_lots, force=False)
         if notify_chat and r.get("chat_id"):
             await self.resend_credentials(rental_id)
         self._add_log(f"Аренда {r.get('login')} (#{r.get('order_id')}) начата заново на {dur_min} мин.")
@@ -2460,8 +2800,9 @@ class SteamRentalPlugin(BasePlugin):
             self._persist_all()
         if notify_chat and r.get("chat_id"):
             await self.resend_credentials(rental_id)
-        if grp:
-            await self._sync_group_lots_visibility(grp)
+        affected_lots = self._collect_lot_int_ids(grp, acc)
+        if affected_lots:
+            self._schedule_lots_sync(affected_lots, force=False)
         self._add_log(f"Ожидающий заказ #{r.get('order_id')} выдан вручную ({acc['login']})")
         return r
 
@@ -2822,7 +3163,7 @@ class SteamRentalPlugin(BasePlugin):
                             if acc:
                                 needs_pwd_rotate = self._prepare_account_end_of_rental(acc, now)
                                 grp = next((g for g in self.groups if g.get("id") == acc.get("group_id")), None)
-                            to_expire.append((dict(r), grp, needs_pwd_rotate))
+                            to_expire.append((dict(r), grp, acc, needs_pwd_rotate))
                             changed = True
                         elif warn_stages:
                             done_stages = r.get("warned_stages")
@@ -2856,7 +3197,7 @@ class SteamRentalPlugin(BasePlugin):
                         )
                         await self._send_fp_chat(r["chat_id"], msg)
 
-                for r, grp, needs_pwd_rotate in to_expire:
+                for r, grp, acc_obj, needs_pwd_rotate in to_expire:
                     if r.get("chat_id"):
                         msg = self._render_tpl(
                             "expired",
@@ -2892,8 +3233,9 @@ class SteamRentalPlugin(BasePlugin):
                                 f"🔓 RentSteam: аренда {r.get('login')} ({r.get('buyer')}) истекла.\n"
                                 "Проверьте доступ / смените пароль и верните аккаунт в продажу в интерфейсе."
                             )
-                        if grp:
-                            await self._sync_group_lots_visibility(grp)
+                        affected_lots = self._collect_lot_int_ids(grp, acc_obj)
+                        if affected_lots:
+                            self._schedule_lots_sync(affected_lots, force=False)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -2941,6 +3283,8 @@ class SteamRentalPlugin(BasePlugin):
                                 is_fresh = False
                         if is_fresh:
                             await self._handle_paid_order(o)
+                # Первичная сверка видимости привязанных лотов на FunPay после старта
+                self._schedule_lots_sync(force=True)
                 return
             for o in orders:
                 oid = str(o.get("order_id") or "").lstrip("#").strip()
