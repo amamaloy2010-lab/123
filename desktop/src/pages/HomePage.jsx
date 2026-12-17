@@ -367,9 +367,20 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
             <div className="text-xl font-bold text-white mt-0.5">{rangeTotals.completed}</div>
           </div>
           <div>
-            <div className="text-[11px] text-zinc-400">Сумма завершённых ({daysRange} дн.)</div>
+            <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+              <span>Сумма завершённых ({daysRange} дн.)</span>
+              {financeData?.is_complete === false && (
+                <span className="px-1.5 py-0.5 rounded text-[9px] bg-amber-500/15 text-amber-300 border border-amber-400/30">
+                  обновляется…
+                </span>
+              )}
+            </div>
             <div className="text-xl font-bold text-[#22C55E] mt-0.5">
-              {rangeTotals.sum > 0 ? `${rangeTotals.sum.toFixed(2)} ₽` : "Нет завершённых"}
+              {financeData?.is_complete === false
+                ? "⏳ Обновляется…"
+                : rangeTotals.sum > 0
+                ? `${rangeTotals.sum.toFixed(2)} ₽`
+                : "Нет завершённых"}
             </div>
           </div>
         </div>

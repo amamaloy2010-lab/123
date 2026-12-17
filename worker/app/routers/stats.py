@@ -1,9 +1,10 @@
 import asyncio
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session_factory, get_db
@@ -152,10 +153,13 @@ _SYNC_STATE: dict = {
     "pages": 0,
     "synced": 0,
     "added": 0,
+    "total_in_db": 0,
+    "oldest_order_date": None,
     "error": None,
     "last_sync_at": None,
 }
 _SYNC_TASK: asyncio.Task | None = None
+_LAST_AUTO_RESUME_AT: float = 0.0
 
 
 def _fetch_sells_page_sync(golden_key: str, user_agent: str, start_from: str | None) -> tuple[str | None, list[dict]]:
@@ -225,6 +229,7 @@ async def _upsert_setting(db: AsyncSession, key: str, value: str | None) -> None
 
 async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bool = False) -> None:
     """Постранично выгружает ВСЮ историю продаж с FunPay (устойчиво к 429, с сохранением курсора)."""
+    global _LAST_AUTO_RESUME_AT
     if _SYNC_STATE["running"]:
         return
     _SYNC_STATE.update({"running": True, "pages": 0, "synced": 0, "added": 0, "error": None})
@@ -272,7 +277,7 @@ async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bo
                         _SYNC_STATE["error"] = f"Общая пауза FunPay ({cd} сек.) перед продолжением истории..."
                         await asyncio.sleep(cd)
 
-                    for retry_idx, wait_s in enumerate((15.0, 35.0, 60.0, 0.0)):
+                    for retry_idx, wait_s in enumerate((15.0, 30.0, 45.0, 60.0, 90.0, 0.0)):
                         try:
                             next_id, items = await asyncio.to_thread(
                                 _fetch_sells_page_sync, acc.golden_key, acc.user_agent or "", start_from
@@ -283,7 +288,7 @@ async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bo
                         except Exception as exc:
                             last_exc = exc
                             report_funpay_error(exc, "finance history sync")
-                            if not _is_retryable_sync_error(exc) or retry_idx >= 3 or wait_s <= 0:
+                            if not _is_retryable_sync_error(exc) or retry_idx >= 5 or wait_s <= 0:
                                 raise
                             actual_wait = max(wait_s, float(funpay_cooldown_left()))
                             _SYNC_STATE["error"] = f"Лимит/сбой FunPay при загрузке истории — пауза {int(round(actual_wait))} сек..."
@@ -352,14 +357,24 @@ async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bo
                     start_from = next_id
                     await _upsert_setting(db, cursor_key, next_id)
                     await db.commit()
+                    agg = (await db.execute(select(func.count(OrderRecord.id), func.min(OrderRecord.updated_at)))).one()
+                    _SYNC_STATE["total_in_db"] = int(agg[0] or 0)
+                    if agg[1] is not None:
+                        _SYNC_STATE["oldest_order_date"] = _aware(agg[1]).isoformat()
                     await asyncio.sleep(2.0)
 
                 if reached_end:
                     await _upsert_setting(db, flag_key, datetime.now(timezone.utc).isoformat())
                     await _upsert_setting(db, cursor_key, None)
                     await db.commit()
+                    agg = (await db.execute(select(func.count(OrderRecord.id), func.min(OrderRecord.updated_at)))).one()
+                    _SYNC_STATE["total_in_db"] = int(agg[0] or 0)
+                    if agg[1] is not None:
+                        _SYNC_STATE["oldest_order_date"] = _aware(agg[1]).isoformat()
+        _SYNC_STATE["error"] = None
         _SYNC_STATE["last_sync_at"] = datetime.now(timezone.utc).isoformat()
     except Exception as exc:
+        _LAST_AUTO_RESUME_AT = time.monotonic()
         _SYNC_STATE["error"] = str(exc)
     finally:
         _SYNC_STATE["running"] = False
@@ -375,8 +390,25 @@ async def trigger_full_finance_sync(force: bool = Query(default=False)) -> dict:
 
 
 @router.get("/sync-status")
-async def get_full_finance_sync_status() -> dict:
-    return dict(_SYNC_STATE)
+async def get_full_finance_sync_status(db: AsyncSession = Depends(get_db)) -> dict:
+    agg = (await db.execute(select(func.count(OrderRecord.id), func.min(OrderRecord.updated_at)))).one()
+    active_accs = (
+        await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+    ).scalars().all()
+    done_keys = {
+        s.key
+        for s in (
+            await db.execute(select(Setting).where(Setting.key.like("finance_full_sync_done_%")))
+        ).scalars().all()
+    }
+    missing = [a for a in active_accs if f"finance_full_sync_done_{a.id}" not in done_keys]
+    full_sync_done = (bool(active_accs) and len(missing) == 0) or (not active_accs and bool(done_keys))
+    return {
+        **_SYNC_STATE,
+        "total_in_db": int(agg[0] or 0),
+        "oldest_order_date": _aware(agg[1]).isoformat() if agg[1] is not None else _SYNC_STATE.get("oldest_order_date"),
+        "full_sync_done": full_sync_done,
+    }
 
 
 def _delta(cur: float, prev: float) -> float | None:
@@ -398,20 +430,23 @@ async def get_finance_overview(
 
     global _SYNC_TASK
     now = datetime.now(timezone.utc)
-    if period == "all":
-        active_accs = (
-            await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+    active_accs = (
+        await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))
+    ).scalars().all()
+    done_keys = {
+        s.key
+        for s in (
+            await db.execute(select(Setting).where(Setting.key.like("finance_full_sync_done_%")))
         ).scalars().all()
-        if active_accs:
-            done_keys = {
-                s.key
-                for s in (
-                    await db.execute(select(Setting).where(Setting.key.like("finance_full_sync_done_%")))
-                ).scalars().all()
-            }
-            missing = [a for a in active_accs if f"finance_full_sync_done_{a.id}" not in done_keys]
-            if missing and not _SYNC_STATE["running"] and not _SYNC_STATE.get("error"):
-                _SYNC_TASK = asyncio.create_task(sync_all_funpay_history_bg())
+    }
+    missing = [a for a in active_accs if f"finance_full_sync_done_{a.id}" not in done_keys]
+    full_sync_done = bool(active_accs) and (len(missing) == 0)
+    if missing and not _SYNC_STATE["running"]:
+        from app.funpay_session import funpay_available  # noqa: PLC0415
+
+        can_resume = (not _SYNC_STATE.get("error")) or ((time.monotonic() - _LAST_AUTO_RESUME_AT) >= 90.0)
+        if funpay_available() and can_resume:
+            _SYNC_TASK = asyncio.create_task(sync_all_funpay_history_bg())
     all_rows = (await db.execute(select(OrderRecord))).scalars().all()
 
     range_start: datetime | None
@@ -554,18 +589,42 @@ async def get_finance_overview(
     ]
 
     oldest_dt = min((_aware(r.updated_at) for r in all_rows), default=None)
-    done_flags = (
-        await db.execute(select(Setting).where(Setting.key.like("finance_full_sync_done_%")))
-    ).scalars().all()
+    effective_full_done = full_sync_done if active_accs else bool(done_keys)
+
+    if not active_accs or full_sync_done:
+        period_is_complete = True
+        incomplete_reason = ""
+    elif range_start is None:
+        period_is_complete = False
+        incomplete_reason = "Выгружается полная история заказов с FunPay"
+    elif oldest_dt is not None and oldest_dt <= range_start:
+        period_is_complete = True
+        incomplete_reason = ""
+    else:
+        period_is_complete = False
+        incomplete_reason = "История заказов за выбранный период ещё загружается с FunPay"
+
+    msk_tz = timezone(timedelta(hours=3))
+    today_start_utc = now.astimezone(msk_tz).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    periods_ready = {
+        "day": (not active_accs) or full_sync_done or (oldest_dt is not None and oldest_dt <= today_start_utc),
+        "week": (not active_accs) or full_sync_done or (oldest_dt is not None and oldest_dt <= (now - timedelta(days=7))),
+        "month": (not active_accs) or full_sync_done or (oldest_dt is not None and oldest_dt <= (now - timedelta(days=30))),
+        "all": (not active_accs) or full_sync_done,
+    }
+
     sync_status = {
         **_SYNC_STATE,
         "total_in_db": len(all_rows),
         "oldest_order_date": oldest_dt.isoformat() if oldest_dt else None,
-        "full_sync_done": bool(done_flags),
+        "full_sync_done": effective_full_done,
     }
 
     return {
         "period": period,
+        "is_complete": period_is_complete,
+        "incomplete_reason": incomplete_reason,
+        "periods_ready": periods_ready,
         "chart_granularity": "month" if use_monthly else "day",
         "range": {"start": range_start.isoformat() if range_start else None, "end": range_end.isoformat()},
         "balance": {"total": fp_balance, "currency": "RUB"},

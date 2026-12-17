@@ -61,7 +61,7 @@ function Delta({ value }) {
   );
 }
 
-function StatCard({ icon, label, value, delta, loading, hint }) {
+function StatCard({ icon, label, value, delta, loading, hint, updating = false, updatingHint = "" }) {
   return (
     <div className={`${card} p-4 flex items-center gap-3.5 hover:-translate-y-0.5 hover:border-[rgba(129,140,248,0.3)]`}>
       <div className="w-11 h-11 shrink-0 rounded-xl bg-gradient-to-br from-blue-500/25 to-violet-500/25 border border-indigo-400/30 flex items-center justify-center text-lg shadow-[0_0_18px_-6px_rgba(99,102,241,0.8)]">
@@ -69,10 +69,25 @@ function StatCard({ icon, label, value, delta, loading, hint }) {
       </div>
       <div className="min-w-0 flex-1">
         <div className="text-[11px] text-zinc-400 truncate">{label}</div>
-        {loading ? <Skel className="h-6 w-28 mt-1.5" /> : <div className="text-xl font-bold text-white truncate">{value}</div>}
-        {hint && !loading && <div className="text-[10px] text-zinc-500 truncate">{hint}</div>}
+        {loading ? (
+          <Skel className="h-6 w-28 mt-1.5" />
+        ) : updating ? (
+          <>
+            <div className="mt-1">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 text-xs font-semibold animate-pulse">
+                ⏳ Обновляется…
+              </span>
+            </div>
+            {updatingHint && <div className="text-[10px] text-zinc-500 truncate mt-1">{updatingHint}</div>}
+          </>
+        ) : (
+          <>
+            <div className="text-xl font-bold text-white truncate">{value}</div>
+            {hint && <div className="text-[10px] text-zinc-500 truncate">{hint}</div>}
+          </>
+        )}
       </div>
-      {!loading && <Delta value={delta} />}
+      {!loading && <Delta value={updating ? null : delta} />}
     </div>
   );
 }
@@ -290,6 +305,7 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   }, [load]);
 
   const syncRunning = Boolean(syncLive?.running);
+  const lastSyncPageRef = useRef(0);
   useEffect(() => {
     if (!syncRunning) {
       if (wasSyncRunningRef.current) {
@@ -303,8 +319,12 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
       try {
         const st = await getFinanceSyncStatus();
         setSyncLive((prev) => ({ ...(prev || {}), ...(st || {}) }));
+        const pg = Number(st?.pages || 0);
         if (!st?.running) {
           wasSyncRunningRef.current = false;
+          load(true);
+        } else if (pg > 0 && pg !== lastSyncPageRef.current && pg % 3 === 0) {
+          lastSyncPageRef.current = pg;
           load(true);
         }
       } catch {
@@ -331,6 +351,8 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   const periodMatches = Boolean(data && data._reqKey === targetPeriodKey);
   const viewData = periodMatches ? data : null;
   const viewLoading = loading || (!periodMatches && !error);
+  const periodIncomplete = Boolean(viewData && viewData.is_complete === false);
+  const periodsReady = viewData?.periods_ready || data?.periods_ready || {};
   const cur = viewData?.current;
   const deltas = viewData?.deltas || {};
   const platforms = viewData?.platforms || data?.platforms || [];
@@ -340,6 +362,9 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   const periodLabel = range.start
     ? `${range.start} — ${range.end || range.start}`
     : PERIODS.find(([id]) => id === period)?.[1];
+  const oldestSyncLabel = syncLive?.oldest_order_date
+    ? new Date(syncLive.oldest_order_date).toLocaleDateString("ru-RU", { day: "numeric", month: "short", year: "numeric" })
+    : "";
 
   const ops = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -422,21 +447,24 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           <div className={`${card} p-1 flex gap-1`}>
             {PERIODS.map(([id, label]) => {
               const active = !range.start && period === id;
+              const isStillLoading = periodsReady[id] === false;
               return (
                 <button
                   key={id}
                   type="button"
+                  title={isStillLoading ? "Данные за этот период ещё догружаются с FunPay" : undefined}
                   onClick={() => {
                     setRange({ start: "", end: "" });
                     setPeriod(id);
                   }}
-                  className={`px-4 py-1.5 rounded-xl text-xs font-medium ${
+                  className={`px-4 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 ${
                     active
                       ? "bg-gradient-to-r from-blue-500 to-violet-500 text-white shadow-[0_0_18px_-4px_rgba(99,102,241,0.9)]"
                       : "text-zinc-400 hover:text-white hover:bg-white/5"
                   }`}
                 >
-                  {label}
+                  <span>{label}</span>
+                  {isStillLoading && <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />}
                 </button>
               );
             })}
@@ -594,10 +622,30 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           value={money(cur?.revenue)}
           delta={deltas.revenue}
           loading={viewLoading}
+          updating={periodIncomplete}
+          updatingHint={cur?.revenue ? `Частично в базе: ${money(cur.revenue)}` : "Загрузка истории с FunPay"}
           hint={cur?.pending_amount ? `+ ${money(cur.pending_amount)} в обработке` : "Только завершённые заказы"}
         />
-        <StatCard icon="🛒" label="Заказов" value={cur?.orders ?? 0} delta={deltas.orders} loading={viewLoading} hint={`Завершено: ${cur?.completed_orders ?? 0}`} />
-        <StatCard icon="🧾" label="Средний чек" value={money(cur?.average_check)} delta={deltas.average_check} loading={viewLoading} hint="По завершённым заказам" />
+        <StatCard
+          icon="🛒"
+          label="Заказов"
+          value={cur?.orders ?? 0}
+          delta={deltas.orders}
+          loading={viewLoading}
+          updating={periodIncomplete}
+          updatingHint={cur?.orders ? `Пока загружено: ${cur.orders} зак.` : "Сбор заказов с FunPay"}
+          hint={`Завершено: ${cur?.completed_orders ?? 0}`}
+        />
+        <StatCard
+          icon="🧾"
+          label="Средний чек"
+          value={money(cur?.average_check)}
+          delta={deltas.average_check}
+          loading={viewLoading}
+          updating={periodIncomplete}
+          updatingHint="Появится после полной загрузки"
+          hint="По завершённым заказам"
+        />
       </div>
 
       {/* ---------- Chart + Donut ---------- */}
@@ -611,6 +659,28 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           </div>
           {viewLoading ? (
             <Skel className="h-[230px] w-full" />
+          ) : periodIncomplete ? (
+            <div className="h-[230px] flex flex-col items-center justify-center text-center gap-2.5 px-4 rounded-xl border border-amber-400/20 bg-amber-500/[0.04]">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-200 text-xs font-semibold animate-pulse">
+                ⏳ Данные за период «{periodLabel}» ещё обновляются…
+              </div>
+              <div className="text-[11px] text-zinc-400 max-w-md leading-relaxed">
+                {syncLive?.total_in_db
+                  ? `Сейчас в базе загружено ${syncLive.total_in_db} зак.${oldestSyncLabel ? ` (до ${oldestSyncLabel})` : ""}. `
+                  : ""}
+                Подтверждённые периоды («Сегодня» и загруженные дни) уже показывают точные цифры.
+              </div>
+              {!syncRunning && (
+                <button
+                  type="button"
+                  disabled={syncBusy}
+                  onClick={() => startHistorySync(false)}
+                  className="px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 text-[11px] font-medium text-white hover:bg-white/15 disabled:opacity-45"
+                >
+                  🔄 Догрузить историю
+                </button>
+              )}
+            </div>
           ) : (viewData?.chart || []).every((d) => !d.revenue) ? (
             <div className="h-[230px] flex flex-col items-center justify-center text-center gap-1">
               <div className="text-2xl opacity-60">📉</div>
@@ -634,6 +704,15 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
                 <Skel className="h-4" />
                 <Skel className="h-4" />
               </div>
+            </div>
+          ) : periodIncomplete ? (
+            <div className="h-[168px] flex flex-col items-center justify-center text-center gap-2 px-3 rounded-xl border border-amber-400/20 bg-amber-500/[0.04]">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-200 text-[11px] font-semibold animate-pulse">
+                ⏳ Обновляется…
+              </span>
+              <span className="text-[11px] text-zinc-400 max-w-[260px]">
+                Статистика появится сразу после завершения загрузки истории за «{periodLabel}».
+              </span>
             </div>
           ) : isAccountMode ? (
             topProducts.length === 0 ? (
@@ -794,6 +873,11 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div className="text-sm font-semibold text-white flex items-center gap-2">
               <span className="text-cyan-300">⇄</span> Последние операции
+              {periodIncomplete && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 border border-amber-400/30 text-amber-200">
+                  часть истории ещё загружается
+                </span>
+              )}
             </div>
             <button type="button" onClick={() => onNavigate?.("orders")} className="text-[11px] text-sky-300 hover:text-white">
               Все операции →
