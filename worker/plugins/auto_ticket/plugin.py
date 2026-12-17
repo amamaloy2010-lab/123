@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 import uuid
 
 from bs4 import BeautifulSoup
@@ -440,6 +440,7 @@ class AutoTicketPlugin(BasePlugin):
         from app.funpay_session import (  # noqa: PLC0415
             funpay_available,
             funpay_cooldown_left,
+            get_fp_http_session,
             get_funpay_proxies,
             report_funpay_error,
             trip_funpay_cooldown,
@@ -452,18 +453,28 @@ class AutoTicketPlugin(BasePlugin):
 
         ua = user_agent.strip() or DEFAULT_UA
         proxies = get_funpay_proxies()
-        sess = requests.Session()
-        if proxies:
-            sess.proxies.update(proxies)
-        sess.headers.update({
-            "User-Agent": ua,
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-        })
-        sess.cookies.set("golden_key", golden_key, domain="funpay.com")
-        sess.cookies.set("golden_key", golden_key, domain=".funpay.com")
 
-        try:
-            sso_resp = sess.get(
+        class _SupportSsoBounceError(ValueError):
+            pass
+
+        def _make_fp_session(seed_cookies: Any = None) -> requests.Session:
+            s = requests.Session()
+            if proxies:
+                s.proxies.update(proxies)
+            s.headers.update({
+                "User-Agent": ua,
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            })
+            if seed_cookies is not None:
+                for c in seed_cookies:
+                    dom = str(getattr(c, "domain", "") or "funpay.com").lstrip(".")
+                    if dom.endswith("funpay.com") and dom != "support.funpay.com":
+                        s.cookies.set(c.name, c.value, domain="funpay.com")
+            s.cookies.set("golden_key", golden_key, domain="funpay.com")
+            return s
+
+        def _run_sso_once(fp_sess: requests.Session, visit_acc_loc: bool = False) -> tuple[requests.Session, requests.Response]:
+            sso_resp = fp_sess.get(
                 "https://funpay.com/support/sso?return_to=%2Ftickets%2Fnew",
                 headers={
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -480,42 +491,97 @@ class AutoTicketPlugin(BasePlugin):
             if sso_resp.status_code not in (301, 302, 303):
                 raise ValueError(f"FunPay SSO вернул статус {sso_resp.status_code} (проверьте golden_key)")
 
-            loc = str(sso_resp.headers.get("Location") or "")
-            parsed = urlparse(loc)
+            loc = str(sso_resp.headers.get("Location") or "").strip()
+            if "/account/login" in loc:
+                raise ValueError(
+                    "FunPay не авторизовал golden_key для support.funpay.com (редирект на /account/login). Проверьте golden_key и User-Agent во вкладке «Аккаунты»."
+                )
+            access_url = urljoin("https://funpay.com", loc)
+            parsed = urlparse(access_url)
             jwt_vals = parse_qs(parsed.query).get("jwt") or []
-            jwt_token = jwt_vals[0] if jwt_vals else ""
-            if not jwt_token:
+            if not jwt_vals or not jwt_vals[0]:
                 raise ValueError("FunPay SSO не выдал JWT-токен для поддержки")
 
-            access_resp = sess.get(
-                f"{SUPPORT_BASE_URL}/access/jwt",
-                params={"jwt": jwt_token, "return_to": "/tickets/new"},
-                allow_redirects=False,
-                timeout=20,
-            )
+            # Отдельная чистая сессия только для support.funpay.com:
+            # не смешиваем funpay.com PHPSESSID/golden_key и support PHPSESSID (причина 30 редиректов).
+            sup_sess = requests.Session()
+            if proxies:
+                sup_sess.proxies.update(proxies)
+            sup_sess.headers.update({
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            })
+
+            access_resp = sup_sess.get(access_url, allow_redirects=False, timeout=20)
             if access_resp.status_code == 429:
                 cd = trip_funpay_cooldown("support.funpay.com JWT 429", rate_limit=True)
                 raise ValueError(
                     f"FunPay временно ограничил запросы (429 Too Many Requests). Пауза ~{cd} с."
                 )
-            if access_resp.status_code not in (301, 302, 303):
+            if access_resp.status_code not in (200, 301, 302, 303):
                 raise ValueError(f"support.funpay.com/access/jwt вернул статус {access_resp.status_code}")
 
             phpsessid = ""
-            for c in sess.cookies:
+            for c in sup_sess.cookies:
                 if c.name == "PHPSESSID" and "support.funpay.com" in str(c.domain or ""):
                     phpsessid = str(c.value or "")
                     break
             if not phpsessid:
                 raise ValueError("Не получен PHPSESSID от support.funpay.com")
 
-            form_resp = sess.get(f"{SUPPORT_BASE_URL}/tickets/new/1", timeout=20)
-            if form_resp.status_code == 429:
-                cd = trip_funpay_cooldown("support.funpay.com form 429", rate_limit=True)
-                raise ValueError(
-                    f"FunPay временно ограничил запросы к поддержке (429 Too Many Requests). Пауза ~{cd} с — проверьте прокси."
+            if visit_acc_loc:
+                acc_loc = str(access_resp.headers.get("Location") or "").strip()
+                if acc_loc:
+                    acc_next = urljoin(SUPPORT_BASE_URL, acc_loc)
+                    if urlparse(acc_next).netloc.lower() == "support.funpay.com" and "/tickets/new/1" not in acc_next:
+                        try:
+                            sup_sess.get(acc_next, allow_redirects=False, timeout=15)
+                        except Exception:
+                            pass
+
+            # Пошаговый запрос /tickets/new/1 без авто-цикла через funpay.com/support/sso
+            cur_url = f"{SUPPORT_BASE_URL}/tickets/new/1"
+            form_resp = None
+            for _ in range(5):
+                r = sup_sess.get(
+                    cur_url,
+                    headers={"Referer": f"{SUPPORT_BASE_URL}/tickets/new"},
+                    allow_redirects=False,
+                    timeout=20,
                 )
-            form_resp.raise_for_status()
+                if r.status_code == 429:
+                    cd = trip_funpay_cooldown("support.funpay.com form 429", rate_limit=True)
+                    raise ValueError(
+                        f"FunPay временно ограничил запросы к поддержке (429 Too Many Requests). Пауза ~{cd} с — проверьте прокси."
+                    )
+                if r.status_code in (301, 302, 303, 307, 308):
+                    nxt = urljoin(SUPPORT_BASE_URL, str(r.headers.get("Location") or "").strip())
+                    nxt_host = urlparse(nxt).netloc.lower()
+                    if nxt_host and nxt_host != "support.funpay.com":
+                        raise _SupportSsoBounceError(f"support.funpay.com перенаправил обратно на {nxt}")
+                    cur_url = nxt
+                    continue
+                r.raise_for_status()
+                form_resp = r
+                break
+
+            if form_resp is None:
+                raise _SupportSsoBounceError("Превышено число внутренних редиректов support.funpay.com")
+            return sup_sess, form_resp
+
+        trip_fn = trip_funpay_cooldown
+        try:
+            try:
+                sess, form_resp = _run_sso_once(_make_fp_session(), visit_acc_loc=False)
+            except _SupportSsoBounceError:
+                warm_sess, *_ = get_fp_http_session(golden_key, ua, force_refresh=True)
+                try:
+                    sess, form_resp = _run_sso_once(_make_fp_session(warm_sess.cookies), visit_acc_loc=True)
+                except _SupportSsoBounceError as bounce_exc:
+                    raise ValueError(
+                        "support.funpay.com сбросил сессию при входе через SSO. Проверьте golden_key, User-Agent браузера во вкладке «Аккаунты» и прокси."
+                    ) from bounce_exc
         except ValueError:
             raise
         except Exception as exc:
