@@ -667,6 +667,8 @@
   "changelog": [
     "Полная синхронизация автоответов на отзывы (шаблоны и тумблеры 1★–5★) между плагином AutoResponder и настройками аккаунта FunPay"
   ],
+  "description": "FunPay Target — автоматизация продаж и плагины для FunPay",
+  "author": "FunPay Target",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -675,7 +677,7 @@
     "preview": "vite preview",
     "electron": "electron .",
     "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
-    "dist:win": "vite build && electron-builder --win portable"
+    "dist:win": "vite build && electron-builder --win nsis"
   },
   "build": {
     "appId": "com.funpay.target",
@@ -690,10 +692,20 @@
       "package.json"
     ],
     "win": {
-      "artifactName": "FunPay Target.exe",
+      "icon": "build/icon.ico",
+      "artifactName": "${productName} Setup ${version}.${ext}",
       "target": [
-        "portable"
+        "nsis"
       ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "FunPay Target",
+      "uninstallDisplayName": "FunPay Target"
     }
   },
   "dependencies": {
