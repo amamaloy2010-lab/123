@@ -515,11 +515,11 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
                   Все заказы →
                 </button>
               </div>
-              {orders.length === 0 ? (
+              {safeOrders.length === 0 ? (
                 <div className="py-6 text-center text-xs text-zinc-500">Заказов пока нет</div>
               ) : (
                 <div className="divide-y divide-[#1A1A20]">
-                  {orders.slice(0, 4).map((o) => (
+                  {safeOrders.slice(0, 4).map((o) => (
                     <div key={o.order_id} className="py-2 flex items-center justify-between text-xs">
                       <div className="truncate pr-3">
                         <span className="text-zinc-500 font-mono mr-2">#{o.order_id}</span>
@@ -547,11 +547,11 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
                   Все чаты →
                 </button>
               </div>
-              {chats.length === 0 ? (
+              {safeChats.length === 0 ? (
                 <div className="py-6 text-center text-xs text-zinc-500">Диалогов пока нет</div>
               ) : (
                 <div className="divide-y divide-[#1A1A20]">
-                  {chats.slice(0, 4).map((c) => (
+                  {safeChats.slice(0, 4).map((c) => (
                     <div
                       key={c.chat_id}
                       onClick={() => onNavigate("inbox")}
@@ -603,13 +603,13 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
           <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl p-4 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-white">Продажи</span>
-              <span className="text-[11px] text-zinc-400">7 дней</span>
+              <span className="text-[11px] text-zinc-400">{daysRange} дней</span>
             </div>
             <div className="text-lg font-bold text-white">
-              {completedSum > 0 ? `${completedSum.toFixed(2)} ₽` : "Нет завершённых"}
+              {rangeTotals.sum > 0 ? `${rangeTotals.sum.toFixed(2)} ₽` : "Нет завершённых"}
             </div>
             <div className="text-[11px] text-zinc-500">
-              Завершено заказов: {completedOrders.length}
+              Завершено заказов: {rangeTotals.completed}
             </div>
           </div>
         </div>

@@ -1,7 +1,18 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.95",
+  "version": "1.0.96",
   "releases": [
+    {
+      "version": "1.0.96",
+      "channel": "Stable",
+      "date": "2026-12-17T17:38:00Z",
+      "title": "Desktop и Worker 1.0.96",
+      "heading": "Desktop: исправлена ошибка ReferenceError на главной странице (синий экран)",
+      "changelog": [
+        "Исправлена ошибка completedSum / completedOrders в нижней карточке HomePage.jsx, вызывавшая падение рендера при переходе в панель управления",
+        "Проверено в реальном Electron Chromium с пользовательским профилем и обновлением кэша"
+      ]
+    },
     {
       "version": "1.0.95",
       "channel": "Stable",
