@@ -43,20 +43,58 @@ def funpay_cooldown_left() -> int:
     return max(0, int(left))
 
 
-def _trip_breaker(reason: str = "") -> None:
+def is_rate_limit_error(exc: BaseException) -> bool:
+    """Определяет ответ 429 / Too Many Requests / rate limit от FunPay."""
+    sc = getattr(exc, "status_code", None)
+    if sc is None:
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            sc = getattr(resp, "status_code", None)
+    if sc == 429:
+        return True
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(k in msg for k in ("429", "too many requests", "rate limit", "ограничил запросы"))
+
+
+def _trip_breaker(reason: str = "", base_cooldown: float | None = None) -> int:
     """Открывает breaker с экспоненциальной паузой."""
     global _BREAKER_OPEN_UNTIL, _BREAKER_TRIES
     with _BREAKER_LOCK:
         _BREAKER_TRIES += 1
+        base = float(base_cooldown) if base_cooldown is not None else _BREAKER_BASE_COOLDOWN
         cooldown = min(
             _BREAKER_MAX_COOLDOWN,
-            _BREAKER_BASE_COOLDOWN * (2 ** (_BREAKER_TRIES - 1)),
+            base * (2 ** (_BREAKER_TRIES - 1)),
         )
-        _BREAKER_OPEN_UNTIL = time.monotonic() + cooldown
+        now_mono = time.monotonic()
+        target_until = now_mono + cooldown
+        if target_until > _BREAKER_OPEN_UNTIL:
+            _BREAKER_OPEN_UNTIL = target_until
+        rem = max(1, int(_BREAKER_OPEN_UNTIL - now_mono))
     print(
-        f"[FunPay] недоступен ({reason}). Пауза {int(cooldown)} с "
+        f"[FunPay] недоступен ({reason}). Пауза {rem} с "
         f"(попытка #{_BREAKER_TRIES})"
     )
+    return rem
+
+
+def trip_funpay_cooldown(reason: str = "", *, rate_limit: bool = False) -> int:
+    """Публично активирует защитную паузу FunPay (при 429 или сетевом сбое)."""
+    base = 60.0 if rate_limit else _BREAKER_BASE_COOLDOWN
+    return _trip_breaker(reason or ("429 Too Many Requests" if rate_limit else "network error"), base_cooldown=base)
+
+
+def report_funpay_error(exc: BaseException, reason: str = "") -> tuple[bool, int]:
+    """Регистрирует 429 или сетевой сбой в общем circuit breaker. Возвращает (is_429, cooldown_sec)."""
+    if is_rate_limit_error(exc):
+        rem = _trip_breaker(reason or "429 Too Many Requests", base_cooldown=60.0)
+        return True, rem
+    if is_network_error(exc):
+        rem = _trip_breaker(reason or type(exc).__name__, base_cooldown=_BREAKER_BASE_COOLDOWN)
+        return False, rem
+    if isinstance(exc, FunPayUnavailable):
+        return False, funpay_cooldown_left()
+    return False, 0
 
 
 def _reset_breaker() -> None:
@@ -67,6 +105,10 @@ def _reset_breaker() -> None:
             print("[FunPay] соединение восстановлено")
         _BREAKER_OPEN_UNTIL = 0.0
         _BREAKER_TRIES = 0
+
+
+def reset_funpay_breaker() -> None:
+    _reset_breaker()
 
 
 def is_network_error(exc: BaseException) -> bool:
@@ -183,8 +225,7 @@ def get_fp_account(golden_key: str, user_agent: str, force_refresh: bool = False
         try:
             acc.get()
         except Exception as exc:
-            if is_network_error(exc):
-                _trip_breaker(type(exc).__name__)
+            report_funpay_error(exc)
             raise
         _reset_breaker()
         _SESSIONS[key] = (now, acc)
@@ -226,9 +267,9 @@ def get_fp_http_session(
             resp = sess.get("https://funpay.com/", timeout=15)
             resp.raise_for_status()
         except Exception as exc:
-            if is_network_error(exc):
-                _trip_breaker(type(exc).__name__)
+            report_funpay_error(exc)
             raise
+        _reset_breaker()
         soup = BeautifulSoup(resp.text, "html.parser")
         body = soup.find("body")
         app_data_raw = body.get("data-app-data") if body else None

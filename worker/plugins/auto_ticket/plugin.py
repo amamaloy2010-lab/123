@@ -437,7 +437,18 @@ class AutoTicketPlugin(BasePlugin):
         self, golden_key: str, user_agent: str
     ) -> tuple[requests.Session, str, str]:
         """Выполняет SSO на support.funpay.com и получает (session, csrf_token, support_username)."""
-        from app.funpay_session import get_funpay_proxies  # noqa: PLC0415
+        from app.funpay_session import (  # noqa: PLC0415
+            funpay_available,
+            funpay_cooldown_left,
+            get_funpay_proxies,
+            report_funpay_error,
+            trip_funpay_cooldown,
+        )
+
+        if not funpay_available():
+            raise ValueError(
+                f"FunPay временно на паузе (сеть/лимит), повтор через {funpay_cooldown_left()} с"
+            )
 
         ua = user_agent.strip() or DEFAULT_UA
         proxies = get_funpay_proxies()
@@ -451,44 +462,70 @@ class AutoTicketPlugin(BasePlugin):
         sess.cookies.set("golden_key", golden_key, domain="funpay.com")
         sess.cookies.set("golden_key", golden_key, domain=".funpay.com")
 
-        sso_resp = sess.get(
-            "https://funpay.com/support/sso?return_to=%2Ftickets%2Fnew",
-            headers={
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Referer": "https://funpay.com/",
-            },
-            allow_redirects=False,
-            timeout=20,
-        )
-        if sso_resp.status_code not in (301, 302, 303):
-            raise ValueError(f"FunPay SSO вернул статус {sso_resp.status_code} (проверьте golden_key)")
+        try:
+            sso_resp = sess.get(
+                "https://funpay.com/support/sso?return_to=%2Ftickets%2Fnew",
+                headers={
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Referer": "https://funpay.com/",
+                },
+                allow_redirects=False,
+                timeout=20,
+            )
+            if sso_resp.status_code == 429:
+                cd = trip_funpay_cooldown("AutoTicket SSO 429", rate_limit=True)
+                raise ValueError(
+                    f"FunPay временно ограничил запросы (429 Too Many Requests). Пауза ~{cd} с — подождите или проверьте прокси."
+                )
+            if sso_resp.status_code not in (301, 302, 303):
+                raise ValueError(f"FunPay SSO вернул статус {sso_resp.status_code} (проверьте golden_key)")
 
-        loc = str(sso_resp.headers.get("Location") or "")
-        parsed = urlparse(loc)
-        jwt_vals = parse_qs(parsed.query).get("jwt") or []
-        jwt_token = jwt_vals[0] if jwt_vals else ""
-        if not jwt_token:
-            raise ValueError("FunPay SSO не выдал JWT-токен для поддержки")
+            loc = str(sso_resp.headers.get("Location") or "")
+            parsed = urlparse(loc)
+            jwt_vals = parse_qs(parsed.query).get("jwt") or []
+            jwt_token = jwt_vals[0] if jwt_vals else ""
+            if not jwt_token:
+                raise ValueError("FunPay SSO не выдал JWT-токен для поддержки")
 
-        access_resp = sess.get(
-            f"{SUPPORT_BASE_URL}/access/jwt",
-            params={"jwt": jwt_token, "return_to": "/tickets/new"},
-            allow_redirects=False,
-            timeout=20,
-        )
-        if access_resp.status_code not in (301, 302, 303):
-            raise ValueError(f"support.funpay.com/access/jwt вернул статус {access_resp.status_code}")
+            access_resp = sess.get(
+                f"{SUPPORT_BASE_URL}/access/jwt",
+                params={"jwt": jwt_token, "return_to": "/tickets/new"},
+                allow_redirects=False,
+                timeout=20,
+            )
+            if access_resp.status_code == 429:
+                cd = trip_funpay_cooldown("support.funpay.com JWT 429", rate_limit=True)
+                raise ValueError(
+                    f"FunPay временно ограничил запросы (429 Too Many Requests). Пауза ~{cd} с."
+                )
+            if access_resp.status_code not in (301, 302, 303):
+                raise ValueError(f"support.funpay.com/access/jwt вернул статус {access_resp.status_code}")
 
-        phpsessid = ""
-        for c in sess.cookies:
-            if c.name == "PHPSESSID" and "support.funpay.com" in str(c.domain or ""):
-                phpsessid = str(c.value or "")
-                break
-        if not phpsessid:
-            raise ValueError("Не получен PHPSESSID от support.funpay.com")
+            phpsessid = ""
+            for c in sess.cookies:
+                if c.name == "PHPSESSID" and "support.funpay.com" in str(c.domain or ""):
+                    phpsessid = str(c.value or "")
+                    break
+            if not phpsessid:
+                raise ValueError("Не получен PHPSESSID от support.funpay.com")
 
-        form_resp = sess.get(f"{SUPPORT_BASE_URL}/tickets/new/1", timeout=20)
-        form_resp.raise_for_status()
+            form_resp = sess.get(f"{SUPPORT_BASE_URL}/tickets/new/1", timeout=20)
+            if form_resp.status_code == 429:
+                cd = trip_funpay_cooldown("support.funpay.com form 429", rate_limit=True)
+                raise ValueError(
+                    f"FunPay временно ограничил запросы к поддержке (429 Too Many Requests). Пауза ~{cd} с — проверьте прокси."
+                )
+            form_resp.raise_for_status()
+        except ValueError:
+            raise
+        except Exception as exc:
+            is_429, cd = report_funpay_error(exc, "AutoTicket support SSO")
+            if is_429 or "429" in str(exc):
+                raise ValueError(
+                    f"FunPay временно ограничил запросы к поддержке (429 Too Many Requests). Пауза ~{cd or 60} с."
+                ) from exc
+            raise ValueError(f"Ошибка подключения к support.funpay.com: {exc}") from exc
+
         csrf_token, sup_user = _extract_csrf_and_username(form_resp.text)
         if not csrf_token:
             raise ValueError("Не удалось получить CSRF-токен формы support.funpay.com")
@@ -592,6 +629,7 @@ class AutoTicketPlugin(BasePlugin):
             funpay_cooldown_left,
             get_fp_account,
             invalidate_fp_account,
+            report_funpay_error,
         )
 
         self._last_scan_warning = ""
@@ -605,6 +643,7 @@ class AutoTicketPlugin(BasePlugin):
             if not account.is_initiated:
                 account.get()
         except Exception as exc:
+            report_funpay_error(exc, "AutoTicket get_fp_account")
             is_429, is_auth, is_net, _ = self._classify_fp_error(exc)
             if is_429:
                 raise ValueError(
@@ -638,6 +677,7 @@ class AutoTicketPlugin(BasePlugin):
                     )
                     break
                 except Exception as exc:
+                    report_funpay_error(exc, f"AutoTicket get_sells p{page_idx + 1}")
                     is_429, is_auth, is_net, short_reason = self._classify_fp_error(exc)
                     if is_auth and not retried_auth:
                         retried_auth = True

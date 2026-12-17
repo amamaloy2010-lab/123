@@ -1,7 +1,20 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.98",
+  "version": "1.0.99",
   "releases": [
+    {
+      "version": "1.0.99",
+      "channel": "Stable",
+      "date": "2026-12-17T18:20:00Z",
+      "title": "Desktop и Worker 1.0.99",
+      "heading": "Исправлена вкладка RentSteam (TDZ-ошибка), очищен PluginsPage и введена общая защита от 429 по всему воркеру",
+      "changelog": [
+        "Исправлен краш вкладки RentSteam («Cannot access 'te' before initialization») из-за обращения к accounts в useEffect до объявления переменной",
+        "Очищены лишние дублирующиеся ветки в PluginsPage.jsx",
+        "Объединён общий circuit breaker (funpay_session) для фоновых циклов синхронизации чатов/заказов/профиля/лотов, выгрузки Финансов и AutoTicket: при 429 все фоновые циклы синхронно уходят на защитную паузу вместо одновременных запросов на FunPay",
+        "В AutoTicket проверка support.funpay.com/sso корректно обрабатывает 429 и запускает общую паузу вместо сырой ошибки"
+      ]
+    },
     {
       "version": "1.0.98",
       "channel": "Stable",

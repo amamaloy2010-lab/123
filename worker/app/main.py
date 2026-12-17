@@ -58,10 +58,10 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.98"
+WORKER_VERSION = "1.0.99"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
-FUNPAY_SYNC_INTERVAL_SECONDS = 15
+FUNPAY_SYNC_INTERVAL_SECONDS = 30
 
 _FUNPAY_BACKOFF_UNTIL = 0.0
 _FUNPAY_BACKOFF_STREAK = 0
@@ -69,10 +69,14 @@ _FUNPAY_BACKOFF_STREAK = 0
 
 def _is_funpay_throttle_or_conn_error(exc: Exception) -> tuple[bool, bool]:
     """Возвращает (is_rate_limit_429, is_conn_or_retry_error)."""
+    from app.funpay_session import is_network_error, is_rate_limit_error  # noqa: PLC0415
+
     msg = f"{type(exc).__name__}: {exc}".lower()
-    is_429 = "429" in msg or "too many requests" in msg or "rate limit" in msg
+    is_429 = is_rate_limit_error(exc)
     is_conn = (
-        "max retries exceeded" in msg
+        is_network_error(exc)
+        or "funpayunavailable" in msg
+        or "max retries exceeded" in msg
         or "connectionpool" in msg
         or "connectionerror" in msg
         or "timed out" in msg
@@ -84,17 +88,21 @@ def _is_funpay_throttle_or_conn_error(exc: Exception) -> tuple[bool, bool]:
 
 
 def _register_funpay_backoff(exc: Exception) -> tuple[bool, float]:
-    """Ставит общую защитную паузу для всех циклов синхронизации FunPay при 429 или обрыве сети."""
+    """Ставит общую защитную паузу для всех циклов синхронизации FunPay и circuit breaker."""
     global _FUNPAY_BACKOFF_UNTIL, _FUNPAY_BACKOFF_STREAK
+    from app.funpay_session import funpay_cooldown_left, report_funpay_error  # noqa: PLC0415
+
     is_429, is_conn = _is_funpay_throttle_or_conn_error(exc)
     if not (is_429 or is_conn):
         return False, 0.0
+    rep_429, rep_cd = report_funpay_error(exc)
+    is_429 = is_429 or rep_429
     _FUNPAY_BACKOFF_STREAK = min(_FUNPAY_BACKOFF_STREAK + 1, 5)
     if is_429:
-        steps = (30.0, 60.0, 120.0, 180.0, 240.0)
+        steps = (60.0, 90.0, 150.0, 210.0, 300.0)
     else:
         steps = (15.0, 30.0, 60.0, 90.0, 120.0)
-    delay = steps[min(_FUNPAY_BACKOFF_STREAK - 1, len(steps) - 1)]
+    delay = max(steps[min(_FUNPAY_BACKOFF_STREAK - 1, len(steps) - 1)], float(rep_cd or funpay_cooldown_left()))
     now_mono = time.monotonic()
     _FUNPAY_BACKOFF_UNTIL = max(_FUNPAY_BACKOFF_UNTIL, now_mono + delay)
     return is_429, max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono)
@@ -102,12 +110,23 @@ def _register_funpay_backoff(exc: Exception) -> tuple[bool, float]:
 
 def _clear_funpay_backoff() -> None:
     global _FUNPAY_BACKOFF_STREAK
+    from app.funpay_session import reset_funpay_breaker  # noqa: PLC0415
+
     _FUNPAY_BACKOFF_STREAK = 0
+    reset_funpay_breaker()
+
+
+def _should_skip_funpay_cycle() -> bool:
+    from app.funpay_session import funpay_available  # noqa: PLC0415
+
+    return (not funpay_available()) or (time.monotonic() < _FUNPAY_BACKOFF_UNTIL)
 
 
 async def _sleep_funpay_loop(base_sec: float) -> None:
+    from app.funpay_session import funpay_cooldown_left  # noqa: PLC0415
+
     now_mono = time.monotonic()
-    rem = max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono)
+    rem = max(float(funpay_cooldown_left()), max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono))
     await asyncio.sleep(max(float(base_sec), rem))
 
 
@@ -153,6 +172,9 @@ async def funpay_sync_loop() -> None:
     await asyncio.sleep(2)
     while True:
         try:
+            if _should_skip_funpay_cycle():
+                await _sleep_funpay_loop(FUNPAY_SYNC_INTERVAL_SECONDS)
+                continue
             async with async_session_factory() as db:
                 # Автовосстановление аккаунтов с сохранённым golden_key, если старый воркер отключил их при разовом сбое
                 disabled_res = await db.execute(
@@ -601,6 +623,9 @@ async def chats_sync_loop() -> None:
     await asyncio.sleep(3)
     while True:
         try:
+            if _should_skip_funpay_cycle():
+                await _sleep_funpay_loop(10)
+                continue
             async with async_session_factory() as db:
                 acc_res = await db.execute(
                     select(FunPayAccount).where(FunPayAccount.is_active.is_(True))
@@ -625,9 +650,11 @@ async def chats_sync_loop() -> None:
 
                     is_initial_seed = acc.id not in seeded_accounts
                     if is_initial_seed:
+                        from app.funpay_session import funpay_available  # noqa: PLC0415
+
                         flag_key = f"finance_full_sync_done_{acc.id}"
                         has_full = (await db.execute(select(Setting).where(Setting.key == flag_key))).scalar_one_or_none()
-                        if not has_full:
+                        if not has_full and funpay_available():
                             from app.routers.stats import sync_all_funpay_history_bg  # noqa: PLC0415
 
                             asyncio.create_task(sync_all_funpay_history_bg(acc.id))
@@ -805,7 +832,13 @@ async def chats_sync_loop() -> None:
                                 # их заменяет плагин AutoResponder (гибче: режимы, кулдауны, команды).
                                 # Правила в БД остаются, но больше не дублируют ответы.
                     # Фоновая предзагрузка топ-15 чатов в кэш, чтобы в приложении всё открывалось мгновенно
-                    to_preload = [ch["chat_id"] for ch in chats[:15] if ch["chat_id"] not in preloaded_chats][:2]
+                    from app.funpay_session import funpay_available  # noqa: PLC0415
+
+                    to_preload = (
+                        [ch["chat_id"] for ch in chats[:15] if ch["chat_id"] not in preloaded_chats][:1]
+                        if funpay_available()
+                        else []
+                    )
                     for pcid in to_preload:
                         try:
                             msgs = await asyncio.to_thread(
@@ -830,13 +863,16 @@ async def chats_sync_loop() -> None:
                 )
             else:
                 await emit_log("error", f"Ошибка синхронизации чатов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await _sleep_funpay_loop(6)
+        await _sleep_funpay_loop(10)
 
 
 async def lots_sync_loop() -> None:
     await asyncio.sleep(4)
     while True:
         try:
+            if _should_skip_funpay_cycle():
+                await _sleep_funpay_loop(60)
+                continue
             async with async_session_factory() as db:
                 accounts = (
                     await db.execute(
@@ -924,6 +960,9 @@ async def orders_sync_loop() -> None:
     await asyncio.sleep(5)
     while True:
         try:
+            if _should_skip_funpay_cycle():
+                await _sleep_funpay_loop(10)
+                continue
             async with async_session_factory() as db:
                 accounts = (
                     await db.execute(
@@ -945,9 +984,11 @@ async def orders_sync_loop() -> None:
 
                     is_initial_seed = acc.id not in seeded_accounts
                     if is_initial_seed:
+                        from app.funpay_session import funpay_available  # noqa: PLC0415
+
                         flag_key = f"finance_full_sync_done_{acc.id}"
                         has_full = (await db.execute(select(Setting).where(Setting.key == flag_key))).scalar_one_or_none()
-                        if not has_full:
+                        if not has_full and funpay_available():
                             from app.routers.stats import sync_all_funpay_history_bg  # noqa: PLC0415
 
                             asyncio.create_task(sync_all_funpay_history_bg(acc.id))
@@ -1098,7 +1139,7 @@ async def orders_sync_loop() -> None:
                 )
             else:
                 await emit_log("error", f"Ошибка синхронизации заказов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await _sleep_funpay_loop(8)
+        await _sleep_funpay_loop(10)
 
 
 @asynccontextmanager

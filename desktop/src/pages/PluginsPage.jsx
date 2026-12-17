@@ -158,25 +158,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
   // Плагины, у которых есть собственный экран настроек (только внутри вкладки аккаунта FunPay)
   if (workspaceMode === "funpay" && openedPlugin?.name === "AutoResponder") {
     const p = openedPlugin;
-    if (openedPlugin && openedPlugin.name === "AutoTicket") {
     return (
-      <AutoTicketView
-        plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoTicket"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
-      />
-    );
-  }
-
-  return (
       <AutoResponderView
         plugin={p}
         onBack={() => {
@@ -243,25 +225,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
       setOpenedPlugin(p);
     };
 
-    if (openedPlugin && openedPlugin.name === "AutoTicket") {
     return (
-      <AutoTicketView
-        plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoTicket"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
-      />
-    );
-  }
-
-  return (
       <div className="space-y-4">
         <button
           type="button"
@@ -403,25 +367,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
   }
 
   if (openedPlugin && (openedPlugin.name === "RentSteam" || openedPlugin.name === "steam_rental")) {
-    if (openedPlugin && openedPlugin.name === "AutoTicket") {
     return (
-      <AutoTicketView
-        plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoTicket"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
-      />
-    );
-  }
-
-  return (
       <RentSteamView
         plugin={openedPlugin}
         onBack={() => setOpenedPlugin(null)}
@@ -439,25 +385,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
   }
 
   if (openedPlugin && openedPlugin.name === "AutoRobux API") {
-    if (openedPlugin && openedPlugin.name === "AutoTicket") {
     return (
-      <AutoTicketView
-        plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoTicket"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
-      />
-    );
-  }
-
-  return (
       <AutoRobuxView
         plugin={openedPlugin}
         onBack={() => setOpenedPlugin(null)}
@@ -475,25 +403,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
   }
 
   if (openedPlugin && openedPlugin.name === "AutoResponder") {
-    if (openedPlugin && openedPlugin.name === "AutoTicket") {
     return (
-      <AutoTicketView
-        plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoTicket"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
-      />
-    );
-  }
-
-  return (
       <AutoResponderView
         plugin={openedPlugin}
         onBack={() => setOpenedPlugin(null)}
@@ -636,25 +546,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                 const active = Boolean(p.running || p.enabled || p.status === "running");
                 const isSelected = selected?.name === p.name;
                 const meta = getPluginMeta(p);
-                if (openedPlugin && openedPlugin.name === "AutoTicket") {
-    return (
-      <AutoTicketView
-        plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoTicket"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
-      />
-    );
-  }
-
-  return (
+                return (
                   <div
                     key={p.name}
                     onClick={() => setSelectedName(p.name)}

@@ -309,6 +309,16 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
     }
   }, [tab, accInfoModalId]);
 
+  const { lotsData, setLotsData } = usePulse();
+  const [loadingLots, setLoadingLots] = useState(false);
+
+  const cfg = draftCfg || state?.config || {};
+  const enabled = Boolean(state?.config?.enabled ?? cfg.enabled);
+  const groups = state?.groups || [];
+  const accounts = state?.accounts || [];
+  const rentals = state?.rentals || [];
+  const blacklist = Array.isArray(state?.blacklist) ? state.blacklist : [];
+
   useEffect(() => {
     if (tab !== "accounts" && !accInfoModalId) return;
     if (!state?.server_now || !accounts?.length) return;
@@ -321,16 +331,6 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
       load(true);
     }
   }, [nowSec, tab, accInfoModalId, state?.server_now, accounts]);
-
-  const { lotsData, setLotsData } = usePulse();
-  const [loadingLots, setLoadingLots] = useState(false);
-
-  const cfg = draftCfg || state?.config || {};
-  const enabled = Boolean(state?.config?.enabled ?? cfg.enabled);
-  const groups = state?.groups || [];
-  const accounts = state?.accounts || [];
-  const rentals = state?.rentals || [];
-  const blacklist = Array.isArray(state?.blacklist) ? state.blacklist : [];
   const availableLots = useMemo(() => {
     const sLots = state?.available_lots || [];
     if (sLots.length > 0) return sLots;

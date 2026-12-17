@@ -166,11 +166,14 @@ def _fetch_sells_page_sync(golden_key: str, user_agent: str, start_from: str | N
         account = get_fp_account(golden_key, user_agent)
         next_id, sells = account.get_sells(start_from=start_from)
     except Exception as exc:
+        from app.funpay_session import report_funpay_error  # noqa: PLC0415
+
         if "Unauthorized" in type(exc).__name__:
             invalidate_fp_account(golden_key, user_agent)
             account = get_fp_account(golden_key, user_agent, force_refresh=True)
             next_id, sells = account.get_sells(start_from=start_from)
         else:
+            report_funpay_error(exc, "finance _fetch_sells_page_sync")
             raise
     items: list[dict] = []
     for s in sells or []:
@@ -199,6 +202,7 @@ def _is_retryable_sync_error(exc: Exception) -> bool:
             "429",
             "too many requests",
             "rate limit",
+            "funpayunavailable",
             "max retries exceeded",
             "connection",
             "timeout",
@@ -257,7 +261,18 @@ async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bo
                     items: list[dict] = []
                     page_ok = False
                     last_exc: Exception | None = None
-                    for retry_idx, wait_s in enumerate((10.0, 25.0, 45.0, 0.0)):
+                    from app.funpay_session import (  # noqa: PLC0415
+                        funpay_available,
+                        funpay_cooldown_left,
+                        report_funpay_error,
+                    )
+
+                    if not funpay_available():
+                        cd = max(5, min(300, funpay_cooldown_left()))
+                        _SYNC_STATE["error"] = f"Общая пауза FunPay ({cd} сек.) перед продолжением истории..."
+                        await asyncio.sleep(cd)
+
+                    for retry_idx, wait_s in enumerate((15.0, 35.0, 60.0, 0.0)):
                         try:
                             next_id, items = await asyncio.to_thread(
                                 _fetch_sells_page_sync, acc.golden_key, acc.user_agent or "", start_from
@@ -267,10 +282,12 @@ async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bo
                             break
                         except Exception as exc:
                             last_exc = exc
+                            report_funpay_error(exc, "finance history sync")
                             if not _is_retryable_sync_error(exc) or retry_idx >= 3 or wait_s <= 0:
                                 raise
-                            _SYNC_STATE["error"] = f"Лимит/сбой FunPay при загрузке истории — пауза {int(wait_s)} сек..."
-                            await asyncio.sleep(wait_s)
+                            actual_wait = max(wait_s, float(funpay_cooldown_left()))
+                            _SYNC_STATE["error"] = f"Лимит/сбой FunPay при загрузке истории — пауза {int(round(actual_wait))} сек..."
+                            await asyncio.sleep(actual_wait)
 
                     if not page_ok and last_exc is not None:
                         raise last_exc
@@ -335,7 +352,7 @@ async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bo
                     start_from = next_id
                     await _upsert_setting(db, cursor_key, next_id)
                     await db.commit()
-                    await asyncio.sleep(1.6)
+                    await asyncio.sleep(2.0)
 
                 if reached_end:
                     await _upsert_setting(db, flag_key, datetime.now(timezone.utc).isoformat())
