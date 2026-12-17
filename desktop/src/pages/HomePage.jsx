@@ -64,6 +64,8 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
     };
   }, []);
 
+  const safeOrders = Array.isArray(orders) ? orders : [];
+
   useEffect(() => {
     const reqId = ++finReqRef.current;
     const period = daysRange <= 7 ? "week" : "month";
@@ -72,10 +74,11 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
         if (finReqRef.current === reqId) setFinanceData(res);
       })
       .catch(() => {});
-  }, [daysRange, orders.length]);
+  }, [daysRange, safeOrders.length]);
 
-  const unreadChats = chats.filter((c) => c.unread).length;
-  const waitingOrders = orders.filter((o) =>
+  const safeChats = Array.isArray(chats) ? chats : [];
+  const unreadChats = safeChats.filter((c) => c.unread).length;
+  const waitingOrders = safeOrders.filter((o) =>
     ["paid", "pending", "open"].includes(String(o.status || "").toLowerCase())
   );
 
@@ -106,7 +109,7 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
     }
 
     const liveMap = new Map();
-    for (const o of orders) {
+    for (const o of safeOrders) {
       const key = extractOrderDayKey(o);
       if (!key || !byKey.has(key)) continue;
       if (!liveMap.has(key)) liveMap.set(key, { created: 0, completed: 0, sum: 0 });
@@ -127,7 +130,7 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
       }
     }
     return arr;
-  }, [orders, daysRange, financeData]);
+  }, [safeOrders, daysRange, financeData]);
 
   const rangeTotals = useMemo(
     () =>

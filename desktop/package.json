@@ -1,7 +1,19 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.93",
+  "version": "1.0.94",
   "releases": [
+    {
+      "version": "1.0.94",
+      "channel": "Stable",
+      "date": "2026-12-17T17:00:00Z",
+      "title": "Desktop и Worker 1.0.94",
+      "heading": "Desktop: защита от синего экрана при старте и обновлении UI",
+      "changelog": [
+        "В desktop/main.js добавлена проверка полноты desktop/dist (index.html, assets/app.js и assets/app.css) до применения обновления и при запуске, с автоматическим откатом на встроенный интерфейс при повреждённом ui-dist",
+        "Скрипт Telegram WebApp в index.html переведён в async, чтобы недоступность telegram.org не блокировала загрузку интерфейса",
+        "Добавлен корневой RootErrorBoundary с диагностикой ошибки и кнопкой сброса кэша, а также безопасная проверка массивов в HomePage"
+      ]
+    },
     {
       "version": "1.0.93",
       "channel": "Stable",

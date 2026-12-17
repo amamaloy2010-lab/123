@@ -70,6 +70,18 @@ function getBundledVersion() {
   }
 }
 
+function isValidDistDir(dir) {
+  try {
+    const idx = path.join(dir, "index.html");
+    const js = path.join(dir, "assets", "app.js");
+    const css = path.join(dir, "assets", "app.css");
+    if (!fs.existsSync(idx) || !fs.existsSync(js) || !fs.existsSync(css)) return false;
+    return fs.statSync(idx).size > 100 && fs.statSync(js).size > 10000 && fs.statSync(css).size > 1000;
+  } catch {
+    return false;
+  }
+}
+
 function getActiveDistInfo() {
   const bundledVer = getBundledVersion();
   const bundledIndex = path.join(__dirname, "dist", "index.html");
@@ -77,16 +89,18 @@ function getActiveDistInfo() {
   const overrideIndex = path.join(overrideDir, "index.html");
   const verFile = path.join(overrideDir, "ui-version.json");
   try {
-    if (fs.existsSync(overrideIndex) && fs.existsSync(verFile)) {
+    if (isValidDistDir(overrideDir) && fs.existsSync(verFile)) {
       const ov = JSON.parse(fs.readFileSync(verFile, "utf8")).version || "0.0.0";
       if (compareSemver(ov, bundledVer) >= 0) {
-        return { indexPath: overrideIndex, version: ov };
+        return { indexPath: overrideIndex, version: ov, isOverride: true };
       }
+    } else if (fs.existsSync(overrideDir)) {
+      fs.rmSync(overrideDir, { recursive: true, force: true });
     }
   } catch {
     // fallback to bundled
   }
-  return { indexPath: bundledIndex, version: bundledVer };
+  return { indexPath: bundledIndex, version: bundledVer, isOverride: false };
 }
 
 function downloadFile(url, dest, redirects = 5) {
@@ -317,7 +331,18 @@ function createWindow() {
     }
   });
 
-  const { indexPath } = getActiveDistInfo();
+  const { indexPath, isOverride } = getActiveDistInfo();
+  const bundledIndex = path.join(__dirname, "dist", "index.html");
+  if (isOverride) {
+    mainWindow.webContents.once("did-fail-load", () => {
+      try {
+        fs.rmSync(path.join(app.getPath("userData"), "ui-dist"), { recursive: true, force: true });
+      } catch {}
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.loadFile(bundledIndex);
+      }
+    });
+  }
   if (isDev) {
     const probe = http.get("http://localhost:5173", { timeout: 600 }, () => {
       mainWindow.loadURL("http://localhost:5173");
@@ -356,8 +381,8 @@ app.whenReady().then(() => {
       await runTarExtract(tgzPath, tmpBase);
       const srcDist = path.join(tmpBase, "123-main", "desktop", "dist");
       const srcPkg = path.join(tmpBase, "123-main", "desktop", "package.json");
-      if (!fs.existsSync(path.join(srcDist, "index.html"))) {
-        return { ok: false, error: "В архиве GitHub нет desktop/dist" };
+      if (!isValidDistDir(srcDist)) {
+        return { ok: false, error: "В архиве GitHub неполный desktop/dist (проверьте наличие index.html, assets/app.js и assets/app.css)" };
       }
       const nextVer = fs.existsSync(srcPkg)
         ? JSON.parse(fs.readFileSync(srcPkg, "utf8")).version || getBundledVersion()
