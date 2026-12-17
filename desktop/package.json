@@ -1,7 +1,17 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.0.94",
+  "version": "1.0.95",
   "releases": [
+    {
+      "version": "1.0.95",
+      "channel": "Stable",
+      "date": "2026-12-17T17:15:00Z",
+      "title": "Desktop и Worker 1.0.95",
+      "heading": "Desktop: гарантированный сброс устаревшего ui-dist новым .exe",
+      "changelog": [
+        "При запуске нового FunPay Target.exe кэш ui-dist автоматически сбрасывается, если встроенная версия равна или новее кэшированной — никаких ручных команд для восстановления экрана не требуется"
+      ]
+    },
     {
       "version": "1.0.94",
       "channel": "Stable",

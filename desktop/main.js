@@ -91,9 +91,10 @@ function getActiveDistInfo() {
   try {
     if (isValidDistDir(overrideDir) && fs.existsSync(verFile)) {
       const ov = JSON.parse(fs.readFileSync(verFile, "utf8")).version || "0.0.0";
-      if (compareSemver(ov, bundledVer) >= 0) {
+      if (compareSemver(ov, bundledVer) > 0) {
         return { indexPath: overrideIndex, version: ov, isOverride: true };
       }
+      fs.rmSync(overrideDir, { recursive: true, force: true });
     } else if (fs.existsSync(overrideDir)) {
       fs.rmSync(overrideDir, { recursive: true, force: true });
     }
