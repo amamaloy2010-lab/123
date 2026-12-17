@@ -58,13 +58,14 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.1.0"
+WORKER_VERSION = "1.1.1"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 30
 
 _FUNPAY_BACKOFF_UNTIL = 0.0
 _FUNPAY_BACKOFF_STREAK = 0
+_SEEN_PROXY_EPOCH = 0
 
 
 def _is_funpay_throttle_or_conn_error(exc: Exception) -> tuple[bool, bool]:
@@ -116,15 +117,28 @@ def _clear_funpay_backoff() -> None:
     reset_funpay_breaker()
 
 
+def _sync_backoff_with_proxy_epoch() -> None:
+    global _FUNPAY_BACKOFF_UNTIL, _FUNPAY_BACKOFF_STREAK, _SEEN_PROXY_EPOCH
+    from app.funpay_session import get_proxy_epoch  # noqa: PLC0415
+
+    ep = get_proxy_epoch()
+    if ep != _SEEN_PROXY_EPOCH:
+        _SEEN_PROXY_EPOCH = ep
+        _FUNPAY_BACKOFF_UNTIL = 0.0
+        _FUNPAY_BACKOFF_STREAK = 0
+
+
 def _should_skip_funpay_cycle() -> bool:
     from app.funpay_session import funpay_available  # noqa: PLC0415
 
+    _sync_backoff_with_proxy_epoch()
     return (not funpay_available()) or (time.monotonic() < _FUNPAY_BACKOFF_UNTIL)
 
 
 async def _sleep_funpay_loop(base_sec: float) -> None:
     from app.funpay_session import funpay_cooldown_left  # noqa: PLC0415
 
+    _sync_backoff_with_proxy_epoch()
     now_mono = time.monotonic()
     rem = max(float(funpay_cooldown_left()), max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono))
     await asyncio.sleep(max(float(base_sec), rem))
@@ -1183,13 +1197,19 @@ async def lifespan(fastapi_app: FastAPI):
         async with async_session_factory() as db:
             row = await db.get(Setting, "funpay_proxy")
             saved_proxy = ""
+            saved_enabled = None
             if row is not None and row.value:
                 try:
-                    saved_proxy = str((json.loads(row.value) or {}).get("url") or "")
+                    pdata = json.loads(row.value) or {}
+                    saved_proxy = str(pdata.get("url") or "")
+                    saved_enabled = pdata.get("enabled")
                 except Exception:
                     saved_proxy = ""
-        if saved_proxy:
-            set_runtime_funpay_proxy(saved_proxy)
+        if saved_enabled is False:
+            set_runtime_funpay_proxy("", enabled=False)
+            logger.info("Прокси FunPay отключён по настройкам приложения")
+        elif saved_proxy:
+            set_runtime_funpay_proxy(saved_proxy, enabled=True)
             logger.info("Прокси FunPay загружен из настроек приложения")
     except Exception as exc:
         logger.debug("Прокси FunPay из настроек не загружен: %s", exc)

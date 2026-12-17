@@ -360,6 +360,20 @@ export async function disableFunpayProxy() {
   return data;
 }
 
+export async function toggleFunpayProxy(enabled, address = "") {
+  const { data } = await createClient().post(
+    "/api/funpay-proxy/toggle",
+    { enabled: Boolean(enabled), address },
+    { timeout: 45000 }
+  );
+  return data;
+}
+
+export async function clearFunpayProxy() {
+  const { data } = await createClient().delete("/api/funpay-proxy");
+  return data;
+}
+
 // VPS Transfer
 export async function exportVpsBackup(sections, password) {
   const { data } = await createClient().post("/api/transfer/export", { sections, password });

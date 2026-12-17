@@ -26,6 +26,8 @@ _BREAKER_MAX_COOLDOWN = 300.0     # максимум 5 минут
 
 # Прокси из настроек приложения (БД). Приоритет выше FUNPAY_PROXY из .env.
 _RUNTIME_PROXY = ""
+_RUNTIME_PROXY_DISABLED = False
+_PROXY_EPOCH = 0
 
 
 class FunPayUnavailable(RuntimeError):
@@ -150,17 +152,29 @@ def normalize_proxy_url(raw: str) -> str:
     return f"http://{s}"
 
 
-def set_runtime_funpay_proxy(url: str) -> None:
-    """Устанавливает прокси из настроек приложения (БД), без перезапуска воркера.
-
-    Вызывается из API при сохранении настроек прокси в UI.
-    Пустая строка — прокси отключён (используется FUNPAY_PROXY из .env, если задан).
-    """
-    global _RUNTIME_PROXY
+def set_runtime_funpay_proxy(url: str, *, enabled: bool | None = None) -> None:
+    """Устанавливает или отключает прокси из настроек приложения (БД) без перезапуска воркера."""
+    global _RUNTIME_PROXY, _RUNTIME_PROXY_DISABLED, _PROXY_EPOCH
+    clean = (url or "").strip()
+    is_enabled = bool(clean) if enabled is None else bool(enabled)
     with _BREAKER_LOCK:
-        _RUNTIME_PROXY = (url or "").strip()
+        _RUNTIME_PROXY = clean if is_enabled else ""
+        _RUNTIME_PROXY_DISABLED = not is_enabled
+        _PROXY_EPOCH += 1
+    with _LOCK:
+        _SESSIONS.clear()
+        _HTTP_SESSIONS.clear()
     _reset_breaker()
-    print(f"[FunPay] прокси из настроек приложения: {_RUNTIME_PROXY or 'не задан'}")
+    state_label = _RUNTIME_PROXY or ("отключён пользователем" if _RUNTIME_PROXY_DISABLED else "не задан")
+    print(f"[FunPay] прокси из настроек приложения: {state_label}")
+
+
+def get_proxy_epoch() -> int:
+    return _PROXY_EPOCH
+
+
+def is_runtime_proxy_disabled() -> bool:
+    return _RUNTIME_PROXY_DISABLED
 
 
 def get_runtime_funpay_proxy() -> str:
@@ -171,11 +185,11 @@ def get_runtime_funpay_proxy() -> str:
 def get_funpay_proxies() -> dict[str, str] | None:
     """Прокси для запросов к FunPay.
 
-    Приоритет: настройка из UI (БД) -> FUNPAY_PROXY из .env.
-    Возвращает None, если прокси не задан (прямое подключение).
-    Схему https:// приводим к http:// — для CONNECT-туннеля это корректно
-    и поддерживается всеми провайдерами.
+    Приоритет: явное отключение в UI -> прокси из UI (БД) -> FUNPAY_PROXY из .env.
+    Возвращает None при прямом подключении.
     """
+    if _RUNTIME_PROXY_DISABLED:
+        return None
     raw = _RUNTIME_PROXY.strip()
     if not raw:
         try:

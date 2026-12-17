@@ -168,6 +168,11 @@ class FunpayProxyRequest(BaseModel):
     address: str = ""  # пустая строка = отключить прокси
 
 
+class FunpayProxyToggleRequest(BaseModel):
+    enabled: bool
+    address: str = ""
+
+
 async def _probe_funpay_proxy(url: str) -> dict:
     """Проверяет прокси: доступность FunPay, внешний IP и страну."""
     from app.funpay_session import normalize_proxy_url  # noqa: PLC0415
@@ -238,6 +243,17 @@ async def _probe_funpay_proxy(url: str) -> dict:
     return result
 
 
+def _has_env_funpay_proxy() -> bool:
+    try:
+        from app.config import settings  # noqa: PLC0415
+
+        if str(getattr(settings, "funpay_proxy", "") or "").strip():
+            return True
+    except Exception:
+        pass
+    return bool(os.environ.get("FUNPAY_PROXY", "").strip())
+
+
 @router.get("/funpay-proxy")
 async def get_funpay_proxy(db: AsyncSession = Depends(get_db)) -> dict:
     """Текущая настройка прокси для FunPay + информация о статусе."""
@@ -248,19 +264,25 @@ async def get_funpay_proxy(db: AsyncSession = Depends(get_db)) -> dict:
     )
 
     saved = await _get_setting_json(db, FUNPAY_PROXY_KEY, {})
-    address = str((saved or {}).get("address") or "")
+    if not isinstance(saved, dict):
+        saved = {}
+    address = str(saved.get("address") or "")
+    saved_enabled = saved.get("enabled")
     active = get_funpay_proxies()
-    # Прокси может быть задан и в .env (FUNPAY_PROXY) — тогда в БД адреса нет,
-    # но прокси фактически работает. Считаем его настроенным в этом случае.
-    env_proxy_active = bool(active)
+    has_env = _has_env_funpay_proxy()
+    if saved_enabled is False:
+        enabled = False
+    else:
+        enabled = bool(active) or (bool(address) and saved_enabled is not False)
     return {
         "address": address,
-        "enabled": bool(address) or env_proxy_active,
-        "source": "settings" if address else ("env" if env_proxy_active else "none"),
+        "enabled": enabled,
+        "has_saved": bool(address) or has_env,
+        "source": "settings" if address else ("env" if (active or has_env) else "none"),
         "active_url": (active or {}).get("https", "") if active else "",
         "funpay_available": funpay_available(),
         "retry_in_sec": funpay_cooldown_left(),
-        "last_check": (saved or {}).get("last_check") or {},
+        "last_check": saved.get("last_check") or {},
     }
 
 
@@ -277,9 +299,9 @@ async def update_funpay_proxy(
     address = (body.address or "").strip()
 
     if not address:
-        # Отключение
+        # Полная очистка / отключение
         await _set_setting_json(db, FUNPAY_PROXY_KEY, {})
-        set_runtime_funpay_proxy("")
+        set_runtime_funpay_proxy("", enabled=False)
         return {"ok": True, "enabled": False, "address": "", "check": {}}
 
     check = await _probe_funpay_proxy(address)
@@ -294,10 +316,10 @@ async def update_funpay_proxy(
 
     url = normalize_proxy_url(address)
     await _set_setting_json(
-        db, FUNPAY_PROXY_KEY, {"address": address, "url": url, "last_check": check}
+        db, FUNPAY_PROXY_KEY, {"address": address, "url": url, "enabled": True, "last_check": check}
     )
-    set_runtime_funpay_proxy(url)
-    return {"ok": True, "enabled": True, "address": address, "check": check}
+    set_runtime_funpay_proxy(url, enabled=True)
+    return {"ok": True, "enabled": True, "address": address, "active_url": url, "check": check}
 
 
 @router.post("/funpay-proxy/test")
@@ -308,12 +330,76 @@ async def test_funpay_proxy(body: FunpayProxyRequest) -> dict:
 
 @router.post("/funpay-proxy/disable")
 async def disable_funpay_proxy(db: AsyncSession = Depends(get_db)) -> dict:
-    """Отключить прокси и вернуться к прямому подключению."""
+    """Выключить прокси без удаления сохранённого адреса (можно снова включить в 1 клик)."""
+    from app.funpay_session import set_runtime_funpay_proxy  # noqa: PLC0415
+
+    saved = await _get_setting_json(db, FUNPAY_PROXY_KEY, {})
+    if not isinstance(saved, dict):
+        saved = {}
+    addr = str(saved.get("address") or "")
+    await _set_setting_json(
+        db,
+        FUNPAY_PROXY_KEY,
+        {
+            "address": addr,
+            "url": str(saved.get("url") or ""),
+            "enabled": False,
+            "last_check": saved.get("last_check") or {},
+        },
+    )
+    set_runtime_funpay_proxy("", enabled=False)
+    return {"ok": True, "enabled": False, "address": addr}
+
+
+@router.post("/funpay-proxy/toggle")
+async def toggle_funpay_proxy(
+    body: FunpayProxyToggleRequest, db: AsyncSession = Depends(get_db)
+) -> dict:
+    """Включить или выключить прокси для FunPay без удаления сохранённого адреса."""
+    from app.funpay_session import (  # noqa: PLC0415
+        normalize_proxy_url,
+        set_runtime_funpay_proxy,
+    )
+
+    if not body.enabled:
+        return await disable_funpay_proxy(db)
+
+    saved = await _get_setting_json(db, FUNPAY_PROXY_KEY, {})
+    if not isinstance(saved, dict):
+        saved = {}
+    addr = (body.address or "").strip() or str(saved.get("address") or "").strip()
+    if not addr:
+        if _has_env_funpay_proxy():
+            await _set_setting_json(db, FUNPAY_PROXY_KEY, {"enabled": True})
+            set_runtime_funpay_proxy("", enabled=True)
+            return {"ok": True, "enabled": True, "address": "", "source": "env", "check": {}}
+        raise HTTPException(status_code=400, detail="Сначала введите адрес прокси")
+
+    check = await _probe_funpay_proxy(addr)
+    if not check["ok"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Прокси не работает: {check['error'] or 'FunPay недоступен через него'}. "
+                "Проверьте адрес, логин и пароль."
+            ),
+        )
+    url = normalize_proxy_url(addr)
+    await _set_setting_json(
+        db, FUNPAY_PROXY_KEY, {"address": addr, "url": url, "enabled": True, "last_check": check}
+    )
+    set_runtime_funpay_proxy(url, enabled=True)
+    return {"ok": True, "enabled": True, "address": addr, "active_url": url, "check": check}
+
+
+@router.delete("/funpay-proxy")
+async def clear_funpay_proxy(db: AsyncSession = Depends(get_db)) -> dict:
+    """Полностью удалить сохранённый прокси для FunPay."""
     from app.funpay_session import set_runtime_funpay_proxy  # noqa: PLC0415
 
     await _set_setting_json(db, FUNPAY_PROXY_KEY, {})
-    set_runtime_funpay_proxy("")
-    return {"ok": True, "enabled": False}
+    set_runtime_funpay_proxy("", enabled=False)
+    return {"ok": True, "enabled": False, "address": ""}
 
 
 # =============================================================================

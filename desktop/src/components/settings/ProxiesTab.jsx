@@ -1,9 +1,20 @@
-import { useEffect, useState } from "react";
-import { addProxy, checkAllProxies, deleteProxy, getProxies, importProxies } from "../../api/workerApi";
+import { useCallback, useEffect, useState } from "react";
+import {
+  addProxy,
+  checkAllProxies,
+  deleteProxy,
+  getFunpayProxy,
+  getProxies,
+  importProxies,
+  toggleFunpayProxy,
+} from "../../api/workerApi";
 import FunpayProxyCard from "./FunpayProxyCard";
 
 export default function ProxiesTab() {
   const [items, setItems] = useState([]);
+  const [activeProxy, setActiveProxy] = useState(null);
+  const [cardRefreshKey, setCardRefreshKey] = useState(0);
+  const [switchingId, setSwitchingId] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all"); // all | ok | error | unchecked
   const [protoFilter, setProtoFilter] = useState("ALL");
@@ -13,10 +24,16 @@ export default function ProxiesTab() {
   const [bulkText, setBulkText] = useState("");
   const [checking, setChecking] = useState(false);
   const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+
+  const loadActive = useCallback(() => {
+    getFunpayProxy().then(setActiveProxy).catch(() => {});
+  }, []);
 
   useEffect(() => {
     getProxies().then(setItems).catch(() => {});
-  }, []);
+    loadActive();
+  }, [loadActive]);
 
   const okCount = items.filter((i) => i.status === "ok").length;
   const errCount = items.filter((i) => i.status === "error").length;
@@ -106,7 +123,14 @@ export default function ProxiesTab() {
           </div>
         </div>
 
-        <FunpayProxyCard embedded />
+        <FunpayProxyCard
+          embedded
+          refreshKey={cardRefreshKey}
+          onChanged={(next) => {
+            if (next) setActiveProxy(next);
+            else loadActive();
+          }}
+        />
       </div>
 
       {/* 5 KPI Cards */}
@@ -205,15 +229,16 @@ export default function ProxiesTab() {
       </div>
 
       {msg && <div className="text-xs text-[#22C55E]">{msg}</div>}
+      {err && <div className="text-xs text-rose-400">{err}</div>}
 
       {/* Table / Empty state */}
       <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl overflow-hidden">
         <div className="grid grid-cols-12 px-4 py-2.5 border-b border-[#1F1F24] text-[11px] text-zinc-500">
-          <div className="col-span-5">Адрес</div>
+          <div className="col-span-4">Адрес</div>
           <div className="col-span-2">Протокол</div>
           <div className="col-span-2">Отклик</div>
           <div className="col-span-2">Состояние</div>
-          <div className="col-span-1 text-right"></div>
+          <div className="col-span-2 text-right">Управление</div>
         </div>
 
         {filtered.length === 0 ? (
@@ -232,30 +257,72 @@ export default function ProxiesTab() {
           </div>
         ) : (
           <div className="divide-y divide-[#1A1A20]">
-            {filtered.map((p) => (
-              <div key={p.id} className="grid grid-cols-12 items-center px-4 py-3 text-xs">
-                <div className="col-span-5 font-mono text-zinc-200 truncate pr-2">{p.address}</div>
-                <div className="col-span-2 text-zinc-400">{p.protocol}</div>
-                <div className="col-span-2 text-zinc-300">{p.latency_ms !== null ? `${p.latency_ms} мс` : "—"}</div>
-                <div className="col-span-2">
-                  {p.status === "ok" && <span className="text-[#22C55E]">● Работает</span>}
-                  {p.status === "error" && <span className="text-rose-400">● Ошибка</span>}
-                  {p.status === "unchecked" && <span className="text-amber-400">● Не проверен</span>}
+            {filtered.map((p) => {
+              const isThisActive = Boolean(
+                activeProxy?.enabled &&
+                  (activeProxy.address === p.address || (activeProxy.active_url && activeProxy.active_url === p.url))
+              );
+              const isBusy = switchingId === p.id;
+              return (
+                <div key={p.id} className="grid grid-cols-12 items-center px-4 py-3 text-xs gap-2">
+                  <div className="col-span-4 font-mono text-zinc-200 truncate pr-2" title={p.address}>
+                    {p.address}
+                  </div>
+                  <div className="col-span-2 text-zinc-400">{p.protocol}</div>
+                  <div className="col-span-2 text-zinc-300">{p.latency_ms !== null ? `${p.latency_ms} мс` : "—"}</div>
+                  <div className="col-span-2">
+                    {isThisActive ? (
+                      <span className="text-[#22C55E] font-medium">● Активен</span>
+                    ) : (
+                      <>
+                        {p.status === "ok" && <span className="text-[#22C55E]">● Работает</span>}
+                        {p.status === "error" && <span className="text-rose-400">● Ошибка</span>}
+                        {p.status === "unchecked" && <span className="text-amber-400">● Не проверен</span>}
+                      </>
+                    )}
+                  </div>
+                  <div className="col-span-2 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(switchingId)}
+                      onClick={async () => {
+                        setErr("");
+                        setMsg("");
+                        setSwitchingId(p.id);
+                        try {
+                          const res = await toggleFunpayProxy(!isThisActive, p.address);
+                          setActiveProxy(res);
+                          setCardRefreshKey((k) => k + 1);
+                          setMsg(isThisActive ? "Прокси выключен" : `Прокси ${p.address} включён`);
+                          setTimeout(() => setMsg(""), 2500);
+                        } catch (e) {
+                          setErr(e?.response?.data?.detail || e.message || "Не удалось переключить прокси");
+                        } finally {
+                          setSwitchingId("");
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition disabled:opacity-45 ${
+                        isThisActive
+                          ? "bg-amber-500/10 border-amber-500/40 text-amber-300 hover:bg-amber-500/20"
+                          : "bg-[#22C55E]/10 border-[#22C55E]/35 text-[#22C55E] hover:bg-[#22C55E]/20"
+                      }`}
+                    >
+                      {isBusy ? "..." : isThisActive ? "Выкл" : "Вкл"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteProxy(p.id);
+                        setItems((prev) => prev.filter((x) => x.id !== p.id));
+                      }}
+                      className="text-rose-400 hover:underline text-[11px]"
+                    >
+                      Удалить
+                    </button>
+                  </div>
                 </div>
-                <div className="col-span-1 text-right">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await deleteProxy(p.id);
-                      setItems((prev) => prev.filter((x) => x.id !== p.id));
-                    }}
-                    className="text-rose-400 hover:underline text-[11px]"
-                  >
-                    Удалить
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

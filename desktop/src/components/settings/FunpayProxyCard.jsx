@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
+  clearFunpayProxy,
   disableFunpayProxy,
   getFunpayProxy,
   saveFunpayProxy,
   testFunpayProxy,
+  toggleFunpayProxy,
 } from "../../api/workerApi";
 
-export default function FunpayProxyCard({ embedded = false }) {
+export default function FunpayProxyCard({ embedded = false, refreshKey = 0, onChanged }) {
   const [info, setInfo] = useState(null);
   const [address, setAddress] = useState("");
   const [check, setCheck] = useState(null);
@@ -14,22 +16,25 @@ export default function FunpayProxyCard({ embedded = false }) {
   const [error, setError] = useState("");
   const [showHelp, setShowHelp] = useState(false);
 
-  const load = async () => {
+  const load = useCallback(async () => {
     try {
       const data = await getFunpayProxy();
       setInfo(data);
       setAddress(data.address || "");
       if (data.last_check && Object.keys(data.last_check).length) {
         setCheck(data.last_check);
+      } else {
+        setCheck(null);
       }
+      return data;
     } catch {
-      /* ignore */
+      return null;
     }
-  };
+  }, []);
 
   useEffect(() => {
     load();
-  }, []);
+  }, [load, refreshKey]);
 
   const handleTest = async () => {
     setError("");
@@ -52,7 +57,8 @@ export default function FunpayProxyCard({ embedded = false }) {
     try {
       const res = await saveFunpayProxy(address.trim());
       setCheck(res.check || null);
-      await load();
+      const next = await load();
+      onChanged?.(next || res);
     } catch (e) {
       setError(e?.response?.data?.detail || e.message || "Не удалось сохранить");
     } finally {
@@ -60,20 +66,46 @@ export default function FunpayProxyCard({ embedded = false }) {
     }
   };
 
-  const handleDisable = async () => {
+  const handleToggle = async (nextEnabled) => {
     setError("");
-    setBusy("off");
+    const addrTrim = address.trim();
+    if (nextEnabled && !addrTrim && info?.source !== "env") {
+      setError("Сначала введите адрес прокси ниже");
+      return;
+    }
+    setBusy(nextEnabled ? "on" : "off");
     try {
-      await disableFunpayProxy();
+      const res = nextEnabled
+        ? await toggleFunpayProxy(true, addrTrim)
+        : await disableFunpayProxy();
+      if (res?.check) setCheck(res.check);
+      const next = await load();
+      onChanged?.(next || res);
+    } catch (e) {
+      setError(e?.response?.data?.detail || e.message || "Не удалось переключить прокси");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleClear = async () => {
+    setError("");
+    setBusy("clear");
+    try {
+      await clearFunpayProxy();
       setAddress("");
       setCheck(null);
-      await load();
+      const next = await load();
+      onChanged?.(next || { enabled: false, address: "" });
+    } catch (e) {
+      setError(e?.response?.data?.detail || e.message || "Не удалось очистить прокси");
     } finally {
       setBusy("");
     }
   };
 
   const enabled = Boolean(info?.enabled);
+  const canToggleOn = Boolean(address.trim() || info?.has_saved || info?.source === "env");
 
   return (
     <div
@@ -110,13 +142,38 @@ export default function FunpayProxyCard({ embedded = false }) {
             отзывы. Выдача Robux (RBXCRATE) работает напрямую и не затрагивается.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowHelp((v) => !v)}
-          className="text-[11px] text-zinc-400 hover:text-[#22C55E]"
-        >
-          {showHelp ? "Скрыть справку" : "Какой прокси нужен? →"}
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={enabled}
+            disabled={busy !== "" || (!enabled && !canToggleOn)}
+            title={
+              enabled
+                ? "Выключить прокси (сохранённый адрес останется)"
+                : canToggleOn
+                ? "Включить прокси"
+                : "Сначала введите адрес прокси"
+            }
+            onClick={() => handleToggle(!enabled)}
+            className={`w-10 h-5 rounded-full transition-colors duration-300 relative shrink-0 ${
+              enabled ? "bg-[#22C55E]" : "bg-zinc-700"
+            } ${busy !== "" || (!enabled && !canToggleOn) ? "opacity-40 cursor-not-allowed" : "cursor-pointer"}`}
+          >
+            <span
+              className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all duration-300 ${
+                enabled ? "left-5" : "left-0.5"
+              }`}
+            />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowHelp((v) => !v)}
+            className="text-[11px] text-zinc-400 hover:text-[#22C55E]"
+          >
+            {showHelp ? "Скрыть справку" : "Какой прокси нужен? →"}
+          </button>
+        </div>
       </div>
 
       {showHelp && (
@@ -173,16 +230,36 @@ export default function FunpayProxyCard({ embedded = false }) {
             onClick={handleSave}
             className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 disabled:opacity-50"
           >
-            {busy === "save" ? "Сохранение..." : "Сохранить"}
+            {busy === "save" ? "Сохранение..." : enabled ? "Сохранить" : "Сохранить и вкл"}
           </button>
-          {enabled && (
+          {enabled ? (
             <button
               type="button"
               disabled={busy !== ""}
-              onClick={handleDisable}
-              className="px-3.5 py-2 rounded-xl bg-[#18181D] border border-rose-500/40 text-xs text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+              onClick={() => handleToggle(false)}
+              className="px-3.5 py-2 rounded-xl bg-[#18181D] border border-amber-500/40 text-xs text-amber-300 hover:bg-amber-500/10 disabled:opacity-50"
             >
-              Отключить
+              {busy === "off" ? "Выключение..." : "Выключить"}
+            </button>
+          ) : canToggleOn ? (
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={() => handleToggle(true)}
+              className="px-3.5 py-2 rounded-xl bg-[#18181D] border border-[#22C55E]/40 text-xs text-[#22C55E] hover:bg-[#22C55E]/10 disabled:opacity-50"
+            >
+              {busy === "on" ? "Включение..." : "Включить"}
+            </button>
+          ) : null}
+          {Boolean(info?.address || address.trim()) && (
+            <button
+              type="button"
+              disabled={busy !== ""}
+              onClick={handleClear}
+              title="Удалить сохранённый прокси"
+              className="px-3 py-2 rounded-xl bg-[#18181D] border border-rose-500/30 text-xs text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+            >
+              {busy === "clear" ? "..." : "Удалить"}
             </button>
           )}
         </div>
