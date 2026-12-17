@@ -220,6 +220,9 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
   // Аккаунты + массовый импорт
   const [accFilterGroup, setAccFilterGroup] = useState("all");
   const [accFilterStatus, setAccFilterStatus] = useState("all");
+  const [accSearch, setAccSearch] = useState("");
+  const [accInfoModalId, setAccInfoModalId] = useState("");
+  const guardRefreshAtRef = useRef(0);
   const [accModal, setAccModal] = useState(null);
   const [bulkModal, setBulkModal] = useState(null); // {group_id, lines_text, mafiles: [{name,raw,password,login}]}
   const [showPwdMap, setShowPwdMap] = useState({});
@@ -299,6 +302,25 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
     const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000 + serverOffsetRef.current)), 1000);
     return () => clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    if (tab === "accounts" || accInfoModalId) {
+      load(true);
+    }
+  }, [tab, accInfoModalId]);
+
+  useEffect(() => {
+    if (tab !== "accounts" && !accInfoModalId) return;
+    if (!state?.server_now || !accounts?.length) return;
+    const elapsed = Math.max(0, nowSec - Math.floor(state.server_now));
+    const hasExpiredCode = accounts.some(
+      (a) => a.guard_code && Number(a.guard_ttl || 0) > 0 && Number(a.guard_ttl || 0) - elapsed <= 0
+    );
+    if (hasExpiredCode && Date.now() - guardRefreshAtRef.current > 2500) {
+      guardRefreshAtRef.current = Date.now();
+      load(true);
+    }
+  }, [nowSec, tab, accInfoModalId, state?.server_now, accounts]);
 
   const { lotsData, setLotsData } = usePulse();
   const [loadingLots, setLoadingLots] = useState(false);
@@ -551,12 +573,26 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
     return filteredQueueRentals[0] || null;
   }, [selectedRentalId, filteredQueueRentals, queueRentals]);
   const filteredAccounts = useMemo(() => {
+    const q = accSearch.trim().toLowerCase();
     return accounts.filter((a) => {
       if (accFilterGroup !== "all" && a.group_id !== accFilterGroup) return false;
       if (accFilterStatus !== "all" && a.status !== accFilterStatus) return false;
+      if (q) {
+        const gName = groups.find((g) => g.id === a.group_id)?.name || "";
+        const hay = `${a.login || ""} ${a.label || ""} ${a.steam_id || ""} ${a.active_buyer || ""} ${a.last_buyer || ""} ${gName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [accounts, accFilterGroup, accFilterStatus]);
+  }, [accounts, accFilterGroup, accFilterStatus, accSearch, groups]);
+
+  const getLiveGuard = (acc) => {
+    if (!acc?.guard_code) return { code: "", ttl: 0, pct: 0 };
+    const snap = Math.floor(state?.server_now || nowSec);
+    const elapsed = Math.max(0, nowSec - snap);
+    const ttl = Math.max(0, Number(acc.guard_ttl || 0) - elapsed);
+    return { code: acc.guard_code, ttl, pct: Math.round((ttl / 30) * 100) };
+  };
 
   const groupMap = useMemo(() => Object.fromEntries(groups.map((g) => [g.id, g])), [groups]);
   const lotInfoMap = useMemo(
@@ -1783,6 +1819,15 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
+                disabled={busy}
+                onClick={() => load(true)}
+                className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-200 hover:border-[#22C55E]/50 transition"
+                title="Обновить актуальные пароли, статусы и коды Steam Guard"
+              >
+                🔄 Обновить
+              </button>
+              <button
+                type="button"
                 onClick={() => setBulkModal({ group_id: groups[0]?.id || "", lines_text: "", mafiles: [] })}
                 className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50 transition"
               >
@@ -1814,6 +1859,13 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
           </div>
 
           <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={accSearch}
+              onChange={(e) => setAccSearch(e.target.value)}
+              placeholder="🔍 Поиск (логин, SteamID, покупатель)..."
+              className="flex-1 min-w-[200px] bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-[#22C55E]/60"
+            />
             <select
               value={accFilterGroup}
               onChange={(e) => setAccFilterGroup(e.target.value)}
@@ -1864,8 +1916,18 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     : acc.status === "check_needed"
                     ? "Нужна проверка"
                     : "Отключён";
-                const ttl = Number(acc.guard_ttl || 0);
-                const ttlPct = Math.round((ttl / 30) * 100);
+                const liveGuard = getLiveGuard(acc);
+                const ttl = liveGuard.ttl;
+                const ttlPct = liveGuard.pct;
+                const activeLeftSec =
+                  acc.status === "rented" && Number(acc.active_expires_at || 0) > 0
+                    ? Math.max(0, Number(acc.active_expires_at) - nowSec)
+                    : 0;
+                const mafileBadge = acc.has_mafile_secrets
+                  ? "shared + identity (автосмена OK)"
+                  : acc.shared_secret
+                  ? "только shared_secret"
+                  : "нет секретов .maFile";
                 return (
                   <div key={acc.id} className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
@@ -1946,24 +2008,72 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-[#09090B] border border-[#1A1A20] rounded-lg px-2.5 py-1.5">
-                      <div className="text-zinc-400">
-                        Пароль: <code className="text-zinc-200">{pwdShown ? acc.password : "••••••••••"}</code>
+                      <div className="text-zinc-400 truncate">
+                        Пароль: <code className="text-zinc-200 select-all">{pwdShown ? acc.password : "••••••••••"}</code>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 shrink-0">
                         <button type="button" onClick={() => setShowPwdMap((m) => ({ ...m, [acc.id]: !m[acc.id] }))} className="text-zinc-400 hover:text-white">
                           {pwdShown ? "Скрыть" : "Показать"}
                         </button>
                         <button
                           type="button"
                           onClick={() => {
+                            navigator.clipboard?.writeText(String(acc.password || ""));
+                            setNotice(`Пароль от ${acc.login} скопирован`);
+                          }}
+                          className="text-zinc-300 hover:text-white"
+                        >
+                          Коп. пароль
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
                             navigator.clipboard?.writeText(`${acc.login}:${acc.password}`);
-                            setNotice(`Скопировано: ${acc.login}`);
+                            setNotice(`Скопировано: ${acc.login}:${acc.password ? "•••" : ""}`);
                           }}
                           className="text-cyan-300 hover:underline"
                         >
-                          Копировать
+                          Логин:Пароль
                         </button>
                       </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-zinc-400 bg-[#09090B]/70 border border-[#18181F] rounded-lg px-2.5 py-1.5">
+                      <div className="truncate">
+                        Смена пароля:{" "}
+                        <span className="text-zinc-200">
+                          {acc.last_password_change_at ? formatTs(acc.last_password_change_at) : "ещё не менялся"}
+                        </span>
+                      </div>
+                      <div className="truncate">
+                        .maFile:{" "}
+                        <span className={acc.has_mafile_secrets ? "text-[#22C55E]" : "text-amber-300"}>
+                          {mafileBadge}
+                        </span>
+                      </div>
+                      {acc.steam_id && (
+                        <div className="truncate">
+                          SteamID:{" "}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(String(acc.steam_id));
+                              setNotice(`SteamID ${acc.steam_id} скопирован`);
+                            }}
+                            className="text-zinc-200 font-mono hover:text-cyan-300"
+                          >
+                            {acc.steam_id}
+                          </button>
+                        </div>
+                      )}
+                      {acc.status === "rented" && Number(acc.active_expires_at || 0) > 0 && (
+                        <div className="truncate">
+                          Осталось:{" "}
+                          <span className="text-cyan-300 font-mono">
+                            {formatLeft(activeLeftSec)} (до {formatTs(acc.active_expires_at)})
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -2034,6 +2144,16 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                             {acc.status === "disabled" ? "Включить" : "Пауза"}
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowPwdMap((m) => ({ ...m, [acc.id]: true }));
+                            setAccInfoModalId(acc.id);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-sky-300 hover:border-sky-400/60"
+                        >
+                          📋 Данные
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -3851,6 +3971,223 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
               >
                 {busy ? "Перезапуск..." : "🔄 Перезапустить выдачу"}
               </button>
+            </div>
+          </Modal>
+        );
+      })()}
+
+      {/* Модал актуальных данных аккаунта Steam */}
+      {accInfoModalId && (() => {
+        const acc = accounts.find((a) => a.id === accInfoModalId);
+        if (!acc) return null;
+        const grp = groupMap[acc.group_id];
+        const liveGuard = getLiveGuard(acc);
+        const pwdShown = Boolean(showPwdMap[acc.id]);
+        const activeLeftSec =
+          acc.status === "rented" && Number(acc.active_expires_at || 0) > 0
+            ? Math.max(0, Number(acc.active_expires_at) - nowSec)
+            : 0;
+        const stLabel =
+          acc.status === "free"
+            ? "Свободен"
+            : acc.status === "rented"
+            ? `В аренде (${acc.active_buyer || "покупатель"})`
+            : acc.status === "check_needed"
+            ? "Нужна проверка"
+            : "Отключён";
+        const fullCredsText =
+          `Логин: ${acc.login || "-"}\n` +
+          `Пароль: ${acc.password || "-"}\n` +
+          (liveGuard.code ? `Steam Guard: ${liveGuard.code} (~${liveGuard.ttl}с)\n` : "") +
+          (acc.steam_id ? `SteamID64: ${acc.steam_id}\n` : "");
+        return (
+          <Modal title={`📋 Актуальные данные: ${acc.label || acc.login}`} onClose={() => setAccInfoModalId("")}>
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-[#18181D] border border-[#27272A] text-white">
+                    {stLabel}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-cyan-500/10 border border-cyan-500/30 text-cyan-300">
+                    {grp ? grp.name : "Без группы"}
+                  </span>
+                  {acc.password_changing && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] bg-amber-500/15 border border-amber-500/30 text-amber-300 animate-pulse">
+                      🔐 Идёт смена пароля...
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => load(true)}
+                  className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-200 hover:border-[#22C55E]/50"
+                >
+                  🔄 Обновить
+                </button>
+              </div>
+
+              <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">Логин Steam</span>
+                  <div className="flex items-center gap-2">
+                    <code className="text-white font-mono text-sm select-all">{acc.login || "—"}</code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(String(acc.login || ""));
+                        setBanner(`Логин ${acc.login} скопирован`, "success");
+                      }}
+                      className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white"
+                    >
+                      Коп.
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 border-t border-[#18181F] pt-2">
+                  <span className="text-zinc-400">Актуальный пароль</span>
+                  <div className="flex items-center gap-2">
+                    <code className="text-[#22C55E] font-mono text-sm select-all">
+                      {pwdShown ? acc.password || "—" : "••••••••••••"}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => setShowPwdMap((m) => ({ ...m, [acc.id]: !m[acc.id] }))}
+                      className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white"
+                    >
+                      {pwdShown ? "Скрыть" : "Показать"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(String(acc.password || ""));
+                        setBanner(`Пароль от ${acc.login} скопирован`, "success");
+                      }}
+                      className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50"
+                    >
+                      Коп.
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 border-t border-[#18181F] pt-2">
+                  <span className="text-zinc-400">Steam Guard (live)</span>
+                  {liveGuard.code ? (
+                    <div className="flex items-center gap-2">
+                      <code className="text-cyan-300 font-mono text-base font-bold tracking-wider select-all">
+                        {liveGuard.code}
+                      </code>
+                      <span className="text-[11px] text-zinc-400 font-mono w-8 text-right">{liveGuard.ttl}с</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(liveGuard.code);
+                          setBanner(`Код Guard ${liveGuard.code} скопирован`, "success");
+                        }}
+                        className="px-2 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50"
+                      >
+                        Коп.
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-zinc-500">Нет shared_secret (.maFile)</span>
+                  )}
+                </div>
+
+                {liveGuard.code && (
+                  <div className="h-1 bg-zinc-800 rounded-full overflow-hidden">
+                    <div className="h-full bg-cyan-400 transition-all" style={{ width: `${liveGuard.pct}%` }} />
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 grid grid-cols-2 gap-2 text-[11px]">
+                <div>
+                  <div className="text-zinc-500">SteamID64</div>
+                  <div className="text-zinc-200 font-mono select-all">{acc.steam_id || "Не указан"}</div>
+                </div>
+                <div>
+                  <div className="text-zinc-500">Секреты .maFile</div>
+                  <div className={acc.has_mafile_secrets ? "text-[#22C55E]" : "text-amber-300"}>
+                    {acc.has_mafile_secrets
+                      ? "shared + identity (OK)"
+                      : acc.shared_secret
+                      ? "Только shared_secret"
+                      : "Отсутствуют"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-zinc-500">Последняя смена пароля</div>
+                  <div className="text-zinc-200">
+                    {acc.last_password_change_at ? formatTs(acc.last_password_change_at) : "Не выполнялась"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-zinc-500">Аренды / Последний</div>
+                  <div className="text-zinc-200">
+                    {acc.total_rents || 0} шт.{acc.last_buyer ? ` · ${acc.last_buyer}` : ""}
+                  </div>
+                </div>
+                {acc.status === "rented" && Number(acc.active_expires_at || 0) > 0 && (
+                  <div className="col-span-2 pt-1 border-t border-[#18181F]">
+                    <span className="text-zinc-500">Текущая аренда до: </span>
+                    <span className="text-cyan-300 font-mono">
+                      {formatTs(acc.active_expires_at)} (осталось {formatLeft(activeLeftSec)})
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {acc.last_password_error && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                  ⚠️ Последняя ошибка смены пароля: {acc.last_password_error}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(fullCredsText.trim());
+                    setBanner(`Все данные ${acc.login} скопированы`, "success");
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white hover:border-[#22C55E]/50"
+                >
+                  📋 Скопировать всё
+                </button>
+                {acc.status !== "rented" && acc.has_mafile_secrets && (
+                  <button
+                    type="button"
+                    disabled={busy || acc.password_changing}
+                    onClick={async () => {
+                      setBusy(true);
+                      setBanner(`Меняем пароль Steam для ${acc.login}...`, "info");
+                      try {
+                        const next = await changeRentSteamPassword(acc.id, {
+                          generate_password: true,
+                          return_to_sale: acc.status === "check_needed" ? true : null,
+                        });
+                        applyNewState(next, `🔐 Пароль Steam для ${acc.login} обновлён!`);
+                      } catch (e) {
+                        setBanner(formatWorkerError(e, "Не удалось сменить пароль Steam"), "error");
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-xs text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-40"
+                  >
+                    🔐 Сменить пароль в Steam
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAccInfoModalId("")}
+                  className="px-3.5 py-1.5 rounded-xl bg-white text-[#09090B] text-xs font-semibold"
+                >
+                  Закрыть
+                </button>
+              </div>
             </div>
           </Modal>
         );

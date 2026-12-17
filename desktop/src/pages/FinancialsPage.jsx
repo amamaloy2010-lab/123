@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { formatWorkerError, getFinanceOverview } from "../api/workerApi";
+import { formatWorkerError, getFinanceOverview, getFinanceSyncStatus, syncAllFinanceHistory } from "../api/workerApi";
 import { usePulse } from "../context/PulseContext";
 
 /* ---------------- helpers ---------------- */
@@ -239,7 +239,10 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   const [platformFilter, setPlatformFilter] = useState("all");
   const [showAll, setShowAll] = useState(false);
   const [notice, setNotice] = useState("");
+  const [syncLive, setSyncLive] = useState(null);
+  const [syncBusy, setSyncBusy] = useState(false);
   const reqId = useRef(0);
+  const wasSyncRunningRef = useRef(false);
 
   const load = useCallback(
     async (silent = false) => {
@@ -249,6 +252,9 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
         const res = await getFinanceOverview(range.start ? { start: range.start, end: range.end } : { period });
         if (id !== reqId.current) return;
         setData(res);
+        if (res?.sync_status) {
+          setSyncLive(res.sync_status);
+        }
         setError("");
       } catch (e) {
         if (id !== reqId.current) return;
@@ -279,6 +285,45 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
     const t = setInterval(() => load(true), 60000);
     return () => clearInterval(t);
   }, [load]);
+
+  const syncRunning = Boolean(syncLive?.running);
+  useEffect(() => {
+    if (!syncRunning) {
+      if (wasSyncRunningRef.current) {
+        wasSyncRunningRef.current = false;
+        load(true);
+      }
+      return undefined;
+    }
+    wasSyncRunningRef.current = true;
+    const t = setInterval(async () => {
+      try {
+        const st = await getFinanceSyncStatus();
+        setSyncLive((prev) => ({ ...(prev || {}), ...(st || {}) }));
+        if (!st?.running) {
+          wasSyncRunningRef.current = false;
+          load(true);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 2500);
+    return () => clearInterval(t);
+  }, [syncRunning, load]);
+
+  const startHistorySync = async (force = true) => {
+    setSyncBusy(true);
+    try {
+      const st = await syncAllFinanceHistory(force);
+      setSyncLive((prev) => ({ ...(prev || {}), ...(st || {}), running: true }));
+      setNotice("Запущена загрузка полной истории заказов с FunPay...");
+      setTimeout(() => setNotice(""), 3500);
+    } catch (e) {
+      setError(formatWorkerError(e, "Не удалось запустить синхронизацию истории"));
+    } finally {
+      setSyncBusy(false);
+    }
+  };
 
   const cur = data?.current;
   const deltas = data?.deltas || {};
@@ -451,6 +496,65 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
       </div>
 
       {notice && <div className="text-xs text-cyan-300">{notice}</div>}
+
+      {syncLive && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-xs ${
+            syncLive.running
+              ? "border-sky-500/35 bg-sky-500/10 text-sky-200"
+              : syncLive.error
+              ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+              : "border-[rgba(129,140,248,0.16)] bg-white/[0.03] text-zinc-300"
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span>{syncLive.running ? "⏳" : syncLive.error ? "⚠️" : "🗂️"}</span>
+            {syncLive.running ? (
+              <span>
+                Выгрузка истории заказов FunPay: <b>{syncLive.pages || 0}</b> стр., проверено{" "}
+                <b>{syncLive.synced || 0}</b>, добавлено <b>+{syncLive.added || 0}</b>
+                {syncLive.error ? ` (${syncLive.error})` : ""}
+              </span>
+            ) : (
+              <span>
+                В базе заказов: <b className="text-white">{syncLive.total_in_db ?? 0}</b>
+                {syncLive.oldest_order_date ? (
+                  <>
+                    {" "}
+                    • самый ранний:{" "}
+                    <b className="text-white">
+                      {new Date(syncLive.oldest_order_date).toLocaleDateString("ru-RU", {
+                        day: "numeric",
+                        month: "short",
+                        year: "numeric",
+                      })}
+                    </b>
+                  </>
+                ) : null}
+                {syncLive.error ? (
+                  <span className="text-amber-300"> • последняя ошибка: {syncLive.error}</span>
+                ) : syncLive.full_sync_done ? (
+                  <span className="text-emerald-300"> • полная история выгружена</span>
+                ) : (
+                  <span className="text-amber-300"> • история выгружена не полностью</span>
+                )}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={syncBusy || syncLive.running}
+            onClick={() => startHistorySync(true)}
+            className="px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 text-[11px] font-medium text-white hover:bg-white/15 disabled:opacity-45 shrink-0"
+          >
+            {syncLive.running
+              ? "Загрузка..."
+              : syncLive.full_sync_done && !syncLive.error
+              ? "↻ Пересинхронизировать всю историю"
+              : "🔄 Загрузить всю историю"}
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3">

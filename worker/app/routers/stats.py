@@ -160,9 +160,18 @@ _SYNC_TASK: asyncio.Task | None = None
 
 def _fetch_sells_page_sync(golden_key: str, user_agent: str, start_from: str | None) -> tuple[str | None, list[dict]]:
     from app.routers.funpay import get_fp_account  # noqa: PLC0415
+    from app.funpay_session import invalidate_fp_account  # noqa: PLC0415
 
-    account = get_fp_account(golden_key, user_agent)
-    next_id, sells = account.get_sells(start_from=start_from)
+    try:
+        account = get_fp_account(golden_key, user_agent)
+        next_id, sells = account.get_sells(start_from=start_from)
+    except Exception as exc:
+        if "Unauthorized" in type(exc).__name__:
+            invalidate_fp_account(golden_key, user_agent)
+            account = get_fp_account(golden_key, user_agent, force_refresh=True)
+            next_id, sells = account.get_sells(start_from=start_from)
+        else:
+            raise
     items: list[dict] = []
     for s in sells or []:
         oid = str(getattr(s, "id", "") or "").strip()
@@ -182,8 +191,36 @@ def _fetch_sells_page_sync(golden_key: str, user_agent: str, start_from: str | N
     return (str(next_id) if next_id else None), items
 
 
-async def sync_all_funpay_history_bg(account_id: int | None = None) -> None:
-    """Постранично выгружает ВСЮ историю продаж с FunPay (как расширение FP Tools) в OrderRecord."""
+def _is_retryable_sync_error(exc: Exception) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        k in msg
+        for k in (
+            "429",
+            "too many requests",
+            "rate limit",
+            "max retries exceeded",
+            "connection",
+            "timeout",
+            "timed out",
+            "remotedisconnected",
+        )
+    )
+
+
+async def _upsert_setting(db: AsyncSession, key: str, value: str | None) -> None:
+    row = (await db.execute(select(Setting).where(Setting.key == key))).scalar_one_or_none()
+    if value is None:
+        if row is not None:
+            await db.delete(row)
+    elif row is not None:
+        row.value = value
+    else:
+        db.add(Setting(key=key, value=value))
+
+
+async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bool = False) -> None:
+    """Постранично выгружает ВСЮ историю продаж с FunPay (устойчиво к 429, с сохранением курсора)."""
     if _SYNC_STATE["running"]:
         return
     _SYNC_STATE.update({"running": True, "pages": 0, "synced": 0, "added": 0, "error": None})
@@ -198,14 +235,50 @@ async def sync_all_funpay_history_bg(account_id: int | None = None) -> None:
                 return
 
             for acc in accounts:
-                start_from: str | None = None
+                flag_key = f"finance_full_sync_done_{acc.id}"
+                cursor_key = f"finance_sync_cursor_{acc.id}"
+
+                if force:
+                    await _upsert_setting(db, flag_key, None)
+                    await _upsert_setting(db, cursor_key, None)
+                    await db.commit()
+                else:
+                    done_row = (await db.execute(select(Setting).where(Setting.key == flag_key))).scalar_one_or_none()
+                    if done_row:
+                        continue
+
+                saved_cursor = (await db.execute(select(Setting).where(Setting.key == cursor_key))).scalar_one_or_none()
+                start_from: str | None = (saved_cursor.value or "").strip() or None if saved_cursor else None
                 seen_cursors: set[str] = set()
-                for _ in range(500):
-                    next_id, items = await asyncio.to_thread(
-                        _fetch_sells_page_sync, acc.golden_key, acc.user_agent or "", start_from
-                    )
+                reached_end = False
+
+                for _ in range(2000):
+                    next_id: str | None = None
+                    items: list[dict] = []
+                    page_ok = False
+                    last_exc: Exception | None = None
+                    for retry_idx, wait_s in enumerate((10.0, 25.0, 45.0, 0.0)):
+                        try:
+                            next_id, items = await asyncio.to_thread(
+                                _fetch_sells_page_sync, acc.golden_key, acc.user_agent or "", start_from
+                            )
+                            _SYNC_STATE["error"] = None
+                            page_ok = True
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if not _is_retryable_sync_error(exc) or retry_idx >= 3 or wait_s <= 0:
+                                raise
+                            _SYNC_STATE["error"] = f"Лимит/сбой FunPay при загрузке истории — пауза {int(wait_s)} сек..."
+                            await asyncio.sleep(wait_s)
+
+                    if not page_ok and last_exc is not None:
+                        raise last_exc
+
                     if not items:
+                        reached_end = True
                         break
+
                     _SYNC_STATE["pages"] += 1
                     _SYNC_STATE["synced"] += len(items)
 
@@ -247,24 +320,27 @@ async def sync_all_funpay_history_bg(account_id: int | None = None) -> None:
                                 rec.status = it["status"]
                             if float(rec.price or 0.0) != float(it["price"] or 0.0):
                                 rec.price = it["price"]
+                            if it.get("description") and not rec.description:
+                                rec.description = it["description"]
                             if has_real_dt and abs((rec_dt - order_dt).total_seconds()) > 60:
                                 rec.updated_at = order_dt
-                    await db.commit()
 
                     if not next_id or next_id == start_from or next_id in seen_cursors:
+                        await _upsert_setting(db, cursor_key, None)
+                        await db.commit()
+                        reached_end = True
                         break
+
                     seen_cursors.add(next_id)
                     start_from = next_id
-                    await asyncio.sleep(0.25)
+                    await _upsert_setting(db, cursor_key, next_id)
+                    await db.commit()
+                    await asyncio.sleep(0.9)
 
-                flag_key = f"finance_full_sync_done_{acc.id}"
-                flag = (await db.execute(select(Setting).where(Setting.key == flag_key))).scalar_one_or_none()
-                now_iso = datetime.now(timezone.utc).isoformat()
-                if flag:
-                    flag.value = now_iso
-                else:
-                    db.add(Setting(key=flag_key, value=now_iso))
-                await db.commit()
+                if reached_end:
+                    await _upsert_setting(db, flag_key, datetime.now(timezone.utc).isoformat())
+                    await _upsert_setting(db, cursor_key, None)
+                    await db.commit()
         _SYNC_STATE["last_sync_at"] = datetime.now(timezone.utc).isoformat()
     except Exception as exc:
         _SYNC_STATE["error"] = str(exc)
@@ -273,11 +349,11 @@ async def sync_all_funpay_history_bg(account_id: int | None = None) -> None:
 
 
 @router.post("/sync-all")
-async def trigger_full_finance_sync() -> dict:
+async def trigger_full_finance_sync(force: bool = Query(default=False)) -> dict:
     """Запускает полную выгрузку всей истории заказов FunPay в фоне."""
     global _SYNC_TASK
     if not _SYNC_STATE["running"]:
-        _SYNC_TASK = asyncio.create_task(sync_all_funpay_history_bg())
+        _SYNC_TASK = asyncio.create_task(sync_all_funpay_history_bg(force=force))
     return dict(_SYNC_STATE)
 
 
@@ -303,6 +379,7 @@ async def get_finance_overview(
     from app.config import settings  # noqa: PLC0415
     from app.models import FunPayAccount  # noqa: PLC0415
 
+    global _SYNC_TASK
     now = datetime.now(timezone.utc)
     if period == "all":
         active_accs = (
@@ -316,8 +393,8 @@ async def get_finance_overview(
                 ).scalars().all()
             }
             missing = [a for a in active_accs if f"finance_full_sync_done_{a.id}" not in done_keys]
-            if missing and not _SYNC_STATE["running"]:
-                await sync_all_funpay_history_bg()
+            if missing and not _SYNC_STATE["running"] and not _SYNC_STATE.get("error"):
+                _SYNC_TASK = asyncio.create_task(sync_all_funpay_history_bg())
     all_rows = (await db.execute(select(OrderRecord))).scalars().all()
 
     range_start: datetime | None
@@ -360,31 +437,35 @@ async def get_finance_overview(
         end_dt = range_end - timedelta(seconds=1)
         while (y, m) <= (end_dt.year, end_dt.month):
             mk = f"{y:04d}-{m:02d}"
-            day_map[mk] = {"date": mk, "revenue": 0.0, "orders": 0}
+            day_map[mk] = {"date": mk, "revenue": 0.0, "orders": 0, "created_orders": 0}
             m += 1
             if m > 12:
                 m = 1
                 y += 1
         for r in cur_rows:
-            if _op_status(r.status) != "completed":
-                continue
             dt_r = _aware(r.updated_at)
             mk = f"{dt_r.year:04d}-{dt_r.month:02d}"
-            if mk in day_map:
-                day_map[mk]["revenue"] = round(day_map[mk]["revenue"] + float(r.price or 0.0), 2)
-                day_map[mk]["orders"] += 1
+            if mk not in day_map:
+                continue
+            day_map[mk]["created_orders"] += 1
+            if _op_status(r.status) != "completed":
+                continue
+            day_map[mk]["revenue"] = round(day_map[mk]["revenue"] + float(r.price or 0.0), 2)
+            day_map[mk]["orders"] += 1
     else:
         d = chart_start.date()
         while d <= (range_end - timedelta(seconds=1)).date():
-            day_map[d.isoformat()] = {"date": d.isoformat(), "revenue": 0.0, "orders": 0}
+            day_map[d.isoformat()] = {"date": d.isoformat(), "revenue": 0.0, "orders": 0, "created_orders": 0}
             d += timedelta(days=1)
         for r in cur_rows:
+            k = _aware(r.updated_at).date().isoformat()
+            if k not in day_map:
+                continue
+            day_map[k]["created_orders"] += 1
             if _op_status(r.status) != "completed":
                 continue
-            k = _aware(r.updated_at).date().isoformat()
-            if k in day_map:
-                day_map[k]["revenue"] = round(day_map[k]["revenue"] + float(r.price or 0.0), 2)
-                day_map[k]["orders"] += 1
+            day_map[k]["revenue"] = round(day_map[k]["revenue"] + float(r.price or 0.0), 2)
+            day_map[k]["orders"] += 1
 
     accounts = (
         await db.execute(select(FunPayAccount).where(FunPayAccount.worker_key == settings.worker_key))

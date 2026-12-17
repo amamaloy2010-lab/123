@@ -262,8 +262,11 @@ export async function getFinanceOverview({ period = "week", start, end } = {}) {
   return data;
 }
 
-export async function syncAllFinanceHistory() {
-  const { data } = await createClient().post("/api/stats/sync-all", null, { timeout: 15000 });
+export async function syncAllFinanceHistory(force = false) {
+  const { data } = await createClient().post("/api/stats/sync-all", null, {
+    params: force ? { force: true } : undefined,
+    timeout: 15000,
+  });
   return data;
 }
 

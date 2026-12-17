@@ -1,10 +1,42 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { usePulse } from "../context/PulseContext";
-import { getFunpayProxy } from "../api/workerApi";
+import { getFinanceOverview, getFunpayProxy } from "../api/workerApi";
+
+function localDateKey(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function extractOrderDayKey(o) {
+  const iso = o?.date_iso || o?.created_at;
+  if (iso) {
+    const dt = new Date(iso);
+    if (!Number.isNaN(dt.getTime())) return localDateKey(dt);
+    const mIso = String(iso).match(/^(\d{4}-\d{2}-\d{2})/);
+    if (mIso) return mIso[1];
+  }
+  const raw = String(o?.date || "").trim();
+  const mDot = raw.match(/^(\d{2})\.(\d{2})(?:\.(\d{2,4}))?/);
+  if (mDot) {
+    const dd = Number(mDot[1]);
+    const mm = Number(mDot[2]);
+    const now = new Date();
+    let yy = mDot[3] ? Number(mDot[3]) : now.getFullYear();
+    if (yy < 100) yy += 2000;
+    if (!mDot[3] && mm > now.getMonth() + 1) yy -= 1;
+    return `${yy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  }
+  return "";
+}
 
 export default function HomePage({ onNavigate, workspaceMode = "target" }) {
   const { profile, chats, orders, lotsData, socketConnected, syncAll } = usePulse();
   const [daysRange, setDaysRange] = useState(7);
+  const [financeData, setFinanceData] = useState(null);
+  const [selectedDayIdx, setSelectedDayIdx] = useState(null);
+  const finReqRef = useRef(0);
   const [workTab, setWorkTab] = useState("all");
   // null = ещё не проверили, true = прокси подключён, false = нужен прокси
   const [proxyConfigured, setProxyConfigured] = useState(null);
@@ -32,40 +64,93 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
     };
   }, []);
 
+  useEffect(() => {
+    const reqId = ++finReqRef.current;
+    const period = daysRange <= 7 ? "week" : "month";
+    getFinanceOverview({ period })
+      .then((res) => {
+        if (finReqRef.current === reqId) setFinanceData(res);
+      })
+      .catch(() => {});
+  }, [daysRange, orders.length]);
+
   const unreadChats = chats.filter((c) => c.unread).length;
   const waitingOrders = orders.filter((o) =>
     ["paid", "pending", "open"].includes(String(o.status || "").toLowerCase())
   );
-  const completedOrders = orders.filter((o) =>
-    ["closed", "completed", "done"].includes(String(o.status || "").toLowerCase())
-  );
-  const completedSum = completedOrders.reduce((acc, o) => acc + Number(o.price || 0), 0);
 
   const chartDays = useMemo(() => {
     const arr = [];
+    const byKey = new Map();
     const now = new Date();
     for (let i = daysRange - 1; i >= 0; i--) {
       const d = new Date(now);
       d.setDate(now.getDate() - i);
       const label = d.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }).replace(".", "");
-      arr.push({ key: d.toISOString().slice(0, 10), label, created: 0, completed: 0, sum: 0 });
+      const fullLabel = d.toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+      const key = localDateKey(d);
+      const item = { key, label, fullLabel, created: 0, completed: 0, sum: 0 };
+      arr.push(item);
+      byKey.set(key, item);
     }
+
+    for (const pt of financeData?.chart || []) {
+      const item = byKey.get(String(pt.date || "").slice(0, 10));
+      if (item) {
+        const comp = Number(pt.orders || 0);
+        const cr = Number(pt.created_orders ?? comp);
+        item.created = Math.max(cr, comp);
+        item.completed = comp;
+        item.sum = Number(pt.revenue || 0);
+      }
+    }
+
+    const liveMap = new Map();
     for (const o of orders) {
-      const rawDate = String(o.created_at || o.date || "");
-      const day = arr.find((x) => rawDate.includes(x.key));
-      if (day) {
-        day.created += 1;
-        if (["closed", "completed", "done"].includes(String(o.status || "").toLowerCase())) {
-          day.completed += 1;
-          day.sum += Number(o.price || 0);
-        }
+      const key = extractOrderDayKey(o);
+      if (!key || !byKey.has(key)) continue;
+      if (!liveMap.has(key)) liveMap.set(key, { created: 0, completed: 0, sum: 0 });
+      const bucket = liveMap.get(key);
+      bucket.created += 1;
+      const st = String(o.status || "").toUpperCase();
+      if (st.includes("CLOSED") || st.includes("COMPLET") || st.includes("DONE") || st.includes("CONFIRM")) {
+        bucket.completed += 1;
+        bucket.sum += Number(o.price || 0);
+      }
+    }
+    for (const [key, b] of liveMap.entries()) {
+      const item = byKey.get(key);
+      if (item) {
+        item.created = Math.max(item.created, b.created);
+        item.completed = Math.max(item.completed, b.completed);
+        item.sum = Math.max(item.sum, b.sum);
       }
     }
     return arr;
-  }, [orders, daysRange]);
+  }, [orders, daysRange, financeData]);
+
+  const rangeTotals = useMemo(
+    () =>
+      chartDays.reduce(
+        (acc, d) => ({
+          created: acc.created + d.created,
+          completed: acc.completed + d.completed,
+          sum: acc.sum + d.sum,
+        }),
+        { created: 0, completed: 0, sum: 0 }
+      ),
+    [chartDays]
+  );
+
+  const activeDay =
+    chartDays[
+      selectedDayIdx !== null && selectedDayIdx >= 0 && selectedDayIdx < chartDays.length
+        ? selectedDayIdx
+        : chartDays.length - 1
+    ] || null;
 
   const maxVal = Math.max(3, ...chartDays.map((d) => Math.max(d.created, d.completed)));
-  const todayStr = new Date().toLocaleDateString("ru-RU", {
+  const todayStr = activeDay?.fullLabel || new Date().toLocaleDateString("ru-RU", {
     day: "numeric",
     month: "long",
     year: "numeric",
@@ -253,7 +338,10 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
               <button
                 key={d}
                 type="button"
-                onClick={() => setDaysRange(d)}
+                onClick={() => {
+                  setSelectedDayIdx(null);
+                  setDaysRange(d);
+                }}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition ${
                   daysRange === d
                     ? "bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30"
@@ -268,17 +356,17 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-y border-[#1F1F24] py-3">
           <div>
-            <div className="text-[11px] text-zinc-400">Заказов создано</div>
-            <div className="text-xl font-bold text-white mt-0.5">{orders.length}</div>
+            <div className="text-[11px] text-zinc-400">Заказов создано ({daysRange} дн.)</div>
+            <div className="text-xl font-bold text-white mt-0.5">{rangeTotals.created}</div>
           </div>
           <div>
-            <div className="text-[11px] text-zinc-400">Сейчас завершены</div>
-            <div className="text-xl font-bold text-white mt-0.5">{completedOrders.length}</div>
+            <div className="text-[11px] text-zinc-400">Завершены ({daysRange} дн.)</div>
+            <div className="text-xl font-bold text-white mt-0.5">{rangeTotals.completed}</div>
           </div>
           <div>
-            <div className="text-[11px] text-zinc-400">Сумма завершённых</div>
+            <div className="text-[11px] text-zinc-400">Сумма завершённых ({daysRange} дн.)</div>
             <div className="text-xl font-bold text-[#22C55E] mt-0.5">
-              {completedSum > 0 ? `${completedSum.toFixed(2)} ₽` : "Нет завершённых"}
+              {rangeTotals.sum > 0 ? `${rangeTotals.sum.toFixed(2)} ₽` : "Нет завершённых"}
             </div>
           </div>
         </div>
@@ -290,7 +378,7 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
                 <span className="w-3 h-0.5 bg-[#22C55E]" /> Созданы
               </span>
               <span className="flex items-center gap-1.5">
-                <span className="w-3 h-0.5 bg-zinc-400 border-b border-dashed" /> Завершены
+                <span className="w-3 h-0.5 border-b border-dashed border-sky-400" /> Завершены
               </span>
             </div>
             <div className="h-36 w-full bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3 flex flex-col justify-between">
@@ -298,6 +386,19 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
                 {[20, 50, 80].map((y) => (
                   <line key={y} x1="0" y1={y} x2="600" y2={y} stroke="#1F1F24" strokeWidth="1" />
                 ))}
+                <polyline
+                  fill="none"
+                  stroke="#38BDF8"
+                  strokeWidth="1.75"
+                  strokeDasharray="4 3"
+                  points={chartDays
+                    .map((d, i) => {
+                      const x = chartDays.length > 1 ? (i / (chartDays.length - 1)) * 580 + 10 : 300;
+                      const y = 90 - (d.completed / maxVal) * 75;
+                      return `${x},${y}`;
+                    })
+                    .join(" ")}
+                />
                 <polyline
                   fill="none"
                   stroke="#22C55E"
@@ -312,8 +413,21 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
                 />
                 {chartDays.map((d, i) => {
                   const x = chartDays.length > 1 ? (i / (chartDays.length - 1)) * 580 + 10 : 300;
-                  const y = 90 - (d.created / maxVal) * 75;
-                  return <circle key={d.key} cx={x} cy={y} r="3" fill="#22C55E" />;
+                  const yCr = 90 - (d.created / maxVal) * 75;
+                  const yComp = 90 - (d.completed / maxVal) * 75;
+                  const isActive = activeDay?.key === d.key;
+                  return (
+                    <g
+                      key={d.key}
+                      className="cursor-pointer"
+                      onMouseEnter={() => setSelectedDayIdx(i)}
+                      onClick={() => setSelectedDayIdx(i)}
+                    >
+                      <rect x={x - 10} y="0" width="20" height="100" fill="transparent" />
+                      <circle cx={x} cy={yComp} r={isActive ? "3.5" : "2.5"} fill="#38BDF8" />
+                      <circle cx={x} cy={yCr} r={isActive ? "4.5" : "3"} fill="#22C55E" />
+                    </g>
+                  );
                 })}
               </svg>
               <div className="flex justify-between text-[10px] text-zinc-500 px-1">
@@ -330,11 +444,15 @@ export default function HomePage({ onNavigate, workspaceMode = "target" }) {
             <div className="space-y-1 text-xs pt-1 border-t border-[#27272A]">
               <div className="flex justify-between">
                 <span className="text-zinc-400">Созданы</span>
-                <span className="text-white font-medium">{chartDays[chartDays.length - 1]?.created || 0}</span>
+                <span className="text-white font-medium">{activeDay?.created || 0}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-zinc-400">Завершены</span>
-                <span className="text-white font-medium">{chartDays[chartDays.length - 1]?.completed || 0}</span>
+                <span className="text-white font-medium">{activeDay?.completed || 0}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Выручка</span>
+                <span className="text-[#22C55E] font-medium">{(activeDay?.sum || 0).toFixed(2)} ₽</span>
               </div>
             </div>
             <button

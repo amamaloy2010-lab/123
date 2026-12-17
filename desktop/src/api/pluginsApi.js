@@ -340,3 +340,47 @@ export async function clearRentSteamRentals(mode = "finished", rentalIds = []) {
   const { data } = await getClient().post("/api/rentsteam/rentals/clear", { mode, rental_ids: rentalIds });
   return data;
 }
+
+// --- AutoTicket ---
+export async function fetchAutoTicketState() {
+  const { data } = await getClient().get("/api/autoticket/state", { timeout: 20000 });
+  return data;
+}
+
+export async function updateAutoTicketConfig(patch) {
+  const { data } = await getClient().post("/api/autoticket/config", { patch }, { timeout: 20000 });
+  return data;
+}
+
+export async function testAutoTicketConnection() {
+  const { data } = await getClient().post("/api/autoticket/test-connection", null, { timeout: 30000 });
+  return data;
+}
+
+export async function scanAutoTicketOverdue() {
+  const { data } = await getClient().post("/api/autoticket/scan", null, { timeout: 60000 });
+  return data;
+}
+
+export async function sendAutoTicket(orderIds = null, { respectCooldown = false, messageOverride = "" } = {}) {
+  const { data } = await getClient().post(
+    "/api/autoticket/send",
+    {
+      order_ids: orderIds,
+      respect_cooldown: Boolean(respectCooldown),
+      message_override: String(messageOverride || ""),
+    },
+    { timeout: 35000 }
+  );
+  return data;
+}
+
+export async function clearAutoTicketCooldown(orderId = null) {
+  const { data } = await getClient().post("/api/autoticket/cooldown/clear", { order_id: orderId });
+  return data;
+}
+
+export async function clearAutoTicketHistory() {
+  const { data } = await getClient().post("/api/autoticket/history/clear");
+  return data;
+}

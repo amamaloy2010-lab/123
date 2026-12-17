@@ -40,6 +40,7 @@ from app.routers.chats import (
 from app.routers.extras import router as extras_router, send_tg_event
 from app.routers.autorobux import router as autorobux_router
 from app.routers.autoresponder import router as autoresponder_router
+from app.routers.autoticket import router as autoticket_router
 from app.routers.rentsteam import router as rentsteam_router
 from app.routers.funpay import fetch_funpay_profile_sync, router as funpay_router
 from app.routers.license import router as license_router
@@ -57,10 +58,57 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.0.89"
+WORKER_VERSION = "1.0.93"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 15
+
+_FUNPAY_BACKOFF_UNTIL = 0.0
+_FUNPAY_BACKOFF_STREAK = 0
+
+
+def _is_funpay_throttle_or_conn_error(exc: Exception) -> tuple[bool, bool]:
+    """Возвращает (is_rate_limit_429, is_conn_or_retry_error)."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    is_429 = "429" in msg or "too many requests" in msg or "rate limit" in msg
+    is_conn = (
+        "max retries exceeded" in msg
+        or "connectionpool" in msg
+        or "connectionerror" in msg
+        or "timed out" in msg
+        or "timeout" in msg
+        or "remotedisconnected" in msg
+        or "connection reset" in msg
+    )
+    return is_429, is_conn
+
+
+def _register_funpay_backoff(exc: Exception) -> tuple[bool, float]:
+    """Ставит общую защитную паузу для всех циклов синхронизации FunPay при 429 или обрыве сети."""
+    global _FUNPAY_BACKOFF_UNTIL, _FUNPAY_BACKOFF_STREAK
+    is_429, is_conn = _is_funpay_throttle_or_conn_error(exc)
+    if not (is_429 or is_conn):
+        return False, 0.0
+    _FUNPAY_BACKOFF_STREAK = min(_FUNPAY_BACKOFF_STREAK + 1, 5)
+    if is_429:
+        steps = (30.0, 60.0, 120.0, 180.0, 240.0)
+    else:
+        steps = (15.0, 30.0, 60.0, 90.0, 120.0)
+    delay = steps[min(_FUNPAY_BACKOFF_STREAK - 1, len(steps) - 1)]
+    now_mono = time.monotonic()
+    _FUNPAY_BACKOFF_UNTIL = max(_FUNPAY_BACKOFF_UNTIL, now_mono + delay)
+    return is_429, max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono)
+
+
+def _clear_funpay_backoff() -> None:
+    global _FUNPAY_BACKOFF_STREAK
+    _FUNPAY_BACKOFF_STREAK = 0
+
+
+async def _sleep_funpay_loop(base_sec: float) -> None:
+    now_mono = time.monotonic()
+    rem = max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono)
+    await asyncio.sleep(max(float(base_sec), rem))
 
 
 async def license_check_loop(fastapi_app: FastAPI) -> None:
@@ -181,6 +229,7 @@ async def funpay_sync_loop() -> None:
                             await sio.emit("lots_update", lots_payload)
                         await sio.emit("funpay_update", payload)
                         await sio.emit("funpay_profile_update", payload)
+                        _clear_funpay_backoff()
                     except Exception as exc:
                         err_name = type(exc).__name__
                         if "Unauthorized" in err_name:
@@ -207,21 +256,27 @@ async def funpay_sync_loop() -> None:
                                     dedupe_sec=60.0,
                                 )
                         else:
+                            is_429, pause_sec = _register_funpay_backoff(exc)
                             logger.warning("Transient FunPay sync error (%s): %s", err_name, exc)
+                            msg = (
+                                f"Лимит запросов FunPay (429) — пауза синхронизации на {int(round(pause_sec))} сек."
+                                if is_429
+                                else f"Сбой синхронизации FunPay ({err_name}): {exc}"
+                            )
                             await emit_log(
                                 "warn",
-                                f"Сбой синхронизации FunPay ({err_name}): {exc}",
+                                msg,
                                 plugin="FunPay",
                                 category="services",
                                 account=acc.funpay_username,
-                                dedupe_sec=120.0,
+                                dedupe_sec=180.0,
                             )
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.error("FunPay sync loop error: %s", exc)
             await emit_log("error", f"Ошибка цикла синхронизации FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await asyncio.sleep(FUNPAY_SYNC_INTERVAL_SECONDS)
+        await _sleep_funpay_loop(FUNPAY_SYNC_INTERVAL_SECONDS)
 
 
 def _fetch_order_review_info_sync(golden_key: str, user_agent: str, order_id: str) -> dict:
@@ -763,9 +818,19 @@ async def chats_sync_loop() -> None:
         except asyncio.CancelledError:
             break
         except Exception as exc:
+            is_429, pause_sec = _register_funpay_backoff(exc)
             logger.debug("Chats sync skipped: %s", exc)
-            await emit_log("error", f"Ошибка синхронизации чатов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await asyncio.sleep(4)
+            if is_429 or pause_sec > 0:
+                await emit_log(
+                    "warn",
+                    f"Чаты FunPay: {'лимит 429' if is_429 else 'сбой сети'} — защитная пауза на {int(round(pause_sec))} сек.",
+                    plugin="FunPay",
+                    category="services",
+                    dedupe_sec=180.0,
+                )
+            else:
+                await emit_log("error", f"Ошибка синхронизации чатов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
+        await _sleep_funpay_loop(6)
 
 
 async def lots_sync_loop() -> None:
@@ -839,9 +904,19 @@ async def lots_sync_loop() -> None:
         except asyncio.CancelledError:
             break
         except Exception as exc:
+            is_429, pause_sec = _register_funpay_backoff(exc)
             logger.debug("Lots sync skipped: %s", exc)
-            await emit_log("error", f"Ошибка синхронизации лотов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await asyncio.sleep(60)
+            if is_429 or pause_sec > 0:
+                await emit_log(
+                    "warn",
+                    f"Лоты FunPay: {'лимит 429' if is_429 else 'сбой сети'} — защитная пауза на {int(round(pause_sec))} сек.",
+                    plugin="FunPay",
+                    category="services",
+                    dedupe_sec=180.0,
+                )
+            else:
+                await emit_log("error", f"Ошибка синхронизации лотов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
+        await _sleep_funpay_loop(60)
 
 
 async def orders_sync_loop() -> None:
@@ -1011,9 +1086,19 @@ async def orders_sync_loop() -> None:
         except asyncio.CancelledError:
             break
         except Exception as exc:
+            is_429, pause_sec = _register_funpay_backoff(exc)
             logger.debug("Orders sync skipped: %s", exc)
-            await emit_log("error", f"Ошибка синхронизации заказов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await asyncio.sleep(5)
+            if is_429 or pause_sec > 0:
+                await emit_log(
+                    "warn",
+                    f"Заказы FunPay: {'лимит 429' if is_429 else 'сбой сети'} — защитная пауза на {int(round(pause_sec))} сек.",
+                    plugin="FunPay",
+                    category="services",
+                    dedupe_sec=180.0,
+                )
+            else:
+                await emit_log("error", f"Ошибка синхронизации заказов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
+        await _sleep_funpay_loop(8)
 
 
 @asynccontextmanager
@@ -1116,6 +1201,7 @@ app.include_router(vps_router)
 app.include_router(extras_router)
 app.include_router(autorobux_router)
 app.include_router(autoresponder_router)
+app.include_router(autoticket_router)
 app.include_router(rentsteam_router)
 
 
@@ -1175,12 +1261,15 @@ async def system_update() -> dict[str, str]:
                     "app/main.py",
                     "app/routers/autorobux.py",
                     "app/routers/autoresponder.py",
+                    "app/routers/autoticket.py",
                     "app/routers/rentsteam.py",
                     "app/core/plugin_base.py",
                     "plugins/autorobux_api/plugin.py",
                     "plugins/autorobux_api/manifest.json",
                     "plugins/auto_responder/plugin.py",
                     "plugins/auto_responder/manifest.json",
+                    "plugins/auto_ticket/plugin.py",
+                    "plugins/auto_ticket/manifest.json",
                     "plugins/steam_rental/plugin.py",
                     "plugins/steam_rental/manifest.json",
                     "requirements.txt",
