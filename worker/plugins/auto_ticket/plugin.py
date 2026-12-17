@@ -557,26 +557,122 @@ class AutoTicketPlugin(BasePlugin):
             return {"ok": False, "error": err, "state": self.get_state()}
 
     # --------------------------------------------------------------- Orders Scanning
-    def _fetch_paid_orders_sync(self, golden_key: str, user_agent: str) -> list[dict[str, Any]]:
-        from app.funpay_session import get_fp_account  # noqa: PLC0415
+    @staticmethod
+    def _classify_fp_error(exc: BaseException) -> tuple[bool, bool, bool, str]:
+        msg = str(exc) or exc.__class__.__name__
+        low = msg.lower()
+        cls_low = exc.__class__.__name__.lower()
+        sc = getattr(exc, "status_code", None)
+        if sc is None:
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                sc = getattr(resp, "status_code", None)
+        try:
+            from app.funpay_session import is_network_error  # noqa: PLC0415
 
-        account = get_fp_account(golden_key, user_agent)
-        if not account.is_initiated:
-            account.get()
+            net_err = is_network_error(exc)
+        except Exception:
+            net_err = False
+        is_429 = (sc == 429) or ("429" in msg) or ("too many requests" in low)
+        is_auth = (sc in (401, 403, 428)) or ("428" in msg) or ("unauthorized" in cls_low) or ("unauthorized" in low)
+        is_net = net_err or ("funpayunavailable" in cls_low) or ("timeout" in low) or ("connection" in low) or ("proxy" in low)
+        if is_429:
+            short = "429 (лимит запросов)"
+        elif is_auth:
+            short = f"{sc or 428} (проверка сессии)"
+        elif is_net:
+            short = "сбой сети/таймаут"
+        else:
+            short = msg[:140]
+        return is_429, is_auth, is_net, short
+
+    def _fetch_paid_orders_sync(self, golden_key: str, user_agent: str) -> list[dict[str, Any]]:
+        from app.funpay_session import (  # noqa: PLC0415
+            funpay_available,
+            funpay_cooldown_left,
+            get_fp_account,
+            invalidate_fp_account,
+        )
+
+        self._last_scan_warning = ""
+        if not funpay_available():
+            raise ValueError(
+                f"FunPay временно на паузе (сеть/лимит), повтор через {funpay_cooldown_left()} с"
+            )
+
+        try:
+            account = get_fp_account(golden_key, user_agent)
+            if not account.is_initiated:
+                account.get()
+        except Exception as exc:
+            is_429, is_auth, is_net, _ = self._classify_fp_error(exc)
+            if is_429:
+                raise ValueError(
+                    "FunPay временно ограничил запросы (429 Too Many Requests). Подождите 1–2 минуты или проверьте прокси."
+                ) from exc
+            if is_auth:
+                raise ValueError(
+                    "FunPay отклонил авторизацию (428/Unauthorized). Проверьте golden_key, User-Agent и прокси."
+                ) from exc
+            if is_net:
+                raise ValueError(
+                    "Не удалось подключиться к FunPay (таймаут/сеть). Повторите позже или проверьте прокси."
+                ) from exc
+            raise ValueError(f"Ошибка подключения к FunPay: {str(exc) or exc.__class__.__name__}") from exc
 
         all_orders: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         start_from: str | None = None
         seen_cursors: set[str] = set()
+        retried_auth = False
 
-        for _ in range(40):
-            next_id, sells = account.get_sells(
-                start_from=start_from,
-                include_paid=True,
-                include_closed=False,
-                include_refunded=False,
-                state="paid",
-            )
+        for page_idx in range(40):
+            while True:
+                try:
+                    next_id, sells = account.get_sells(
+                        start_from=start_from,
+                        include_paid=True,
+                        include_closed=False,
+                        include_refunded=False,
+                        state="paid",
+                    )
+                    break
+                except Exception as exc:
+                    is_429, is_auth, is_net, short_reason = self._classify_fp_error(exc)
+                    if is_auth and not retried_auth:
+                        retried_auth = True
+                        try:
+                            invalidate_fp_account(golden_key, user_agent)
+                            time.sleep(1.0)
+                            account = get_fp_account(golden_key, user_agent, force_refresh=True)
+                            continue
+                        except Exception as retry_exc:
+                            exc = retry_exc
+                            is_429, is_auth, is_net, short_reason = self._classify_fp_error(exc)
+
+                    if all_orders:
+                        self._last_scan_warning = (
+                            f"загружена часть заказов ({len(all_orders)} шт., стр. {page_idx + 1}): "
+                            f"FunPay вернул {short_reason}"
+                        )
+                        return all_orders
+
+                    if is_429:
+                        raise ValueError(
+                            "FunPay временно ограничил запросы (429 Too Many Requests). Подождите 1–2 минуты или проверьте прокси."
+                        ) from exc
+                    if is_auth:
+                        raise ValueError(
+                            "FunPay отклонил запрос заказов (428/сессия). Проверьте golden_key, User-Agent и прокси."
+                        ) from exc
+                    if is_net:
+                        raise ValueError(
+                            "Не удалось подключиться к FunPay (таймаут/сеть). Повторите позже или проверьте прокси."
+                        ) from exc
+                    raise ValueError(
+                        f"Ошибка загрузки заказов FunPay: {str(exc) or exc.__class__.__name__}"
+                    ) from exc
+
             if not sells:
                 break
             for s in sells:
@@ -611,7 +707,7 @@ class AutoTicketPlugin(BasePlugin):
                 break
             seen_cursors.add(str(next_id))
             start_from = str(next_id)
-            time.sleep(0.75)
+            time.sleep(2.0)
         return all_orders
 
     def _is_order_excluded(self, item: dict[str, Any]) -> str:
@@ -668,7 +764,14 @@ class AutoTicketPlugin(BasePlugin):
             self.cached_overdue = overdue
             self.config["last_check_at"] = now
             self._persist_all()
-        self._add_log(f"Проверка заказов завершена: просроченных (>{min_age_hours}ч) — {len(overdue)}")
+        scan_warn = str(getattr(self, "_last_scan_warning", "") or "").strip()
+        if scan_warn:
+            self._add_log(
+                f"Частичная проверка заказов ({scan_warn}): просроченных (>{min_age_hours}ч) — {len(overdue)}",
+                "WARN",
+            )
+        else:
+            self._add_log(f"Проверка заказов завершена: просроченных (>{min_age_hours}ч) — {len(overdue)}")
         return self.get_state()
 
     # --------------------------------------------------------------- Ticket Sending
@@ -755,6 +858,8 @@ class AutoTicketPlugin(BasePlugin):
                     self.config["last_auto_send_at"] = now_done
             else:
                 self.support_error = err_msg
+                if mode == "auto":
+                    self.config["last_auto_send_at"] = now_done
             self._persist_all()
 
         orders_str = ", ".join(f"#{oid}" for oid in target_ids)
@@ -805,11 +910,24 @@ class AutoTicketPlugin(BasePlugin):
                 now = time.time()
                 check_sec = max(60, int(self.config.get("check_interval_minutes") or 5) * 60)
                 last_chk = float(self.config.get("last_check_at") or 0.0)
-                if (now - last_chk) >= check_sec:
+                next_allowed = float(getattr(self, "_next_bg_scan_allowed_at", 0.0) or 0.0)
+                if now >= next_allowed and (now - last_chk) >= check_sec:
                     try:
                         await self.scan_overdue_orders()
+                        self._next_bg_scan_allowed_at = 0.0
                     except Exception as exc:
-                        self._add_log(f"Пропущена проверка заказов: {exc}", "WARN")
+                        err_text = str(exc) or exc.__class__.__name__
+                        fail_now = time.time()
+                        is_rate_limit = ("429" in err_text) or ("ограничил" in err_text.lower())
+                        cooldown_sec = max(check_sec, 300) if is_rate_limit else check_sec
+                        self._next_bg_scan_allowed_at = fail_now + cooldown_sec
+                        async with self._lock:
+                            self.config["last_check_at"] = fail_now
+                            self._persist_all()
+                        self._add_log(
+                            f"Пропущена проверка заказов (пауза {max(1, round(cooldown_sec / 60))} мин): {err_text}",
+                            "WARN",
+                        )
 
                 if self.config.get("auto_send_enabled"):
                     auto_sec = max(300, int(self.config.get("auto_send_interval_minutes") or 60) * 60)
@@ -821,8 +939,9 @@ class AutoTicketPlugin(BasePlugin):
                             pass
                         except Exception as exc:
                             self._add_log(f"Ошибка автоотправки тикета: {exc}", "WARN")
+                await asyncio.sleep(30)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 self._add_log(f"Ошибка цикла AutoTicket: {exc}", "WARN")
-            await asyncio.sleep(30)
+                await asyncio.sleep(30)

@@ -55,13 +55,40 @@ async def autoticket_update_config(req: ConfigPatchReq, request: Request) -> dic
     return p.update_config(req.patch)
 
 
+def _raise_http_for_exc(exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        raise exc
+    msg = str(exc) or exc.__class__.__name__
+    low = msg.lower()
+    sc = getattr(exc, "status_code", None)
+    if sc is None:
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            sc = getattr(resp, "status_code", None)
+    if sc == 429 or "429" in msg or "too many requests" in low or "ограничил запросы" in low:
+        detail = msg if isinstance(exc, ValueError) else (
+            "FunPay временно ограничил запросы (429 Too Many Requests). Подождите 1–2 минуты или проверьте прокси."
+        )
+        raise HTTPException(status_code=429, detail=detail) from exc
+    if isinstance(exc, ValueError):
+        if "на паузе" in low or "таймаут/сеть" in low:
+            raise HTTPException(status_code=503, detail=msg) from exc
+        raise HTTPException(status_code=400, detail=msg) from exc
+    if sc in (401, 403, 428) or "428" in msg or "unauthorized" in low:
+        raise HTTPException(
+            status_code=503,
+            detail=f"FunPay отклонил запрос ({sc or 428}). Проверьте golden_key, User-Agent и прокси.",
+        ) from exc
+    raise HTTPException(status_code=503, detail=f"Ошибка связи с FunPay: {msg[:240]}") from exc
+
+
 @router.post("/test-connection")
 async def autoticket_test_connection(request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
     try:
         return await p.test_support_connection()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_http_for_exc(exc)
 
 
 @router.post("/scan")
@@ -69,8 +96,8 @@ async def autoticket_scan_overdue(request: Request) -> dict[str, Any]:
     p = _get_plugin(request)
     try:
         return await p.scan_overdue_orders()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_http_for_exc(exc)
 
 
 @router.post("/send")
@@ -83,8 +110,8 @@ async def autoticket_send_ticket(req: SendTicketReq, request: Request) -> dict[s
             respect_cooldown=bool(req.respect_cooldown),
             message_override=req.message_override,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_http_for_exc(exc)
 
 
 @router.post("/cooldown/clear")

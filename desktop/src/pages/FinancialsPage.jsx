@@ -244,14 +244,17 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   const reqId = useRef(0);
   const wasSyncRunningRef = useRef(false);
 
+  const targetPeriodKey = range.start ? `custom:${range.start}:${range.end || range.start}` : period;
+
   const load = useCallback(
     async (silent = false) => {
       const id = ++reqId.current;
+      const reqKey = range.start ? `custom:${range.start}:${range.end || range.start}` : period;
       if (!silent) setLoading(true);
       try {
         const res = await getFinanceOverview(range.start ? { start: range.start, end: range.end } : { period });
         if (id !== reqId.current) return;
-        setData(res);
+        setData({ ...res, _reqKey: reqKey });
         if (res?.sync_status) {
           setSyncLive(res.sync_status);
         }
@@ -325,28 +328,31 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
     }
   };
 
-  const cur = data?.current;
-  const deltas = data?.deltas || {};
-  const platforms = data?.platforms || [];
+  const periodMatches = Boolean(data && data._reqKey === targetPeriodKey);
+  const viewData = periodMatches ? data : null;
+  const viewLoading = loading || (!periodMatches && !error);
+  const cur = viewData?.current;
+  const deltas = viewData?.deltas || {};
+  const platforms = viewData?.platforms || data?.platforms || [];
   const totalPlatformRevenue = platforms.reduce((s, p) => s + Number(p.revenue || 0), 0);
   const connectedAccounts = platforms.reduce((s, p) => s + Number(p.accounts || 0), 0);
-  const balanceTotal = data?.balance?.total ?? profile?.balance ?? 0;
+  const balanceTotal = viewData?.balance?.total ?? data?.balance?.total ?? profile?.balance ?? 0;
   const periodLabel = range.start
     ? `${range.start} — ${range.end || range.start}`
     : PERIODS.find(([id]) => id === period)?.[1];
 
   const ops = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (data?.operations || []).filter((o) => {
+    return (viewData?.operations || []).filter((o) => {
       if (statusFilter !== "all" && o.status !== statusFilter) return false;
       if (platformFilter !== "all" && o.platform !== platformFilter) return false;
       if (q && !`${o.id} ${o.title} ${o.buyer}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [data, query, statusFilter, platformFilter]);
+  }, [viewData, query, statusFilter, platformFilter]);
 
   const exportCsv = () => {
-    if (!data) return;
+    if (!viewData || !cur) return;
     const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const lines = [
       ["Отчёт по доходу", periodLabel].map(esc).join(";"),
@@ -357,7 +363,7 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
       ["Возвраты", cur.refunds_amount].map(esc).join(";"),
       "",
       ["ID", "Товар", "Покупатель", "Площадка", "Сумма", "Валюта", "Статус", "Дата"].map(esc).join(";"),
-      ...data.operations.map((o) =>
+      ...(viewData.operations || []).map((o) =>
         [o.id, o.title, o.buyer, o.platform_label, o.amount, o.currency, STATUS_META[o.status]?.label, dateTime(o.date)]
           .map(esc)
           .join(";")
@@ -386,7 +392,7 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
     ["📊", "Отчёт по доходу", "Скачать CSV за период", exportCsv],
   ];
 
-  const topProducts = data?.top_products || [];
+  const topProducts = viewData?.top_products || [];
   const maxTopRev = Math.max(...topProducts.map((t) => Number(t.revenue || 0)), 1);
 
   return (
@@ -486,7 +492,7 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           </div>
           <button
             type="button"
-            disabled={!data}
+            disabled={!viewData || viewLoading}
             onClick={exportCsv}
             className={`${card} h-10 px-4 text-xs font-medium text-zinc-200 hover:text-white hover:border-violet-400/50 disabled:opacity-40`}
           >
@@ -587,11 +593,11 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           label={`Выручка (${periodLabel})`}
           value={money(cur?.revenue)}
           delta={deltas.revenue}
-          loading={loading && !data}
+          loading={viewLoading}
           hint={cur?.pending_amount ? `+ ${money(cur.pending_amount)} в обработке` : "Только завершённые заказы"}
         />
-        <StatCard icon="🛒" label="Заказов" value={cur?.orders ?? 0} delta={deltas.orders} loading={loading && !data} hint={`Завершено: ${cur?.completed_orders ?? 0}`} />
-        <StatCard icon="🧾" label="Средний чек" value={money(cur?.average_check)} delta={deltas.average_check} loading={loading && !data} hint="По завершённым заказам" />
+        <StatCard icon="🛒" label="Заказов" value={cur?.orders ?? 0} delta={deltas.orders} loading={viewLoading} hint={`Завершено: ${cur?.completed_orders ?? 0}`} />
+        <StatCard icon="🧾" label="Средний чек" value={money(cur?.average_check)} delta={deltas.average_check} loading={viewLoading} hint="По завершённым заказам" />
       </div>
 
       {/* ---------- Chart + Donut ---------- */}
@@ -603,15 +609,15 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
             </div>
             <div className="text-[11px] text-zinc-500">{periodLabel} • завершённые заказы</div>
           </div>
-          {loading && !data ? (
+          {viewLoading ? (
             <Skel className="h-[230px] w-full" />
-          ) : (data?.chart || []).every((d) => !d.revenue) ? (
+          ) : (viewData?.chart || []).every((d) => !d.revenue) ? (
             <div className="h-[230px] flex flex-col items-center justify-center text-center gap-1">
               <div className="text-2xl opacity-60">📉</div>
               <div className="text-xs text-zinc-400">Нет завершённых продаж за выбранный период</div>
             </div>
           ) : (
-            <RevenueChart data={data.chart} />
+            <RevenueChart data={viewData.chart} />
           )}
         </div>
 
@@ -620,7 +626,7 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
             <span className="text-pink-300">{isAccountMode ? "🏆" : "◔"}</span>{" "}
             {isAccountMode ? "Топ товаров аккаунта" : "Выручка по площадкам"}
           </div>
-          {loading && !data ? (
+          {viewLoading ? (
             <div className="flex items-center gap-5">
               <Skel className="w-[168px] h-[168px] !rounded-full" />
               <div className="flex-1 space-y-3">
@@ -839,7 +845,7 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05]">
-                {loading && !data
+                {viewLoading
                   ? [0, 1, 2, 3, 4].map((i) => (
                       <tr key={i}>
                         <td colSpan={6} className="py-2.5">
@@ -881,9 +887,9 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
                     })}
               </tbody>
             </table>
-            {!loading && data && ops.length === 0 && (
+            {!viewLoading && viewData && ops.length === 0 && (
               <div className="py-10 text-center text-xs text-zinc-500">
-                {(data.operations || []).length ? "Нет операций по заданным фильтрам" : "Операций за этот период пока нет"}
+                {(viewData.operations || []).length ? "Нет операций по заданным фильтрам" : "Операций за этот период пока нет"}
               </div>
             )}
           </div>

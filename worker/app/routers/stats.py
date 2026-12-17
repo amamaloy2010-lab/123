@@ -335,7 +335,7 @@ async def sync_all_funpay_history_bg(account_id: int | None = None, *, force: bo
                     start_from = next_id
                     await _upsert_setting(db, cursor_key, next_id)
                     await db.commit()
-                    await asyncio.sleep(0.9)
+                    await asyncio.sleep(1.6)
 
                 if reached_end:
                     await _upsert_setting(db, flag_key, datetime.now(timezone.utc).isoformat())
@@ -408,8 +408,13 @@ async def get_finance_overview(
         )
         period = "custom"
     else:
-        days = FINANCE_PERIODS.get(period)
-        range_start = None if days is None else now - timedelta(days=days)
+        if period == "day":
+            msk_tz = timezone(timedelta(hours=3))
+            today_msk = now.astimezone(msk_tz).replace(hour=0, minute=0, second=0, microsecond=0)
+            range_start = today_msk.astimezone(timezone.utc)
+        else:
+            days = FINANCE_PERIODS.get(period)
+            range_start = None if days is None else now - timedelta(days=days)
 
     def in_range(r, a: datetime | None, b: datetime) -> bool:
         ts = _aware(r.updated_at)
@@ -419,7 +424,7 @@ async def get_finance_overview(
     cur = _metrics(cur_rows)
     prev = None
     if range_start is not None:
-        span = range_end - range_start
+        span = timedelta(days=1) if period == "day" else (range_end - range_start)
         prev_rows = [r for r in all_rows if in_range(r, range_start - span, range_start)]
         prev = _metrics(prev_rows)
 
