@@ -375,6 +375,15 @@ export function PulseProvider({ children }) {
             writeJson("cache_fp_lots", next);
             return next;
           });
+        } else if (["discover", "discover_done", "import"].includes(data?.action)) {
+          getLots(false)
+            .then((fresh) => {
+              if (fresh && Array.isArray(fresh.lots)) {
+                setLotsData(fresh);
+                writeJson("cache_fp_lots", fresh);
+              }
+            })
+            .catch(() => {});
         }
       });
 

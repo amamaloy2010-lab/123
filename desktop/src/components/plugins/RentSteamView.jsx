@@ -36,6 +36,7 @@ import {
 } from "../../api/pluginsApi";
 import { createClient, formatWorkerError } from "../../api/workerApi";
 import { usePulse } from "../../context/PulseContext";
+import FunPayLotDiscoveryBar, { mergeAvailableLots } from "./FunPayLotDiscoveryBar";
 
 function Modal({ onClose, maxWidth = "max-w-xl", children }) {
   return createPortal(
@@ -331,23 +332,16 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
       load(true);
     }
   }, [nowSec, tab, accInfoModalId, state?.server_now, accounts]);
-  const availableLots = useMemo(() => {
-    const sLots = state?.available_lots || [];
-    if (sLots.length > 0) return sLots;
-    return (lotsData?.lots || []).map((l) => ({
-      id: String(l.id || ""),
-      title: String(l.title || l.description || ""),
-      subcategory: String(l.subcategory || ""),
-      price: Number(l.price || 0),
-      active: Boolean(l.active),
-    })).filter((l) => l.id);
-  }, [state?.available_lots, lotsData?.lots]);
+  const availableLots = useMemo(
+    () => mergeAvailableLots(state?.available_lots, lotsData?.lots),
+    [state?.available_lots, lotsData?.lots]
+  );
   const stats = state?.stats || {};
 
   const refreshFunPayLots = async () => {
     setLoadingLots(true);
     try {
-      const { data } = await createClient().get("/api/lots", { params: { refresh: true }, timeout: 25000 });
+      const { data } = await createClient().get("/api/lots", { params: { refresh: true }, timeout: 45000 });
       if (data?.lots) setLotsData?.(data);
       await load(true);
     } catch (e) {
@@ -2701,7 +2695,7 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
               <div className="text-[#22C55E] font-semibold">Шаг 1 · Подгруппы лотов</div>
               <div className="text-zinc-400">
                 Во вкладке «Подгруппы лотов» создайте тарифы по играм (напр. <code className="text-white">CS 2</code>,{" "}
-                <code className="text-white">Rust</code>) и отметьте галочками ваши лоты FunPay.
+                <code className="text-white">Rust</code>) и выберите ваши лоты FunPay. Если нужные выключенные лоты не видны, нажмите <span className="text-[#22C55E]">🔍 Найти скрытые лоты</span> или добавьте категорию по ссылке.
               </div>
             </div>
             <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
@@ -3127,15 +3121,20 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                   {loadingLots ? "Загрузка..." : "🔄 Загрузить лоты FunPay"}
                 </button>
               </div>
-              <input value={lotSearch} onChange={(e) => setLotSearch(e.target.value)} placeholder="Поиск по вашим лотам..." className={inputCls} />
-              <div className="max-h-36 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+              <FunPayLotDiscoveryBar
+                compact
+                onLotsUpdated={() => load(true)}
+                onNotify={(m) => setNotice(m)}
+              />
+              <input value={lotSearch} onChange={(e) => setLotSearch(e.target.value)} placeholder="Поиск по лотам и категориям FunPay..." className={inputCls} />
+              <div className="max-h-40 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
                 {availableLots.length === 0 ? (
                   <div className="text-[11px] text-zinc-500 py-2 text-center">
-                    Нажмите «🔄 Загрузить лоты FunPay» выше для выбора лотов
+                    Нажмите «🔄 Загрузить лоты FunPay» или «🔍 Найти скрытые лоты» выше для выбора лотов
                   </div>
                 ) : (
                   availableLots
-                    .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
+                    .filter((l) => !lotSearch.trim() || `${l.title} ${l.subcategory || ""} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
                     .map((l) => {
                       const checked = (grpModal.lot_ids || []).some((x) => String(x.id) === String(l.id));
                       return (
@@ -3155,7 +3154,13 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                               : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
                           }`}
                         >
-                          <span className="truncate flex-1">{l.title}</span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate">{l.title}</div>
+                            {l.subcategory && <div className="text-[10px] text-zinc-500 truncate">{l.subcategory}</div>}
+                          </div>
+                          {!l.active && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
+                          )}
                           {checked && (
                             <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">
                               ✓ Выбран
@@ -3378,18 +3383,23 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     {loadingLots ? "Загрузка..." : "🔄 Загрузить лоты"}
                   </button>
                 </div>
+                <FunPayLotDiscoveryBar
+                  compact
+                  onLotsUpdated={() => load(true)}
+                  onNotify={(m) => setNotice(m)}
+                />
                 <input
                   value={lotSearch}
                   onChange={(e) => setLotSearch(e.target.value)}
-                  placeholder="Поиск лота (оставьте пустым, чтобы брать все лоты подгруппы)..."
+                  placeholder="Поиск лота или категории (пусто = все лоты подгруппы)..."
                   className={inputCls}
                 />
-                <div className="max-h-28 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+                <div className="max-h-32 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
                   {availableLots.length === 0 ? (
-                    <div className="text-[11px] text-zinc-500 py-1.5 text-center">Нажмите «🔄 Загрузить лоты» выше</div>
+                    <div className="text-[11px] text-zinc-500 py-1.5 text-center">Нажмите «🔄 Загрузить лоты» или «🔍 Найти скрытые лоты» выше</div>
                   ) : (
                     availableLots
-                      .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
+                      .filter((l) => !lotSearch.trim() || `${l.title} ${l.subcategory || ""} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
                       .map((l) => {
                         const checked = (accModal.lot_ids || []).some((x) => String(x.id) === String(l.id));
                         return (
@@ -3409,7 +3419,13 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                                 : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
                             }`}
                           >
-                            <span className="truncate flex-1">{l.title}</span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate">{l.title}</div>
+                              {l.subcategory && <div className="text-[10px] text-zinc-500 truncate">{l.subcategory}</div>}
+                            </div>
+                            {!l.active && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
+                            )}
                             {checked && (
                               <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">
                                 ✓ Выбран

@@ -176,6 +176,29 @@ export async function setGlobalHide(hidden) {
   return data;
 }
 
+export async function discoverAllLots(mode = "all", onlyUnscanned = false, stop = false) {
+  const { data } = await createClient().post("/api/lots/discover", {
+    mode,
+    only_unscanned: onlyUnscanned,
+    stop,
+  });
+  return data;
+}
+
+export async function getLotsDiscoverStatus() {
+  const { data } = await createClient().get("/api/lots/discover-status");
+  return data;
+}
+
+export async function importLotSource(source) {
+  const { data } = await createClient().post(
+    "/api/lots/import-source",
+    { source },
+    { timeout: 30000 }
+  );
+  return data;
+}
+
 // Chats
 export async function getChats(refresh = false) {
   const { data } = await createClient().get("/api/chats", {

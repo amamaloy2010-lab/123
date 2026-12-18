@@ -839,35 +839,9 @@ class SteamRentalPlugin(BasePlugin):
 
         available_lots: list[dict[str, Any]] = []
         try:
-            from app.cache import get_cache  # noqa: PLC0415
+            from app.routers.lots import load_cached_lots_snapshot  # noqa: PLC0415
 
-            cached_lots = get_cache("lots") or {}
-            raw_list = cached_lots.get("lots") if isinstance(cached_lots.get("lots"), list) else []
-            if not raw_list:
-                # Fallback: читаем сохранённый профиль лотов с диска (lots_store_*.json)
-                worker_data_dir = DATA_DIR.parent
-                for store_file in sorted(worker_data_dir.glob("lots_store_*.json")):
-                    try:
-                        store_data = json.loads(store_file.read_text(encoding="utf-8"))
-                        lbs = store_data.get("lots_by_subcat") or {}
-                        for cat_lots in lbs.values():
-                            if isinstance(cat_lots, list):
-                                raw_list.extend(cat_lots)
-                        if raw_list:
-                            break
-                    except Exception:
-                        pass
-            available_lots = [
-                {
-                    "id": str(l.get("id") or ""),
-                    "title": str(l.get("title") or l.get("description") or ""),
-                    "subcategory": str(l.get("subcategory") or ""),
-                    "price": float(l.get("price") or 0.0),
-                    "active": bool(l.get("active")),
-                }
-                for l in raw_list
-                if isinstance(l, dict) and l.get("id")
-            ]
+            available_lots = load_cached_lots_snapshot()
         except Exception:
             pass
 

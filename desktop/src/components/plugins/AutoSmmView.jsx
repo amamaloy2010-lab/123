@@ -16,7 +16,9 @@ import {
   updateAutoSmmConfig,
 } from "../../api/pluginsApi";
 import { formatWorkerError } from "../../api/workerApi";
+import { usePulse } from "../../context/PulseContext";
 import NumberInput from "../NumberInput";
+import FunPayLotDiscoveryBar, { mergeAvailableLots } from "./FunPayLotDiscoveryBar";
 
 const TABS = [
   { id: "overview", label: "Обзор и заказы", icon: "📈" },
@@ -106,6 +108,8 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
   const [lotSearch, setLotSearch] = useState("");
   const [loadingLots, setLoadingLots] = useState(false);
   const [showTplAdvanced, setShowTplAdvanced] = useState(false);
+  const [showSecondaryApi, setShowSecondaryApi] = useState(false);
+  const [showSettingsAdvanced, setShowSettingsAdvanced] = useState(false);
   const stateGenRef = useRef(0);
 
   const setBanner = (text, type = "success") => {
@@ -152,14 +156,29 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
     return () => clearInterval(t);
   }, [load]);
 
+  const { lotsData } = usePulse();
   const cfg = draft || state?.config || {};
   const enabled = Boolean(state?.config?.enabled ?? cfg.enabled);
   const stats = state?.stats || {};
   const runtime = state?.runtime || {};
   const orders = state?.orders || [];
   const logs = state?.logs || [];
-  const availableLots = Array.isArray(state?.available_lots) ? state.available_lots : [];
+  const availableLots = useMemo(
+    () => mergeAvailableLots(state?.available_lots, lotsData?.lots),
+    [state?.available_lots, lotsData?.lots]
+  );
   const boundLots = Array.isArray(cfg.lot_ids) ? cfg.lot_ids : [];
+  const hasApi1 = Boolean(runtime.api1_configured);
+  const hasApi2 = Boolean(runtime.api2_configured);
+  const hasBothApis = hasApi1 && hasApi2;
+  const defaultSlot = !hasApi1 && hasApi2 ? "api2" : "api1";
+
+  useEffect(() => {
+    if (!hasBothApis) {
+      setManualSlot(defaultSlot);
+      setServiceSlot(defaultSlot);
+    }
+  }, [hasBothApis, defaultSlot]);
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -279,9 +298,10 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
     const entry = {
       id: lid,
       title: String(lot.title || ""),
-      api_slot: slot,
+      api_slot: hasBothApis ? slot : defaultSlot,
       service_id: Number(service.service),
       service_name: String(service.name || ""),
+      refill_supported: Boolean(service.refill),
       multiplier: mult,
     };
     const exists = boundLots.some((x) => String(x.id) === lid);
@@ -408,7 +428,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
               </span>
             </div>
             <p className="text-[11px] text-zinc-400">
-              Автонакрутка через SMM Panel API v2 (API 1 + API 2) с подтверждением ссылки и контролем статусов
+              Автонакрутка через SMM Panel API v2{hasBothApis ? " (API 1 + API 2)" : ""} с подтверждением ссылки и контролем статусов
             </p>
           </div>
         </div>
@@ -465,7 +485,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
       )}
 
       {/* KPIs */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className={`grid grid-cols-1 gap-3 ${hasBothApis || hasApi2 ? "sm:grid-cols-2 lg:grid-cols-4" : "sm:grid-cols-3"}`}>
         <div className={cardCls}>
           <div className="text-[11px] text-zinc-400">Выполнено и в работе</div>
           <div className="text-2xl font-bold text-[#22C55E] mt-1 tabular-nums">
@@ -475,32 +495,36 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
             Всего накручено: {stats.total_units ?? 0} шт. · Прибыль: {stats.total_profit_rub ?? 0} ₽
           </div>
         </div>
-        <div className={cardCls}>
-          <div className="text-[11px] text-zinc-400">API 1 (`ID:`)</div>
-          <div className="text-2xl font-bold text-cyan-300 mt-1 tabular-nums">
-            {runtime.api1_balance?.balance !== undefined
-              ? `${runtime.api1_balance.balance} ${runtime.api1_balance.currency}`
-              : runtime.api1_configured
-              ? "Настроен"
-              : "Не настроен"}
+        {(!hasApi2 || hasApi1) && (
+          <div className={cardCls}>
+            <div className="text-[11px] text-zinc-400">{hasBothApis ? "Баланс API 1" : "Баланс SMM API"}</div>
+            <div className="text-2xl font-bold text-cyan-300 mt-1 tabular-nums">
+              {runtime.api1_balance?.balance !== undefined
+                ? `${runtime.api1_balance.balance} ${runtime.api1_balance.currency}`
+                : runtime.api1_configured
+                ? "Настроен"
+                : "Не настроен"}
+            </div>
+            <div className="text-[10px] text-zinc-500 mt-0.5 truncate">
+              {runtime.api1_balance?.error || cfg.api_url || "Укажите URL и API KEY во вкладке API"}
+            </div>
           </div>
-          <div className="text-[10px] text-zinc-500 mt-0.5 truncate">
-            {runtime.api1_balance?.error || cfg.api_url || "Укажите URL и API KEY во вкладке API"}
+        )}
+        {hasApi2 && (
+          <div className={cardCls}>
+            <div className="text-[11px] text-zinc-400">{hasBothApis ? "Баланс API 2" : "Баланс SMM API"}</div>
+            <div className="text-2xl font-bold text-indigo-300 mt-1 tabular-nums">
+              {runtime.api2_balance?.balance !== undefined
+                ? `${runtime.api2_balance.balance} ${runtime.api2_balance.currency}`
+                : runtime.api2_configured
+                ? "Настроен"
+                : "Не задан"}
+            </div>
+            <div className="text-[10px] text-zinc-500 mt-0.5 truncate">
+              {runtime.api2_balance?.error || cfg.api_url_2 || "Дополнительная SMM-панель"}
+            </div>
           </div>
-        </div>
-        <div className={cardCls}>
-          <div className="text-[11px] text-zinc-400">API 2 (`ID2:`, опц.)</div>
-          <div className="text-2xl font-bold text-indigo-300 mt-1 tabular-nums">
-            {runtime.api2_balance?.balance !== undefined
-              ? `${runtime.api2_balance.balance} ${runtime.api2_balance.currency}`
-              : runtime.api2_configured
-              ? "Настроен"
-              : "Не задан"}
-          </div>
-          <div className="text-[10px] text-zinc-500 mt-0.5 truncate">
-            {runtime.api2_balance?.error || cfg.api_url_2 || "Резервная SMM-панель"}
-          </div>
-        </div>
+        )}
         <div className={cardCls}>
           <div className="text-[11px] text-zinc-400">Ожидают / Внимание</div>
           <div className="text-2xl font-bold text-amber-300 mt-1 tabular-nums">
@@ -540,24 +564,26 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-sm font-semibold text-white">⚡ Ручной запуск накрутки</div>
-                <div className="text-[11px] text-zinc-400">Прямая отправка заказа в выбранную SMM-панель (без FunPay-заказа)</div>
+                <div className="text-[11px] text-zinc-400">Прямая отправка заказа в подключённую SMM-панель (без FunPay-заказа)</div>
               </div>
-              <div className="flex items-center gap-1.5">
-                {["api1", "api2"].map((slot) => (
-                  <button
-                    key={slot}
-                    type="button"
-                    onClick={() => setManualSlot(slot)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] border ${
-                      manualSlot === slot
-                        ? "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#22C55E]"
-                        : "bg-[#09090B] border-[#23232A] text-zinc-400"
-                    }`}
-                  >
-                    {slot === "api1" ? "API 1" : "API 2"}
-                  </button>
-                ))}
-              </div>
+              {hasBothApis && (
+                <div className="flex items-center gap-1.5">
+                  {["api1", "api2"].map((slot) => (
+                    <button
+                      key={slot}
+                      type="button"
+                      onClick={() => setManualSlot(slot)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] border ${
+                        manualSlot === slot
+                          ? "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#22C55E]"
+                          : "bg-[#09090B] border-[#23232A] text-zinc-400"
+                      }`}
+                    >
+                      {slot === "api1" ? "API 1" : "API 2"}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-[120px_1fr_120px_auto] gap-2.5 items-center">
@@ -649,7 +675,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                           <span className={`px-2 py-0.5 rounded-full text-[10px] border ${badge.cls}`}>{badge.label}</span>
                           <span className="text-xs font-semibold text-white">#{o.order_id}</span>
                           <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-cyan-300">
-                            {(o.api_slot || "api1").toUpperCase()} · #{o.service_id}
+                            {hasBothApis ? `${(o.api_slot || "api1").toUpperCase()} · #${o.service_id}` : `Услуга #${o.service_id}`}
                           </span>
                           <span className="text-xs text-amber-300 font-semibold">{o.amount} шт.</span>
                           {o.smm_order_id && (
@@ -822,32 +848,34 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 type="button"
                 onClick={() => {
                   setField("api_url", "https://twiboost.com/api/v2");
-                  setBanner("URL https://twiboost.com/api/v2 подставлен в API 1 — вставьте свой API KEY и нажмите Сохранить", "info");
+                  setBanner("URL https://twiboost.com/api/v2 подставлен — вставьте свой API KEY и нажмите Сохранить", "info");
                 }}
                 className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50 whitespace-nowrap"
               >
-                ⚡ Подставить URL в API 1
+                ⚡ Подставить URL
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-            {/* API 1 */}
-            <div className={`${cardCls} space-y-3`}>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-white">🔌 Основная SMM-панель (API 1)</h3>
-                  <div className="text-[11px] text-zinc-400">Используется для лотов с тегом <code className="text-cyan-300">ID:</code> или слотом API 1</div>
+          {/* Primary API */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white">🔌 Основная SMM-панель</h3>
+                <div className="text-[11px] text-zinc-400">
+                  Используется по умолчанию для всех привязанных лотов и тега <code className="text-cyan-300">ID:</code>
                 </div>
-                <button
-                  type="button"
-                  disabled={loadingServices || busy}
-                  onClick={() => handleLoadServices("api1")}
-                  className="px-2.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50"
-                >
-                  📋 Услуги API 1
-                </button>
               </div>
+              <button
+                type="button"
+                disabled={loadingServices || busy}
+                onClick={() => handleLoadServices("api1")}
+                className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50"
+              >
+                {hasBothApis ? "📋 Услуги API 1" : "📋 Загрузить услуги"}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               <div>
                 <label className="text-[11px] text-zinc-400">API URL (обычно заканчивается на `/api/v2`)</label>
                 <input
@@ -865,7 +893,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                   {cfg.has_api_key && (
                     <button
                       type="button"
-                      onClick={() => clearAutoSmmSecret("api_key").then((s) => applyState(s, "API KEY 1 удалён", "info"))}
+                      onClick={() => clearAutoSmmSecret("api_key").then((s) => applyState(s, "API KEY удалён", "info"))}
                       className="text-[10px] text-rose-400 hover:underline"
                     >
                       Очистить ключ
@@ -877,14 +905,14 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                     type="password"
                     value={newApiKey1}
                     onChange={(e) => setNewApiKey1(e.target.value)}
-                    placeholder={cfg.has_api_key ? "Вставьте новый ключ для замены" : "Вставьте API KEY панели 1"}
+                    placeholder={cfg.has_api_key ? "Вставьте новый ключ для замены" : "Вставьте API KEY панели"}
                     className={inputCls}
                   />
                   <button
                     type="button"
                     disabled={busy || !newApiKey1.trim()}
                     onClick={async () => {
-                      await saveConfig({ api_url: cfg.api_url || "", api_key: newApiKey1.trim() }, "✅ API 1 сохранён");
+                      await saveConfig({ api_url: cfg.api_url || "", api_key: newApiKey1.trim() }, "✅ SMM API сохранён");
                       setNewApiKey1("");
                     }}
                     className="px-3 py-1.5 rounded-xl bg-[#22C55E]/15 border border-[#22C55E]/40 text-xs text-[#22C55E] shrink-0"
@@ -894,80 +922,110 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 </div>
               </div>
             </div>
+          </div>
 
-            {/* API 2 */}
-            <div className={`${cardCls} space-y-3`}>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-white">🔗 Дополнительная панель (API 2, опц.)</h3>
-                  <div className="text-[11px] text-zinc-400">Используется для лотов с тегом <code className="text-indigo-300">ID2:</code> или слотом API 2</div>
-                </div>
-                <button
-                  type="button"
-                  disabled={loadingServices || busy}
-                  onClick={() => handleLoadServices("api2")}
-                  className="px-2.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-indigo-300 hover:border-indigo-400/50"
-                >
-                  📋 Услуги API 2
-                </button>
-              </div>
+          {/* Collapsible Secondary API 2 & FX */}
+          <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowSecondaryApi((v) => !v)}
+              className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-[#16161B] transition"
+            >
               <div>
-                <label className="text-[11px] text-zinc-400">API URL 2</label>
-                <input
-                  value={cfg.api_url_2 || ""}
-                  onChange={(e) => setField("api_url_2", e.target.value)}
-                  placeholder="https://second-panel.com/api/v2"
-                  className={`${inputCls} mt-1 font-mono`}
-                />
-              </div>
-              <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] text-zinc-400">
-                    API KEY 2 {cfg.has_api_key_2 ? `(${cfg.api_key_2_masked})` : "(не задан)"}
-                  </label>
-                  {cfg.has_api_key_2 && (
-                    <button
-                      type="button"
-                      onClick={() => clearAutoSmmSecret("api_key_2").then((s) => applyState(s, "API KEY 2 удалён", "info"))}
-                      className="text-[10px] text-rose-400 hover:underline"
-                    >
-                      Очистить ключ
-                    </button>
+                <div className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
+                  <span>⚙️ Дополнительные настройки (вторая панель API 2 и курс USD)</span>
+                  {hasApi2 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-indigo-500/15 text-indigo-300 border border-indigo-400/30">
+                      API 2 подключён
+                    </span>
                   )}
                 </div>
-                <div className="flex gap-2 mt-1">
-                  <input
-                    type="password"
-                    value={newApiKey2}
-                    onChange={(e) => setNewApiKey2(e.target.value)}
-                    placeholder={cfg.has_api_key_2 ? "Вставьте новый ключ для замены" : "Вставьте API KEY панели 2"}
-                    className={inputCls}
-                  />
-                  <button
-                    type="button"
-                    disabled={busy || !newApiKey2.trim()}
-                    onClick={async () => {
-                      await saveConfig({ api_url_2: cfg.api_url_2 || "", api_key_2: newApiKey2.trim() }, "✅ API 2 сохранён");
-                      setNewApiKey2("");
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-indigo-500/20 border border-indigo-400/40 text-xs text-indigo-200 shrink-0"
-                  >
-                    Сохранить
-                  </button>
+                <div className="text-[10px] text-zinc-500 mt-0.5">
+                  Нужно только если подключаете второй резервный сайт (`ID2:`) или хотите задать ручной курс USD → RUB
                 </div>
               </div>
-              <div>
-                <label className="text-[11px] text-zinc-400">Резервный курс USD → RUB (если баланс панели в USD)</label>
-                <NumberInput
-                  value={cfg.usd_rub_rate ?? 95}
-                  min={1}
-                  fallback={95}
-                  allowFloat
-                  onChange={(v) => setField("usd_rub_rate", v)}
-                  className={`${inputCls} mt-1`}
-                />
+              <span className="text-xs text-zinc-400 shrink-0">{showSecondaryApi ? "▲ Скрыть" : "▼ Развернуть"}</span>
+            </button>
+
+            {showSecondaryApi && (
+              <div className="p-4 pt-3 border-t border-[#1F1F24] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold text-white">🔗 Дополнительная панель (API 2, опц.)</h4>
+                    <div className="text-[10px] text-zinc-400">
+                      Используется для лотов с тегом <code className="text-indigo-300">ID2:</code> или явного выбора API 2
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingServices || busy}
+                    onClick={() => handleLoadServices("api2")}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-indigo-300 hover:border-indigo-400/50"
+                  >
+                    📋 Услуги API 2
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-end">
+                  <div>
+                    <label className="text-[11px] text-zinc-400">API URL 2</label>
+                    <input
+                      value={cfg.api_url_2 || ""}
+                      onChange={(e) => setField("api_url_2", e.target.value)}
+                      placeholder="https://second-panel.com/api/v2"
+                      className={`${inputCls} mt-1 font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] text-zinc-400">
+                        API KEY 2 {cfg.has_api_key_2 ? `(${cfg.api_key_2_masked})` : "(не задан)"}
+                      </label>
+                      {cfg.has_api_key_2 && (
+                        <button
+                          type="button"
+                          onClick={() => clearAutoSmmSecret("api_key_2").then((s) => applyState(s, "API KEY 2 удалён", "info"))}
+                          className="text-[10px] text-rose-400 hover:underline"
+                        >
+                          Очистить
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex gap-2 mt-1">
+                      <input
+                        type="password"
+                        value={newApiKey2}
+                        onChange={(e) => setNewApiKey2(e.target.value)}
+                        placeholder={cfg.has_api_key_2 ? "Заменить API KEY 2" : "Вставьте API KEY панели 2"}
+                        className={inputCls}
+                      />
+                      <button
+                        type="button"
+                        disabled={busy || !newApiKey2.trim()}
+                        onClick={async () => {
+                          await saveConfig({ api_url_2: cfg.api_url_2 || "", api_key_2: newApiKey2.trim() }, "✅ API 2 сохранён");
+                          setNewApiKey2("");
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-indigo-500/20 border border-indigo-400/40 text-xs text-indigo-200 shrink-0"
+                      >
+                        Сохранить
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-zinc-400">Резервный курс USD → RUB</label>
+                    <NumberInput
+                      value={cfg.usd_rub_rate ?? 95}
+                      min={1}
+                      fallback={95}
+                      allowFloat
+                      onChange={(v) => setField("usd_rub_rate", v)}
+                      className={`${inputCls} mt-1`}
+                    />
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Services Browser */}
@@ -975,10 +1033,10 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-sm font-semibold text-white">
-                  📋 Каталог услуг панели ({serviceSlot === "api2" ? "API 2" : "API 1"})
+                  📋 Каталог услуг панели{hasBothApis ? ` (${serviceSlot === "api2" ? "API 2" : "API 1"})` : ""}
                 </div>
                 <div className="text-[11px] text-zinc-400">
-                  Загрузите список услуг прямо из API панели, чтобы быстро найти Service ID, лимиты min/max и цену за 1000
+                  Загрузите список услуг прямо из API панели, чтобы найти Service ID, цены и привязать к лоту в 1 клик
                 </div>
               </div>
               <input
@@ -993,7 +1051,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
               <div className="py-8 text-center text-xs text-zinc-400">Загрузка услуг с SMM-панели...</div>
             ) : services.length === 0 ? (
               <div className="py-8 text-center text-xs text-zinc-500">
-                Нажмите «📋 Услуги API 1» или «📋 Услуги API 2» выше после сохранения URL и ключа.
+                Нажмите «📋 {hasBothApis ? "Услуги API 1" : "Загрузить услуги"}» выше после сохранения URL и ключа.
               </div>
             ) : (
               <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1">
@@ -1055,24 +1113,33 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {runtime.api1_configured && (
+                {hasBothApis ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={loadingServices || busy}
+                      onClick={() => handleLoadServices("api1", false)}
+                      className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-emerald-300 hover:border-emerald-400/50"
+                    >
+                      📋 Услуги API 1 ({servicesBySlot.api1.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingServices || busy}
+                      onClick={() => handleLoadServices("api2", false)}
+                      className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-indigo-300 hover:border-indigo-400/50"
+                    >
+                      📋 Услуги API 2 ({servicesBySlot.api2.length})
+                    </button>
+                  </>
+                ) : (hasApi1 || hasApi2) && (
                   <button
                     type="button"
                     disabled={loadingServices || busy}
-                    onClick={() => handleLoadServices("api1", false)}
+                    onClick={() => handleLoadServices(defaultSlot, false)}
                     className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-emerald-300 hover:border-emerald-400/50"
                   >
-                    📋 Услуги API 1 ({servicesBySlot.api1.length})
-                  </button>
-                )}
-                {runtime.api2_configured && (
-                  <button
-                    type="button"
-                    disabled={loadingServices || busy}
-                    onClick={() => handleLoadServices("api2", false)}
-                    className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-indigo-300 hover:border-indigo-400/50"
-                  >
-                    📋 Услуги API 2 ({servicesBySlot.api2.length})
+                    📋 Загрузить услуги ({servicesBySlot[defaultSlot].length})
                   </button>
                 )}
                 {boundLots.length > 0 && (
@@ -1096,21 +1163,27 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
               </div>
             </div>
 
+            <FunPayLotDiscoveryBar
+              compact
+              onLotsUpdated={() => load(true)}
+              onNotify={(m, k) => setBanner(m, k)}
+            />
+
             <input
               value={lotSearch}
               onChange={(e) => setLotSearch(e.target.value)}
-              placeholder="🔍 Поиск по лотам FunPay..."
+              placeholder="🔍 Поиск по лотам и категориям FunPay (напр. Telegram)..."
               className={inputCls}
             />
 
-            <div className="max-h-40 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+            <div className="max-h-48 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
               {availableLots.length === 0 ? (
                 <div className="text-[11px] text-zinc-500 py-3 text-center">
-                  Нажмите «🔄 Загрузить лоты», чтобы привязать конкретные лоты (не забудьте «💾 Сохранить»).
+                  Нажмите «🔄 Загрузить лоты» или «🔍 Найти скрытые лоты», чтобы привязать конкретные лоты (не забудьте «💾 Сохранить»).
                 </div>
               ) : (
                 availableLots
-                  .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
+                  .filter((l) => !lotSearch.trim() || `${l.title} ${l.subcategory || ""} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
                   .map((l) => {
                     const checked = boundLots.some((x) => String(x.id) === String(l.id));
                     return (
@@ -1124,7 +1197,13 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                             : "border-transparent bg-transparent text-zinc-300 hover:bg-[#18181B]"
                         }`}
                       >
-                        <span className="truncate flex-1">{l.title}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate">{l.title}</div>
+                          {l.subcategory && <div className="text-[10px] text-zinc-500 truncate">{l.subcategory}</div>}
+                        </div>
+                        {!l.active && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
+                        )}
                         {checked && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">✓ Привязан</span>
                         )}
@@ -1142,7 +1221,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 </div>
                 <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
                   {boundLots.map((b) => {
-                    const slot = b.api_slot === "api2" ? "api2" : "api1";
+                    const slot = hasBothApis ? (b.api_slot === "api2" ? "api2" : "api1") : defaultSlot;
                     const slotServices = servicesBySlot[slot] || [];
                     const svcLabel = b.service_name || findServiceName(slot, b.service_id);
                     const pickerOpen = lotPickerOpenId === String(b.id);
@@ -1174,13 +1253,15 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => updateBoundLotFields(b.id, { api_slot: slot === "api2" ? "api1" : "api2" })}
-                            className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[10px] text-cyan-300 shrink-0"
-                          >
-                            {slot === "api2" ? "API 2" : "API 1"}
-                          </button>
+                          {hasBothApis && (
+                            <button
+                              type="button"
+                              onClick={() => updateBoundLotFields(b.id, { api_slot: slot === "api2" ? "api1" : "api2" })}
+                              className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[10px] text-cyan-300 shrink-0"
+                            >
+                              {slot === "api2" ? "API 2" : "API 1"}
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={loadingServices}
@@ -1277,6 +1358,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                                       updateBoundLotFields(b.id, {
                                         service_id: Number(s.service),
                                         service_name: String(s.name || ""),
+                                        refill_supported: Boolean(s.refill),
                                       });
                                       setLotPickerOpenId("");
                                     }}
@@ -1303,11 +1385,8 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
             <div className="space-y-2 pt-1">
               {[
                 ["require_confirmation", "Запрашивать подтверждение ссылки (+/-)", "После ссылки клиент подтверждает заказ знаком + или отменяет знаком -"],
-                ["allow_tg_private", "Разрешать приватные ссылки Telegram (/c/ и +)", "Если выкл — бот просит публичную ссылку на пост/канал"],
-                ["auto_refund_on_error", "Автовозврат при ошибке/отмене в SMM", "Вернёт деньги на FunPay, если панель отклонила или отменила заказ"],
-                ["auto_recreate_partial", "Пересоздавать остаток при Partial", "При частичном выполнении автоматически дозаказывает remains (до лимита попыток)"],
-                ["auto_refill", "Авто-рефилл завершённых заказов", "Периодически отправляет refill для выполненных заказов за последние 48 часов"],
-                ["notify_tg", "Уведомления в Telegram", "Отчёты с чистой прибылью, балансами и ошибками"],
+                ["auto_refund_on_error", "Автовозврат при отмене/ошибке в SMM", "По умолчанию выключен. Вкл = автоматически вернёт деньги на FunPay"],
+                ["notify_tg", "Уведомления в Telegram", "Отчёты с чистой прибылью, балансами, рефиллами и ошибками"],
               ].map(([key, title, desc]) => (
                 <div key={key} className="flex items-center justify-between gap-3 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5">
                   <div>
@@ -1319,27 +1398,79 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
               ))}
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-[11px] text-zinc-400">Интервал опроса статусов (сек.)</label>
-                <NumberInput
-                  value={cfg.poll_interval_sec ?? 60}
-                  min={20}
-                  fallback={60}
-                  onChange={(v) => setField("poll_interval_sec", v)}
-                  className={`${inputCls} mt-1`}
-                />
+            <div className="rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-white">♻️ Рефилл по команде покупателя в чате</div>
+                  <div className="text-[10px] text-zinc-500">
+                    Сам определяет заказ/услугу (по ID, названию или ссылке) или уточняет список при 2+ заказах
+                  </div>
+                </div>
+                <Switch checked={cfg.refill_command_enabled !== false} onChange={(v) => setField("refill_command_enabled", v)} />
               </div>
-              <div>
-                <label className="text-[11px] text-zinc-400">Макс. пересозданий Partial</label>
-                <NumberInput
-                  value={cfg.max_recreate_attempts ?? 3}
-                  min={1}
-                  fallback={3}
-                  onChange={(v) => setField("max_recreate_attempts", v)}
-                  className={`${inputCls} mt-1`}
-                />
-              </div>
+              {cfg.refill_command_enabled !== false && (
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-zinc-400 shrink-0">Команда:</span>
+                  <input
+                    value={cfg.refill_command ?? "#рефилл"}
+                    onChange={(e) => setField("refill_command", e.target.value)}
+                    placeholder="#рефилл"
+                    className={inputCls}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-[#1F1F24] bg-[#0C0C0E] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowSettingsAdvanced((v) => !v)}
+                className="w-full px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#141419] transition"
+              >
+                <div>
+                  <div className="text-xs font-medium text-zinc-200">⚙️ Дополнительные настройки (Partial, авто-рефилл, интервалы)</div>
+                  <div className="text-[10px] text-zinc-500">Пересоздание остатка, фоновый авто-рефилл и частота проверки статусов</div>
+                </div>
+                <span className="text-xs text-zinc-400 shrink-0">{showSettingsAdvanced ? "▲" : "▼"}</span>
+              </button>
+              {showSettingsAdvanced && (
+                <div className="p-3 border-t border-[#1F1F24] space-y-2.5">
+                  {[
+                    ["auto_recreate_partial", "Пересоздавать остаток при Partial", "При частичном выполнении автоматически дозаказывает remains (до лимита попыток)"],
+                    ["auto_refill", "Авто-рефилл завершённых заказов", "Периодически отправляет refill для выполненных заказов за последние 48 часов"],
+                  ].map(([key, title, desc]) => (
+                    <div key={key} className="flex items-center justify-between gap-3 rounded-xl bg-[#09090B] border border-[#1F1F24] px-3 py-2">
+                      <div>
+                        <div className="text-xs font-medium text-white">{title}</div>
+                        <div className="text-[10px] text-zinc-500">{desc}</div>
+                      </div>
+                      <Switch checked={Boolean(cfg[key])} onChange={(v) => setField(key, v)} />
+                    </div>
+                  ))}
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="text-[11px] text-zinc-400">Интервал опроса статусов (сек.)</label>
+                      <NumberInput
+                        value={cfg.poll_interval_sec ?? 60}
+                        min={20}
+                        fallback={60}
+                        onChange={(v) => setField("poll_interval_sec", v)}
+                        className={`${inputCls} mt-1`}
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-zinc-400">Макс. пересозданий Partial</label>
+                      <NumberInput
+                        value={cfg.max_recreate_attempts ?? 3}
+                        min={1}
+                        fallback={3}
+                        onChange={(v) => setField("max_recreate_attempts", v)}
+                        className={`${inputCls} mt-1`}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1450,7 +1581,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 <div className="text-[#22C55E] font-semibold">Шаг 2 · Выбор услуги на сайте</div>
                 <div className="text-zinc-400">
                   Нажмите <span className="text-zinc-200">📋 Услуги API 1</span> и прямо напротив нужной услуги нажмите{" "}
-                  <span className="text-emerald-300">🔗 Привязать к лоту</span> — каталог сам подгрузит лоты FunPay.
+                  <span className="text-emerald-300">🔗 Привязать к лоту</span>. Если выключенный лот не появился — нажмите <span className="text-[#22C55E]">🔍 Найти скрытые лоты</span> или добавьте по ссылке.
                 </div>
               </div>
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
@@ -1490,10 +1621,10 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 </div>
               </div>
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
-                <div className="text-white font-semibold">Команды покупателя в чате</div>
+                <div className="text-white font-semibold">Умный рефилл и команды покупателя</div>
                 <div className="text-zinc-400">
-                  <code className="text-cyan-300">#статус [id]</code> / <code className="text-indigo-300">#инфо [id]</code> — прогресс и остаток;{" "}
-                  <code className="text-emerald-300">#рефилл [id]</code> — запрос докрутки. Покупатель видит и может рефиллить только <b>свои</b> заказы из этого чата.
+                  <code className="text-emerald-300">#рефилл</code> (или <code className="text-emerald-300">#рефилл [SMM_ID / ID_услуги / ссылка / слово]</code>) — находит нужную услугу и заказ клиента на сайте и отправляет рефилл (при 2+ заказах сначала покажет список на выбор).{" "}
+                  <code className="text-cyan-300">#статус [id]</code> — прогресс и остаток.
                 </div>
               </div>
             </div>
@@ -1547,7 +1678,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
               <div className="min-w-0">
                 <div className="text-sm font-bold text-white">🔗 Привязка услуги к лоту FunPay</div>
                 <div className="text-xs text-cyan-300 mt-0.5 truncate">
-                  {bindModalService.slot === "api2" ? "API 2" : "API 1"} · ID {bindModalService.service.service} — {bindModalService.service.name}
+                  {hasBothApis ? `${bindModalService.slot === "api2" ? "API 2" : "API 1"} · ` : ""}ID {bindModalService.service.service} — {bindModalService.service.name}
                 </div>
               </div>
               <button type="button" onClick={() => setBindModalService(null)} className="text-zinc-400 hover:text-white text-sm">
@@ -1588,20 +1719,25 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                   {loadingLots ? "Загрузка..." : "🔄 Обновить лоты"}
                 </button>
               </div>
+              <FunPayLotDiscoveryBar
+                compact
+                onLotsUpdated={() => load(true)}
+                onNotify={(m, k) => setBanner(m, k)}
+              />
               <input
                 value={bindModalSearch}
                 onChange={(e) => setBindModalSearch(e.target.value)}
-                placeholder="🔍 Поиск лота по названию или #ID..."
+                placeholder="🔍 Поиск лота по названию, категории (Telegram) или #ID..."
                 className={inputCls}
               />
               <div className="max-h-60 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
                 {availableLots.length === 0 ? (
                   <div className="py-6 text-center text-xs text-zinc-500">
-                    {loadingLots ? "Загружаем ваши лоты FunPay..." : "Лоты не найдены. Проверьте подключение аккаунта FunPay."}
+                    {loadingLots ? "Загружаем ваши лоты FunPay..." : "Лоты не найдены. Нажмите «🔍 Найти скрытые лоты» или вставьте ссылку на категорию выше."}
                   </div>
                 ) : (
                   availableLots
-                    .filter((l) => !bindModalSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(bindModalSearch.toLowerCase()))
+                    .filter((l) => !bindModalSearch.trim() || `${l.title} ${l.subcategory || ""} ${l.id}`.toLowerCase().includes(bindModalSearch.toLowerCase()))
                     .map((l) => {
                       const cur = boundLots.find((x) => String(x.id) === String(l.id));
                       return (
@@ -1618,12 +1754,18 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                         >
                           <div className="min-w-0 flex-1">
                             <div className="truncate font-medium">{l.title}</div>
+                            {l.subcategory && (
+                              <div className="text-[10px] text-zinc-500 truncate">{l.subcategory}</div>
+                            )}
                             {cur?.service_id && (
                               <div className="text-[10px] text-amber-300">
                                 Сейчас: {(cur.api_slot || "api1").toUpperCase()} #{cur.service_id} (×{cur.multiplier || 1}) → будет заменено
                               </div>
                             )}
                           </div>
+                          {!l.active && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
+                          )}
                           <span className="px-2 py-1 rounded-lg bg-[#22C55E]/15 text-[#22C55E] text-[10px] shrink-0 font-semibold">
                             ✓ Выбрать #{l.id}
                           </span>

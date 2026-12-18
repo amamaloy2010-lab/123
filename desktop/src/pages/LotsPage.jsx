@@ -9,6 +9,7 @@ import {
   updateLotPrice,
 } from "../api/workerApi";
 import { usePulse } from "../context/PulseContext";
+import FunPayLotDiscoveryBar from "../components/plugins/FunPayLotDiscoveryBar";
 
 export default function LotsPage() {
   const { lotsData, setLotsData, profile, setProfile, autoBump, setAutoBump, syncAll, syncing } = usePulse();
@@ -290,6 +291,17 @@ export default function LotsPage() {
             Выключить все
           </button>
         </div>
+      </div>
+
+      <div className="bg-[#111114] border border-[#1F1F24] rounded-2xl px-4 py-3">
+        <FunPayLotDiscoveryBar
+          onLotsUpdated={(m) => {
+            if (m) {
+              setMsg(m);
+              setTimeout(() => setMsg(""), 4000);
+            }
+          }}
+        />
       </div>
 
       {raiseReport && (

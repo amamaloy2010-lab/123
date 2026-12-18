@@ -564,39 +564,14 @@ class AutoStarsPlugin(BasePlugin):
 
     def _load_cached_lots(self) -> list[dict[str, Any]]:
         try:
-            from app.cache import get_cache  # noqa: PLC0415
+            from app.routers.lots import load_cached_lots_snapshot  # noqa: PLC0415
 
-            cached_lots = get_cache("lots") or {}
-            raw_list = list(cached_lots.get("lots") or []) if isinstance(cached_lots.get("lots"), list) else []
-            if not raw_list:
-                worker_data_dir = DATA_DIR.parent
-                for store_file in sorted(worker_data_dir.glob("lots_store_*.json")):
-                    try:
-                        store_data = json.loads(store_file.read_text(encoding="utf-8"))
-                        lbs = store_data.get("lots_by_subcat") or {}
-                        for cat_lots in lbs.values():
-                            if isinstance(cat_lots, list):
-                                raw_list.extend(cat_lots)
-                        if raw_list:
-                            break
-                    except Exception:
-                        pass
             out: list[dict[str, Any]] = []
-            seen: set[str] = set()
-            for item in raw_list:
-                if not isinstance(item, dict) or not item.get("id"):
-                    continue
-                lid = str(item.get("id"))
-                if lid in seen:
-                    continue
-                seen.add(lid)
+            for item in load_cached_lots_snapshot():
                 title = str(item.get("title") or item.get("description") or "")
                 out.append({
-                    "id": lid,
+                    **item,
                     "title": title,
-                    "subcategory": str(item.get("subcategory") or ""),
-                    "price": float(item.get("price") or 0.0),
-                    "active": bool(item.get("active")),
                     "detected_stars": self.extract_stars_from_text(title),
                 })
             return out
@@ -610,10 +585,11 @@ class AutoStarsPlugin(BasePlugin):
         from app.cache import set_cache  # noqa: PLC0415
         from app.routers.funpay import fetch_funpay_profile_sync  # noqa: PLC0415
 
-        profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua)
+        profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua, True, True, True)
         set_cache("lots", {
             "total_lots_count": profile.get("total_lots_count", 0),
             "active_lots_count": profile.get("active_lots_count", 0),
+            "global_hidden": bool(profile.get("global_hidden", False)),
             "lots": profile.get("lots") or [],
         })
         tag_stats = await self.inspect_bound_lots()

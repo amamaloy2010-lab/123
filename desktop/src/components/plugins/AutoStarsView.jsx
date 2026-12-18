@@ -14,7 +14,9 @@ import {
   updateAutoStarsConfig,
 } from "../../api/pluginsApi";
 import { formatWorkerError } from "../../api/workerApi";
+import { usePulse } from "../../context/PulseContext";
 import NumberInput from "../NumberInput";
+import FunPayLotDiscoveryBar, { mergeAvailableLots } from "./FunPayLotDiscoveryBar";
 
 const TABS = [
   { id: "overview", label: "Обзор и выдача", icon: "🌟" },
@@ -136,13 +138,17 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
     return () => clearInterval(t);
   }, [load]);
 
+  const { lotsData } = usePulse();
   const cfg = draft || state?.config || {};
   const enabled = Boolean(state?.config?.enabled ?? cfg.enabled);
   const stats = state?.stats || {};
   const runtime = state?.runtime || {};
   const orders = state?.orders || [];
   const logs = state?.logs || [];
-  const availableLots = Array.isArray(state?.available_lots) ? state.available_lots : [];
+  const availableLots = useMemo(
+    () => mergeAvailableLots(state?.available_lots, lotsData?.lots),
+    [state?.available_lots, lotsData?.lots]
+  );
   const boundLots = Array.isArray(cfg.lot_ids) ? cfg.lot_ids : [];
 
   const filteredOrders = useMemo(() => {
@@ -973,21 +979,27 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
               </div>
             </div>
 
+            <FunPayLotDiscoveryBar
+              compact
+              onLotsUpdated={() => load(true)}
+              onNotify={(m, k) => setBanner(m, k)}
+            />
+
             <input
               value={lotSearch}
               onChange={(e) => setLotSearch(e.target.value)}
-              placeholder="🔍 Поиск по вашим лотам FunPay..."
+              placeholder="🔍 Поиск по лотам и категориям FunPay..."
               className={inputCls}
             />
 
-            <div className="max-h-44 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+            <div className="max-h-48 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
               {availableLots.length === 0 ? (
                 <div className="text-[11px] text-zinc-500 py-3 text-center">
-                  Нажмите «🔄 Загрузить лоты» справа сверху, чтобы привязать конкретные лоты Stars (не забудьте «💾 Сохранить»).
+                  Нажмите «🔄 Загрузить лоты» или «🔍 Найти скрытые лоты» выше, чтобы привязать конкретные лоты Stars (не забудьте «💾 Сохранить»).
                 </div>
               ) : (
                 availableLots
-                  .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
+                  .filter((l) => !lotSearch.trim() || `${l.title} ${l.subcategory || ""} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
                   .map((l) => {
                     const checked = boundLots.some((x) => String(x.id) === String(l.id));
                     return (
@@ -1001,7 +1013,13 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
                             : "border-transparent bg-transparent text-zinc-300 hover:bg-[#18181B]"
                         }`}
                       >
-                        <span className="truncate flex-1">{l.title}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate">{l.title}</div>
+                          {l.subcategory && <div className="text-[10px] text-zinc-500 truncate">{l.subcategory}</div>}
+                        </div>
+                        {!l.active && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
+                        )}
                         {l.detected_stars && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-300 shrink-0">
                             {l.detected_stars} ⭐
@@ -1294,7 +1312,7 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
                 <div className="text-[#22C55E] font-semibold">Шаг 3 · Привязка лотов или #Stars</div>
                 <div className="text-zinc-400">
-                  В «Настройках» загрузите и выберите ваши лоты Stars (как в RentSteam) — остальные товары будут полностью игнорироваться. При необходимости укажите <code className="text-amber-300">#Stars:100</code> в описании лота.
+                  В «Настройках» загрузите и выберите ваши лоты Stars — остальные товары будут игнорироваться. Скрытые/выключенные лоты легко найти через <span className="text-[#22C55E]">🔍 Найти скрытые лоты</span> или ссылку. При желании добавьте <code className="text-amber-300">#Stars:100</code>.
                 </div>
               </div>
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">

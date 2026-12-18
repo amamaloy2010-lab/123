@@ -24,7 +24,6 @@ try:
         extract_links,
         is_funpay_link,
         is_noise_message,
-        is_tg_private_link,
         normalize_api_url,
         parse_smm_description_tags,
     )
@@ -43,7 +42,6 @@ except ImportError:
     extract_links = _smm_mod.extract_links
     is_funpay_link = _smm_mod.is_funpay_link
     is_noise_message = _smm_mod.is_noise_message
-    is_tg_private_link = _smm_mod.is_tg_private_link
     normalize_api_url = _smm_mod.normalize_api_url
     parse_smm_description_tags = _smm_mod.parse_smm_description_tags
 
@@ -112,11 +110,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "processed_orders": [],
     # Поведение заказов и защит
     "require_confirmation": True,
-    "allow_tg_private": False,
-    "auto_refund_on_error": True,
+    "auto_refund_on_error": False,
     "auto_recreate_partial": False,
     "max_recreate_attempts": 3,
     "auto_refill": False,
+    "refill_command_enabled": True,
+    "refill_command": "#рефилл",
     "poll_interval_sec": 60,
     # Уведомления в Telegram
     "notify_tg": True,
@@ -177,6 +176,7 @@ def _normalize_lot_ids(raw: Any) -> list[dict[str, Any]]:
             "api_slot": slot,
             "service_id": sid,
             "service_name": str(item.get("service_name") or "").strip(),
+            "refill_supported": item.get("refill_supported") if isinstance(item.get("refill_supported"), bool) else None,
             "multiplier": mult,
         })
     return out
@@ -316,39 +316,15 @@ class AutoSmmPlugin(BasePlugin):
     # --------------------------------------------------------------- state & config
     def _load_cached_lots(self) -> list[dict[str, Any]]:
         try:
-            from app.cache import get_cache  # noqa: PLC0415
+            from app.routers.lots import load_cached_lots_snapshot  # noqa: PLC0415
 
-            cached = get_cache("lots") or {}
-            raw_list = list(cached.get("lots") or []) if isinstance(cached.get("lots"), list) else []
-            if not raw_list:
-                worker_data_dir = DATA_DIR.parent
-                for sf in sorted(worker_data_dir.glob("lots_store_*.json")):
-                    try:
-                        sd = json.loads(sf.read_text(encoding="utf-8"))
-                        for cat_lots in (sd.get("lots_by_subcat") or {}).values():
-                            if isinstance(cat_lots, list):
-                                raw_list.extend(cat_lots)
-                        if raw_list:
-                            break
-                    except Exception:
-                        pass
             out: list[dict[str, Any]] = []
-            seen: set[str] = set()
-            for item in raw_list:
-                if not isinstance(item, dict) or not item.get("id"):
-                    continue
-                lid = str(item["id"])
-                if lid in seen:
-                    continue
-                seen.add(lid)
+            for item in load_cached_lots_snapshot():
                 title = str(item.get("title") or item.get("description") or "")
                 slot, sid, mult = parse_smm_description_tags(title)
                 out.append({
-                    "id": lid,
+                    **item,
                     "title": title,
-                    "subcategory": str(item.get("subcategory") or ""),
-                    "price": float(item.get("price") or 0.0),
-                    "active": bool(item.get("active")),
                     "detected_slot": slot or "api1",
                     "detected_service_id": sid,
                     "detected_multiplier": mult,
@@ -408,10 +384,10 @@ class AutoSmmPlugin(BasePlugin):
         bool_keys = (
             "enabled",
             "require_confirmation",
-            "allow_tg_private",
             "auto_refund_on_error",
             "auto_recreate_partial",
             "auto_refill",
+            "refill_command_enabled",
             "notify_tg",
             "notify_new_order",
             "notify_error_order",
@@ -421,6 +397,9 @@ class AutoSmmPlugin(BasePlugin):
         for k in bool_keys:
             if k in patch:
                 self.config[k] = bool(patch[k])
+        if "refill_command" in patch and patch["refill_command"] is not None:
+            cmd_val = str(patch["refill_command"]).strip().split()[0] if str(patch["refill_command"]).strip() else "#рефилл"
+            self.config["refill_command"] = cmd_val
 
         int_bounds = {
             "request_timeout": (5, 60),
@@ -477,6 +456,15 @@ class AutoSmmPlugin(BasePlugin):
         return self.get_state()
 
     # --------------------------------------------------------------- API helpers & FX
+    def _resolve_active_slot(self, requested: str | None = None) -> str:
+        req = "api2" if str(requested or "").lower() == "api2" else "api1"
+        if self._client(req).configured:
+            return req
+        alt = "api1" if req == "api2" else "api2"
+        if self._client(alt).configured:
+            return alt
+        return req
+
     def _client(self, slot: str = "api1") -> SmmApiClient:
         timeout = int(self.config.get("request_timeout") or 20)
         if slot == "api2":
@@ -566,10 +554,11 @@ class AutoSmmPlugin(BasePlugin):
         from app.cache import set_cache  # noqa: PLC0415
         from app.routers.funpay import fetch_funpay_profile_sync  # noqa: PLC0415
 
-        profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua)
+        profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua, True, True, True)
         set_cache("lots", {
             "total_lots_count": profile.get("total_lots_count", 0),
             "active_lots_count": profile.get("active_lots_count", 0),
+            "global_hidden": bool(profile.get("global_hidden", False)),
             "lots": profile.get("lots") or [],
         })
         res = await self.inspect_bound_lots()
@@ -737,7 +726,8 @@ class AutoSmmPlugin(BasePlugin):
             if rec.get("status") in ("in_progress", "completed", "processing"):
                 return rec
 
-            slot = str(rec.get("api_slot") or "api1")
+            slot = self._resolve_active_slot(rec.get("api_slot"))
+            rec["api_slot"] = slot
             service_id = int(rec.get("service_id") or 0)
             link = str(rec.get("link") or "").strip()
             amount = max(1, int(rec.get("amount") or 1))
@@ -843,7 +833,7 @@ class AutoSmmPlugin(BasePlugin):
             return rec
 
     async def manual_create_order(self, service_id: int, link: str, quantity: int, api_slot: str = "api1") -> dict[str, Any]:
-        slot = "api2" if str(api_slot).lower() == "api2" else "api1"
+        slot = self._resolve_active_slot(api_slot)
         links = extract_links(link)
         if not links:
             raise ValueError("Укажите корректную http/https ссылку")
@@ -1156,8 +1146,6 @@ class AutoSmmPlugin(BasePlugin):
         self._mark_order_processed(oid)
 
         link = found_links[0] if found_links else ""
-        if link and not self.config.get("allow_tg_private") and is_tg_private_link(link):
-            link = ""
 
         require_conf = bool(self.config.get("require_confirmation", True))
         if not link:
@@ -1176,6 +1164,8 @@ class AutoSmmPlugin(BasePlugin):
             "currency": str(o.get("currency") or "₽"),
             "api_slot": api_slot or "api1",
             "service_id": int(service_id),
+            "service_name": str((matched_lot or {}).get("service_name") or ""),
+            "refill_supported": (matched_lot or {}).get("refill_supported"),
             "amount": total_amount,
             "link": link,
             "status": status_init,
@@ -1212,12 +1202,57 @@ class AutoSmmPlugin(BasePlugin):
                 self._persist_all()
             self._add_log(f"Заказ #{oid} ({total_amount} шт., {api_slot or 'api1'} #{service_id}): запрошена ссылка у {buyer}")
 
+    @staticmethod
+    def _resolve_buyer_order(my_orders: list[dict[str, Any]], raw_arg: str) -> tuple[dict[str, Any] | None, str]:
+        """Подбирает конкретный заказ покупателя по SMM ID, FunPay ID, ID услуги, ссылке или названию."""
+        if not my_orders:
+            return None, "none"
+        arg = str(raw_arg or "").strip()
+        if not arg:
+            return (my_orders[0], "exact") if len(my_orders) == 1 else (None, "ambiguous")
+
+        clean = arg.lstrip("#").strip()
+        low = clean.lower()
+
+        # 1. Точное совпадение по SMM ID
+        for r in my_orders:
+            if str(r.get("smm_order_id") or "").lstrip("#").strip() == clean:
+                return r, "exact"
+        # 2. Точное совпадение по FunPay Order ID
+        for r in my_orders:
+            if str(r.get("order_id") or "").lstrip("#").strip().lower() == low:
+                return r, "exact"
+        # 3. Совпадение по ID услуги (Service ID на сайте)
+        if clean.isdigit():
+            by_svc = [r for r in my_orders if int(r.get("service_id") or 0) == int(clean)]
+            if len(by_svc) == 1:
+                return by_svc[0], "exact"
+            if len(by_svc) > 1:
+                return by_svc[0], "exact"
+        # 4. Совпадение по ссылке или названию услуги / лота
+        matched = [
+            r for r in my_orders
+            if low in f"{r.get('link') or ''} {r.get('service_name') or ''} {r.get('description') or ''}".lower()
+        ]
+        if matched:
+            return matched[0], "exact"
+        return None, "not_found"
+
     async def _handle_buyer_command(self, cid: int, author: str, text: str, acc: dict[str, Any]) -> bool:
-        parts = text.split()
+        parts = text.split(maxsplit=1)
         if not parts:
             return False
         cmd = parts[0].lower()
-        if cmd not in ("#статус", "#инфо", "#рефилл"):
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        custom_refill = str(self.config.get("refill_command") or "#рефилл").strip().lower()
+        refill_cmds = {"#рефилл", "!рефилл", "#refill", "!refill", custom_refill}
+        status_cmds = {"#статус", "#инфо", "!статус", "#status"}
+        is_refill = cmd in refill_cmds
+        is_status = cmd in status_cmds
+        if not is_refill and not is_status:
+            return False
+        if is_refill and not self.config.get("refill_command_enabled", True):
             return False
 
         now_ts = time.time()
@@ -1225,8 +1260,7 @@ class AutoSmmPlugin(BasePlugin):
             return True
         self._cmd_cooldowns[cid] = now_ts
 
-        # Ищем заказ строго среди заказов ЭТОГО чата/покупателя (защита от просмотра чужих заказов!)
-        req_smm_id = parts[1].strip().lstrip("#") if len(parts) > 1 and parts[1].strip().lstrip("#").isdigit() else ""
+        # Ищем заказы строго ЭТОГО чата/покупателя (защита от просмотра и рефилла чужих заказов!)
         my_orders = sorted(
             [
                 r for r in self.orders.values()
@@ -1239,31 +1273,64 @@ class AutoSmmPlugin(BasePlugin):
             key=lambda x: int(x.get("created_at") or 0),
             reverse=True,
         )
-        target = next((r for r in my_orders if str(r["smm_order_id"]) == req_smm_id), None) if req_smm_id else (my_orders[0] if my_orders else None)
+        target, reason = self._resolve_buyer_order(my_orders, arg)
+        if reason == "ambiguous":
+            cmd_ex = str(self.config.get("refill_command") or "#рефилл") if is_refill else "#статус"
+            lines = [
+                f"• {cmd_ex} {r['smm_order_id']} — "
+                f"{(r.get('service_name') or r.get('description') or 'Услуга')[:40]} "
+                f"(услуга #{r.get('service_id')}, заказ #{r.get('order_id')})"
+                for r in my_orders[:8]
+            ]
+            await self._send_fp_chat(
+                cid,
+                "📋 У вас несколько заказов — уточните, какой именно (укажите ID накрутки, ID услуги или название):\n" + "\n".join(lines),
+                acc,
+            )
+            return True
         if not target:
-            await self._send_fp_chat(cid, "⚠️ Не найден ваш активный заказ накрутки.", acc)
+            await self._send_fp_chat(cid, "⚠️ Не найден ваш заказ накрутки по указанным данным.", acc)
             return True
 
         smm_id = str(target["smm_order_id"])
-        slot = str(target.get("api_slot") or "api1")
-        if cmd == "#инфо" and not req_smm_id and self._client("api2").configured and slot != "api2":
-            pass
+        slot = self._resolve_active_slot(target.get("api_slot"))
         cli = self._client(slot)
-        if cmd == "#рефилл":
+        svc_id = target.get("service_id")
+        svc_name = str(target.get("service_name") or "").strip()
+        svc_label = f"#{svc_id} ({svc_name})" if svc_name else f"#{svc_id}"
+
+        if is_refill:
+            if target.get("refill_supported") is False:
+                await self._send_fp_chat(cid, f"⚠️ Для услуги {svc_label} рефилл (гарантия докрутки) не поддерживается SMM-панелью.", acc)
+                return True
             try:
                 await cli.refill_order(smm_id)
                 target["refill_requested_at"] = int(now_ts)
                 self._persist_all()
-                await self._send_fp_chat(cid, f"✅ Запрос на рефилл по заказу #{smm_id} отправлен!", acc)
+                self._add_log(f"Покупатель {author} запросил рефилл заказа #{target.get('order_id')} (SMM #{smm_id}, услуга {svc_label})")
+                await self._send_fp_chat(
+                    cid,
+                    f"✅ Запрос на рефилл отправлен!\n"
+                    f"📦 Заказ #{target.get('order_id')} · SMM #{smm_id}\n"
+                    f"🎯 Услуга: {svc_label}\n"
+                    f"🔗 {target.get('link') or ''}",
+                    acc,
+                )
+                await self._notify_tg(
+                    f"♻️ <b>AutoSMM: запрос рефилла от покупателя</b>\n"
+                    f"Заказ: <code>#{html.escape(str(target.get('order_id') or ''))}</code> | SMM: <code>{html.escape(smm_id)}</code>\n"
+                    f"Услуга: <code>{html.escape(svc_label)}</code> ({html.escape(slot.upper())})\n"
+                    f"Покупатель: <code>{html.escape(author or '—')}</code>"
+                )
             except Exception as exc:
-                await self._send_fp_chat(cid, f"🔴 Не удалось выполнить рефилл (#{smm_id}): {exc}", acc)
+                await self._send_fp_chat(cid, f"🔴 Не удалось выполнить рефилл для услуги {svc_label} (SMM #{smm_id}): {exc}", acc)
             return True
 
         try:
             st = await cli.get_order_status(smm_id)
             start_disp = "*" if int(st.get("start_count") or 0) == 0 else str(st["start_count"])
             msg = (
-                f"📈 Статус накрутки #{smm_id}\n"
+                f"📈 Статус накрутки #{smm_id} (услуга {svc_label})\n"
                 f"• Статус: {st['status']}\n"
                 f"• Было: {start_disp}\n"
                 f"• Осталось выполнить: {st['remains']}"
@@ -1333,15 +1400,12 @@ class AutoSmmPlugin(BasePlugin):
                     rec["updated_at"] = int(now_ts)
                     self._persist_all()
                     await self._send_fp_chat(cid, "❌ Заказ отменён.", acc)
-                    if await self._refund_fp_order(str(rec["order_id"]), acc):
+                    if self.config.get("auto_refund_on_error") and await self._refund_fp_order(str(rec["order_id"]), acc):
                         rec["refunded"] = True
                         self._persist_all()
                     return
                 elif links:
                     cand = links[0]
-                    if not self.config.get("allow_tg_private") and is_tg_private_link(cand):
-                        await self._send_fp_chat(cid, "❌ Приватные ссылки Telegram (/c/ или +) отключены. Отправьте публичную ссылку.", acc)
-                        return
                     rec["link"] = cand
                     rec["updated_at"] = int(now_ts)
                     self._persist_all()
@@ -1358,13 +1422,6 @@ class AutoSmmPlugin(BasePlugin):
                 if not links:
                     return
                 cand = links[0]
-                if not self.config.get("allow_tg_private") and is_tg_private_link(cand):
-                    await self._send_fp_chat(
-                        cid,
-                        "❌ Приватные ссылки Telegram (/c/ или +) не поддерживаются для этого лота. Отправьте публичную ссылку на пост/канал.",
-                        acc,
-                    )
-                    return
                 rec["link"] = cand
                 rec["updated_at"] = int(now_ts)
                 if self.config.get("require_confirmation", True):

@@ -196,6 +196,265 @@ def _detect_global_hidden(account, profile_html: str) -> bool:
     return False
 
 
+class FunPayRateLimitedError(Exception):
+    """FunPay временно вернул 429 Too Many Requests."""
+
+
+def subcat_store_key(sub_id: int, kind: str = "lots") -> str:
+    return f"chips:{int(sub_id)}" if str(kind).lower() == "chips" else str(int(sub_id))
+
+
+def parse_subcat_store_key(raw_key: str) -> tuple[str, int | None]:
+    txt = str(raw_key or "").strip()
+    if txt.startswith("chips:"):
+        tail = txt.split(":", 1)[1].strip()
+        return ("chips", int(tail)) if tail.isdigit() else ("chips", None)
+    if txt.startswith("lots:"):
+        tail = txt.split(":", 1)[1].strip()
+        return ("lots", int(tail)) if tail.isdigit() else ("lots", None)
+    return ("lots", int(txt)) if txt.isdigit() else ("lots", None)
+
+
+def _normalize_cat_text(value: str) -> str:
+    cleaned = str(value or "").replace("\xa0", " ").replace("’", "'").replace("`", "'")
+    return re.sub(r"[\s,;:|/—–-]+", " ", cleaned).strip().lower()
+
+
+def _detect_subcat_kind(sub_obj) -> str:
+    t = getattr(sub_obj, "type", None)
+    t_name = str(getattr(t, "name", t) or "").upper()
+    pub_link = str(getattr(sub_obj, "public_link", "") or "").lower()
+    if "CURRENCY" in t_name or "/chips/" in pub_link:
+        return "chips"
+    return "lots"
+
+
+def _format_subcat_label(cat_name: str, sub_name: str) -> str:
+    c = str(cat_name or "").replace("\xa0", " ").strip()
+    s = str(sub_name or "").replace("\xa0", " ").strip()
+    if c and s:
+        if c.lower() in s.lower():
+            return s
+        return f"{c}, {s}"
+    return s or c or "FunPay"
+
+
+def build_account_subcat_index(
+    account,
+) -> tuple[list[tuple[str, int, str, str, str]], dict[str, list[tuple[str, int, str]]], dict[str, list[tuple[str, int, str]]]]:
+    """Индексирует все категории и подкатегории FunPay (lots + chips) с нормализованными именами."""
+    all_items: list[tuple[str, int, str, str, str]] = []
+    full_map: dict[str, list[tuple[str, int, str]]] = {}
+    short_map: dict[str, list[tuple[str, int, str]]] = {}
+
+    for cat in getattr(account, "categories", []) or []:
+        cname = str(getattr(cat, "name", "") or "").replace("\xa0", " ").strip()
+        try:
+            subcats_iter = cat.get_subcategories() or []
+        except Exception:
+            subcats_iter = []
+        for sc in subcats_iter:
+            sid = getattr(sc, "id", None)
+            if not sid:
+                continue
+            kind = _detect_subcat_kind(sc)
+            sname = str(getattr(sc, "name", "") or "").replace("\xa0", " ").strip()
+            label = _format_subcat_label(cname, sname)
+            entry = (kind, int(sid), label)
+            all_items.append((kind, int(sid), label, cname, sname))
+
+            candidates = {
+                f"{cname}, {sname}",
+                f"{sname}, {cname}",
+                f"{sname} {cname}",
+                f"{cname} {sname}",
+                str(getattr(sc, "fullname", "") or ""),
+            }
+            for cand in candidates:
+                norm = _normalize_cat_text(cand)
+                if norm and entry not in full_map.get(norm, []):
+                    full_map.setdefault(norm, []).append(entry)
+
+            norm_short = _normalize_cat_text(sname)
+            if norm_short and entry not in short_map.get(norm_short, []):
+                short_map.setdefault(norm_short, []).append(entry)
+
+    return all_items, full_map, short_map
+
+
+def fetch_subcat_lots_sync(
+    sess,
+    sub_id: int,
+    sub_name: str = "FunPay",
+    kind: str = "lots",
+    delay_sec: float = 0.25,
+    raise_on_429: bool = False,
+) -> tuple[bool, str, str, list[dict]]:
+    """Загружает страницу /lots/{id}/trade или /chips/{id}/trade и извлекает активные и выключенные лоты."""
+    import time  # noqa: PLC0415
+    from bs4 import BeautifulSoup  # noqa: PLC0415
+
+    found: list[dict] = []
+    norm_kind = "chips" if str(kind).lower() == "chips" else "lots"
+    url = f"https://funpay.com/{norm_kind}/{int(sub_id)}/trade"
+    key_str = subcat_store_key(int(sub_id), norm_kind)
+    placeholders = {"", "funpay", "ваши предложения", "мои предложения", "предложения"}
+
+    if delay_sec > 0:
+        time.sleep(delay_sec)
+
+    resp = sess.get(url, timeout=15)
+    if resp.status_code == 429:
+        if raise_on_429:
+            raise FunPayRateLimitedError(f"429 Too Many Requests ({norm_kind}/{sub_id})")
+        time.sleep(1.8)
+        resp = sess.get(url, timeout=15)
+        if resp.status_code == 429 and raise_on_429:
+            raise FunPayRateLimitedError(f"429 Too Many Requests ({norm_kind}/{sub_id})")
+
+    if resp.status_code != 200 or not resp.text:
+        return False, norm_kind, sub_name, found
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    back_link = soup.find("a", {"class": "js-back-link"})
+    cat_title = soup.find("h1")
+    clean_hint = str(sub_name or "").strip()
+
+    if clean_hint.lower() not in placeholders:
+        resolved_sub = clean_hint
+    elif back_link and back_link.get_text(" ", strip=True):
+        resolved_sub = back_link.get_text(" ", strip=True)
+    elif cat_title and cat_title.get_text(strip=True).lower() not in placeholders:
+        resolved_sub = cat_title.get_text(strip=True)
+    else:
+        resolved_sub = (back_link.get_text(" ", strip=True) if back_link else "") or clean_hint or "FunPay"
+
+    has_trade_markers = bool(
+        back_link
+        or soup.find("div", {"class": "tc"})
+        or soup.find(["a", "div", "tr"], {"class": "tc-item"})
+        or soup.find("form", action=re.compile(r"save|offer", re.IGNORECASE))
+    )
+    if not has_trade_markers:
+        return False, norm_kind, resolved_sub, found
+
+    seen_ids: set[str] = set()
+    for offer in soup.find_all(["a", "div", "tr"], {"class": "tc-item"}):
+        offer_id = offer.get("data-offer") or offer.get("data-id")
+        if not offer_id:
+            href = str(offer.get("href") or "")
+            if not href:
+                inner_a = offer.find("a", href=re.compile(r"(?:offer|id)=\d+"))
+                href = str(inner_a.get("href") or "") if inner_a else ""
+            m_id = re.search(r"(?:offer|id)=(\d+)", href)
+            offer_id = m_id.group(1) if m_id else ""
+        if not offer_id:
+            continue
+        lid = str(offer_id).strip()
+        if not lid or lid in seen_ids:
+            continue
+        seen_ids.add(lid)
+
+        classes = [str(c).lower() for c in (offer.get("class") or [])]
+        raw_html = str(offer)
+        is_active = (
+            "warning" not in classes
+            and "disabled" not in classes
+            and "inactive" not in classes
+            and "tc-item-inactive" not in classes
+        )
+        has_auto = "auto-dlv" in raw_html.lower() or "автовыдача" in raw_html.lower()
+
+        desc_el = offer.find("div", {"class": "tc-desc-text"})
+        desc_txt = desc_el.get_text(" ", strip=True) if desc_el else ""
+        if not desc_txt:
+            tc_desc = offer.find("div", {"class": "tc-desc"})
+            if tc_desc:
+                desc_txt = tc_desc.get_text(" ", strip=True)
+        if not desc_txt:
+            extra_parts = [
+                el.get_text(" ", strip=True)
+                for el in offer.find_all(["div", "span"], class_=re.compile(r"tc-(?:server|side|game|name)"))
+                if el.get_text(" ", strip=True)
+            ]
+            desc_txt = " • ".join(dict.fromkeys(extra_parts))
+
+        price_val = 0.0
+        price_el = offer.find("div", {"class": "tc-price"})
+        if price_el:
+            raw_s = price_el.get("data-s")
+            if raw_s is not None:
+                try:
+                    price_val = float(str(raw_s).replace(",", ".").strip())
+                except ValueError:
+                    price_val = 0.0
+            else:
+                p_txt = price_el.get_text(" ", strip=True).replace(" ", "").replace("\xa0", "")
+                m_p = re.search(r"([0-9]+(?:[.,][0-9]+)?)", p_txt)
+                if m_p:
+                    price_val = float(m_p.group(1).replace(",", "."))
+
+        found.append(
+            {
+                "id": lid,
+                "description": desc_txt or f"Лот #{lid}",
+                "price": price_val,
+                "active": is_active,
+                "auto_delivery": has_auto,
+                "subcategory": resolved_sub,
+                "subcategory_id": key_str,
+                "subcategory_kind": norm_kind,
+            }
+        )
+    return True, norm_kind, resolved_sub, found
+
+
+def _collect_sell_subcat_names(
+    account,
+    initial_sells: list | None = None,
+    max_pages: int = 12,
+) -> tuple[set[str], bool]:
+    """Собирает названия категорий из истории продаж (многостранично, с защитой от 429)."""
+    import time  # noqa: PLC0415
+
+    names: set[str] = set()
+    for s in initial_sells or []:
+        n = str(getattr(s, "subcategory_name", "") or "").strip()
+        if n:
+            names.add(n)
+
+    if max_pages <= 1 or not hasattr(account, "get_sells"):
+        return names, max_pages <= 1
+
+    completed = False
+    next_id: str | None = None
+    seen_cursors: set[str] = set()
+    try:
+        for page_idx in range(max_pages):
+            if page_idx == 0 and initial_sells:
+                # Дозапрашиваем стартовую страницу только чтобы взять cursor continue
+                next_id, first_batch = account.get_sells()
+            else:
+                if not next_id or next_id in seen_cursors:
+                    completed = True
+                    break
+                seen_cursors.add(next_id)
+                time.sleep(0.25)
+                next_id, first_batch = account.get_sells(start_from=next_id)
+
+            for s in first_batch or []:
+                n = str(getattr(s, "subcategory_name", "") or "").strip()
+                if n:
+                    names.add(n)
+
+            if not next_id or not first_batch:
+                completed = True
+                break
+    except Exception:
+        pass
+    return names, completed
+
+
 def _parse_lots_from_profile_and_trade(
     golden_key: str,
     user_agent: str,
@@ -203,15 +462,15 @@ def _parse_lots_from_profile_and_trade(
     user_profile,
     profile_html: str = "",
     sells_list: list | None = None,
+    deep_sells: bool = False,
 ) -> list[dict]:
     """
-    Собирает полный список лотов продавца (включая неактивные active=False и статус автовыдачи).
-    Параллельно загружает /lots/{id}/trade через keep-alive Session (в ~10 раз быстрее).
+    Собирает максимально полный список лотов продавца (активные + выключенные, lots + chips).
+    Загружает /lots/{id}/trade и /chips/{id}/trade через keep-alive Session.
     """
     import json  # noqa: PLC0415
     import time  # noqa: PLC0415
     from pathlib import Path  # noqa: PLC0415
-    from bs4 import BeautifulSoup  # noqa: PLC0415
 
     sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent)
     acct_key = str(uid or getattr(account, "id", None) or "default")
@@ -219,19 +478,30 @@ def _parse_lots_from_profile_and_trade(
     store_file = data_dir / f"lots_store_{acct_key}.json"
     legacy_subcats_file = data_dir / "known_subcats.json"
 
-    store_subcats: dict[int, str] = {}
+    store_subcats: dict[str, str] = {}
     lots_by_subcat: dict[str, list[dict]] = {}
+    probed_empty: dict[str, float] = {}
+    sells_history_done = False
 
     if store_file.exists():
         try:
             raw_store = json.loads(store_file.read_text(encoding="utf-8"))
             if isinstance(raw_store, dict):
                 for k, v in (raw_store.get("subcats") or {}).items():
-                    if str(k).isdigit():
-                        store_subcats[int(k)] = str(v or "FunPay")
+                    sk_kind, sk_id = parse_subcat_store_key(str(k))
+                    if sk_id is not None:
+                        store_subcats[subcat_store_key(sk_id, sk_kind)] = str(v or "FunPay")
                 for k, lst in (raw_store.get("lots_by_subcat") or {}).items():
                     if isinstance(lst, list):
-                        lots_by_subcat[str(k)] = lst
+                        sk_kind, sk_id = parse_subcat_store_key(str(k))
+                        norm_k = subcat_store_key(sk_id, sk_kind) if sk_id is not None else str(k)
+                        lots_by_subcat[norm_k] = lst
+                for k, ts_val in (raw_store.get("probed_empty") or {}).items():
+                    try:
+                        probed_empty[str(k)] = float(ts_val)
+                    except Exception:
+                        pass
+                sells_history_done = bool(raw_store.get("sells_history_done"))
         except Exception:
             pass
     elif legacy_subcats_file.exists():
@@ -239,13 +509,26 @@ def _parse_lots_from_profile_and_trade(
             saved_map = json.loads(legacy_subcats_file.read_text(encoding="utf-8"))
             if isinstance(saved_map, dict):
                 for k, v in saved_map.items():
-                    if str(k).isdigit():
-                        store_subcats[int(k)] = str(v or "FunPay")
+                    sk_kind, sk_id = parse_subcat_store_key(str(k))
+                    if sk_id is not None:
+                        store_subcats[subcat_store_key(sk_id, sk_kind)] = str(v or "FunPay")
         except Exception:
             pass
 
+    all_account_subcats, full_name_map, short_name_map = build_account_subcat_index(account)
+
+    # Исправляем устаревшее название "99: Предметы Bless Unleashed" если в store попало от старого бага с Робуксами
+    if all_account_subcats:
+        exact_label_by_key = {
+            subcat_store_key(sid, kind): label for kind, sid, label, _cname, _sname in all_account_subcats
+        }
+        for k, label in exact_label_by_key.items():
+            if k in store_subcats and store_subcats[k] in ("FunPay", "Ваши предложения", "Мои предложения", "Предложения"):
+                store_subcats[k] = label
+
     lots_by_id: dict[str, dict] = {}
-    subcats: dict[int, str] = dict(store_subcats)
+    profile_lots_by_key: dict[str, list[dict]] = {}
+    subcats: dict[str, str] = dict(store_subcats)
 
     if user_profile is not None:
         try:
@@ -255,117 +538,123 @@ def _parse_lots_from_profile_and_trade(
                     continue
                 sub_obj = getattr(lot, "subcategory", None)
                 sub_id = getattr(sub_obj, "id", None)
-                sub_name = str(getattr(sub_obj, "name", "") or "")
+                sub_kind = _detect_subcat_kind(sub_obj) if sub_obj is not None else "lots"
+                cat_obj = getattr(sub_obj, "category", None)
+                sub_label = (
+                    _format_subcat_label(getattr(cat_obj, "name", ""), getattr(sub_obj, "name", ""))
+                    if sub_obj is not None
+                    else ""
+                )
+                sub_key = subcat_store_key(int(sub_id), sub_kind) if sub_id else ""
                 if sub_id:
-                    subcats.setdefault(int(sub_id), sub_name or "FunPay")
+                    if sub_key not in subcats or subcats[sub_key] in ("FunPay", "Ваши предложения"):
+                        subcats[sub_key] = sub_label or "FunPay"
                 lot_html = str(getattr(lot, "html", "") or "")
-                is_active = "warning" not in lot_html.lower() and "disabled" not in lot_html.lower() and "inactive" not in lot_html.lower()
+                is_active = (
+                    "warning" not in lot_html.lower()
+                    and "disabled" not in lot_html.lower()
+                    and "inactive" not in lot_html.lower()
+                )
                 has_auto = "auto-dlv" in lot_html.lower() or "автовыдача" in lot_html.lower()
-                lots_by_id[lid] = {
+                entry = {
                     "id": lid,
                     "description": str(getattr(lot, "description", None) or getattr(lot, "title", "") or f"Лот #{lid}"),
                     "price": float(getattr(lot, "price", 0.0) or 0.0),
                     "active": is_active,
                     "auto_delivery": has_auto,
-                    "subcategory": sub_name,
-                    "subcategory_id": str(sub_id) if sub_id else "",
+                    "subcategory": sub_label,
+                    "subcategory_id": sub_key,
+                    "subcategory_kind": sub_kind,
                 }
+                lots_by_id[lid] = entry
+                if sub_key:
+                    profile_lots_by_key.setdefault(sub_key, []).append(entry)
         except Exception:
             pass
 
-    for m in re.finditer(r"/lots/(\d+)(?:/trade)?", profile_html or ""):
-        subcats.setdefault(int(m.group(1)), "FunPay")
+    for m in re.finditer(r"/(lots|chips)/(\d+)(?:/trade)?", profile_html or ""):
+        k_kind = "chips" if m.group(1) == "chips" else "lots"
+        k_id = int(m.group(2))
+        skey = subcat_store_key(k_id, k_kind)
+        subcats.setdefault(skey, "FunPay")
 
-    # Добавляем категории из истории продаж (если все лоты в категории выключены и скрыты из профиля)
-    if sells_list and hasattr(account, "categories"):
-        sell_names = {str(getattr(s, "subcategory_name", "") or "") for s in sells_list if getattr(s, "subcategory_name", None)}
-        if sell_names:
-            for cat in getattr(account, "categories", []) or []:
-                cname = getattr(cat, "name", "")
-                for sc in cat.get_subcategories() or []:
-                    full_name = f"{cname}, {getattr(sc, 'name', '')}"
-                    if full_name in sell_names or getattr(sc, "name", "") in sell_names:
-                        subcats.setdefault(int(sc.id), full_name)
+    # Категории из истории продаж (если ещё не делали глубокий проход или запрошен deep_sells)
+    run_pages = 18 if deep_sells else (12 if not sells_history_done else 1)
+    sell_names, hist_done = _collect_sell_subcat_names(account, sells_list, max_pages=run_pages)
+    if hist_done:
+        sells_history_done = True
 
-    def _fetch_subcat(sub_id: int, sub_name: str) -> tuple[bool, str, list[dict]]:
-        found: list[dict] = []
-        try:
-            time.sleep(0.35)
-            resp = sess.get(f"https://funpay.com/lots/{sub_id}/trade", timeout=15)
-            if resp.status_code == 429:
-                time.sleep(1.8)
-                resp = sess.get(f"https://funpay.com/lots/{sub_id}/trade", timeout=15)
-            if resp.status_code != 200 or not resp.text:
-                return False, sub_name, found
-            soup = BeautifulSoup(resp.text, "html.parser")
-            back_link = soup.find("a", {"class": "js-back-link"})
-            cat_title = soup.find("h1")
-            if back_link and back_link.get_text(" ", strip=True):
-                resolved_sub = back_link.get_text(" ", strip=True)
-            elif sub_name and sub_name not in ("FunPay", "Ваши предложения"):
-                resolved_sub = sub_name
-            elif cat_title:
-                resolved_sub = cat_title.get_text(strip=True)
-            else:
-                resolved_sub = "FunPay"
+    if sell_names and all_account_subcats:
+        for raw_name in sell_names:
+            norm = _normalize_cat_text(raw_name)
+            matched = full_name_map.get(norm)
+            if not matched:
+                short_hits = short_name_map.get(norm) or []
+                if len(short_hits) == 1:
+                    matched = short_hits
+            for m_kind, m_sid, m_label in matched or []:
+                skey = subcat_store_key(m_sid, m_kind)
+                if skey not in subcats or subcats[skey] == "FunPay":
+                    subcats[skey] = m_label
 
-            # Проверяем, что это реально страница trade продавца (а не заглушка/ошибка)
-            if not back_link and not soup.find("div", {"class": "tc"}) and not soup.find("a", {"class": "tc-item"}):
-                return False, resolved_sub, found
+    # Авто-проверка популярных категорий соцсетей/SMM/аренды (1 раз в 12 ч для пустых, без 429 спама)
+    extra_probe_keys: list[tuple[str, int, str]] = []
+    priority_cat_tokens = (
+        "telegram", "телеграм", "tiktok", "youtube", "instagram",
+        "twitch", "vk", "discord", "roblox", "роблокс", "steam", "стим",
+    )
+    existing_cat_names = {
+        cname.lower()
+        for kind, sid, _lbl, cname, _sname in all_account_subcats
+        if subcat_store_key(sid, kind) in subcats and cname
+    }
+    now_ts = time.time()
+    for p_kind, p_sid, p_label, p_cname, _p_sname in all_account_subcats:
+        skey = subcat_store_key(p_sid, p_kind)
+        if skey in subcats:
+            continue
+        last_empty = probed_empty.get(skey, 0.0)
+        if not deep_sells and last_empty > 0 and (now_ts - last_empty) < 43200:
+            continue
+        c_low = p_cname.lower()
+        is_priority = (c_low in existing_cat_names) or any(tok == c_low or tok in c_low for tok in priority_cat_tokens)
+        if is_priority:
+            extra_probe_keys.append((p_kind, p_sid, p_label))
 
-            for offer in soup.find_all("a", {"class": "tc-item"}):
-                offer_id = offer.get("data-offer")
-                if not offer_id:
-                    href = str(offer.get("href") or "")
-                    m_id = re.search(r"(?:offer|id)=(\d+)", href)
-                    offer_id = m_id.group(1) if m_id else ""
-                if not offer_id:
-                    continue
-                lid = str(offer_id)
-                classes = [c.lower() for c in (offer.get("class") or [])]
-                raw_html = str(offer)
-                is_active = "warning" not in classes and "disabled" not in classes
-                has_auto = "auto-dlv" in raw_html.lower() or "автовыдача" in raw_html.lower()
-                desc_el = offer.find("div", {"class": "tc-desc-text"})
-                desc_txt = desc_el.get_text(" ", strip=True) if desc_el else ""
-                price_val = 0.0
-                price_el = offer.find("div", {"class": "tc-price"})
-                if price_el:
-                    raw_s = price_el.get("data-s")
-                    if raw_s is not None:
-                        try:
-                            price_val = float(raw_s)
-                        except ValueError:
-                            price_val = 0.0
-                    else:
-                        m_p = re.search(r"([0-9]+(?:[.,][0-9]+)?)", price_el.get_text(" ", strip=True).replace(" ", ""))
-                        if m_p:
-                            price_val = float(m_p.group(1).replace(",", "."))
-                found.append(
-                    {
-                        "id": lid,
-                        "description": desc_txt or f"Лот #{lid}",
-                        "price": price_val,
-                        "active": is_active,
-                        "auto_delivery": has_auto,
-                        "subcategory": resolved_sub,
-                        "subcategory_id": str(sub_id),
-                    }
-                )
-            return True, resolved_sub, found
-        except Exception:
-            return False, sub_name, found
-
-    for sub_id in sorted(subcats.keys()):
-        sub_name = subcats[sub_id]
-        ok, resolved_sub, chunk = _fetch_subcat(sub_id, sub_name)
-        if resolved_sub and resolved_sub != "Ваши предложения":
-            subcats[sub_id] = resolved_sub
+    probe_budget = 40 if deep_sells else 20
+    for k_kind, k_sid, k_label in extra_probe_keys[:probe_budget]:
+        skey = subcat_store_key(k_sid, k_kind)
+        ok, resolved_kind, resolved_sub, chunk = fetch_subcat_lots_sync(sess, k_sid, k_label, kind=k_kind, delay_sec=0.22)
         if ok:
-            lots_by_subcat[str(sub_id)] = chunk
+            if chunk:
+                subcats[skey] = resolved_sub if resolved_sub not in ("FunPay", "") else k_label
+                lots_by_subcat[skey] = chunk
+                probed_empty.pop(skey, None)
+            else:
+                probed_empty[skey] = now_ts
 
-    # Собираем итоговую карту лотов из сохранённых по категориям (гарантия что ничего не пропадёт при 429)
+    # Обновляем все известные подкатегории аккаунта
+    for skey in sorted(subcats.keys()):
+        sk_kind, sk_id = parse_subcat_store_key(skey)
+        if sk_id is None:
+            continue
+        sub_name = subcats[skey]
+        ok, resolved_kind, resolved_sub, chunk = fetch_subcat_lots_sync(sess, sk_id, sub_name, kind=sk_kind, delay_sec=0.22)
+        if resolved_sub and resolved_sub not in ("Ваши предложения", "Мои предложения", "FunPay"):
+            subcats[skey] = resolved_sub
+        if ok:
+            if chunk:
+                lots_by_subcat[skey] = chunk
+                probed_empty.pop(skey, None)
+            elif sk_kind == "chips" and profile_lots_by_key.get(skey):
+                # Не затираем активные валютные лоты (/chips/), если /chips/{id}/trade не использует tc-item
+                lots_by_subcat[skey] = profile_lots_by_key[skey]
+            else:
+                lots_by_subcat[skey] = chunk
+
+    # Собираем итоговую карту лотов из сохранённых по категориям (сохраняем и профиль, и trade)
     for sid_str, cat_lots in lots_by_subcat.items():
+        sk_kind, _ = parse_subcat_store_key(sid_str)
         for entry in cat_lots:
             lid = str(entry["id"])
             prev = lots_by_id.get(lid, {})
@@ -375,8 +664,9 @@ def _parse_lots_from_profile_and_trade(
                 "price": entry.get("price") if (entry.get("price") or 0) > 0 else prev.get("price", 0.0),
                 "active": bool(entry.get("active", False)),
                 "auto_delivery": bool(entry.get("auto_delivery") or prev.get("auto_delivery", False)),
-                "subcategory": entry.get("subcategory") or subcats.get(int(sid_str), "") or prev.get("subcategory", ""),
+                "subcategory": entry.get("subcategory") or subcats.get(sid_str, "") or prev.get("subcategory", ""),
                 "subcategory_id": sid_str,
+                "subcategory_kind": entry.get("subcategory_kind") or sk_kind,
             }
 
     try:
@@ -386,6 +676,8 @@ def _parse_lots_from_profile_and_trade(
                 {
                     "subcats": {str(k): v for k, v in subcats.items()},
                     "lots_by_subcat": lots_by_subcat,
+                    "probed_empty": probed_empty,
+                    "sells_history_done": sells_history_done,
                 },
                 ensure_ascii=False,
             ),
@@ -408,6 +700,7 @@ def fetch_funpay_profile_sync(
     user_agent: str,
     force_refresh: bool = False,
     include_lots: bool = True,
+    deep_sells: bool = False,
 ) -> dict:
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
@@ -477,7 +770,13 @@ def fetch_funpay_profile_sync(
     lots: list[dict] = []
     if include_lots:
         lots = _parse_lots_from_profile_and_trade(
-            golden_key, user_agent, account, user_profile, profile_html, sells_list
+            golden_key,
+            user_agent,
+            account,
+            user_profile,
+            profile_html,
+            sells_list,
+            deep_sells=deep_sells,
         )
     else:
         cached_lots = get_cache("lots")
