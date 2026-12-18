@@ -50,7 +50,7 @@ CONFIG_PATH = DATA_DIR / "autosmm_config.json"
 ORDERS_PATH = DATA_DIR / "autosmm_orders.json"
 LOGS_PATH = DATA_DIR / "autosmm_logs.json"
 
-DEFAULT_TEMPLATES: dict[str, str] = {
+_LEGACY_TEMPLATES_V1: dict[str, str] = {
     "welcome": (
         "🎉 Спасибо за ваш заказ #{order_id}!\n\n"
         "📋 Детали заказа:\n"
@@ -85,6 +85,46 @@ DEFAULT_TEMPLATES: dict[str, str] = {
         "Пожалуйста, проверьте результат и подтвердите выполнение заказа:\n"
         "https://funpay.com/orders/{order_id}/"
     ),
+}
+
+DEFAULT_TEMPLATES: dict[str, str] = {
+    "welcome": (
+        "🎉 Спасибо за ваш заказ #{order_id}!\n\n"
+        "📋 Детали заказа:\n"
+        "🛒 Лот: {order_title}\n"
+        "🔢 Количество: {amount} шт.\n"
+        "💰 Сумма: {price} {currency}\n\n"
+        "🔗 Отправьте одним сообщением ссылку, на которую нужно выполнить накрутку "
+        "(пост, видео, канал или профиль)."
+        "{refill_hint_block}"
+    ),
+    "confirm": (
+        "✅ Ссылка получена!\n\n"
+        "📋 Проверьте данные заказа #{order_id}:\n"
+        "🛒 Лот: {order_title}\n"
+        "🔢 Количество: {amount} шт.\n"
+        "🔗 Ссылка: {link}\n\n"
+        "📝 Что дальше?\n"
+        "• Если всё верно — отправьте: +\n"
+        "• Для отмены и возврата — отправьте: -\n"
+        "• Для замены ссылки — просто пришлите новую ссылку"
+        "{refill_hint_block}"
+    ),
+    "created": (
+        "📊 Ваш заказ СОЗДАН и отправлен в работу!\n"
+        "🆔 ID накрутки: {smm_order_id}\n"
+        "🔢 Количество: {amount} шт.\n\n"
+        "📌 Доступные команды в этом чате:\n"
+        "• {refill_cmd} — запросить докрутку (рефилл), если будут списания\n"
+        "• !{status_cmd} {smm_order_id} — проверить прогресс и остаток\n\n"
+        "⌛ Срок выполнения зависит от услуги и обычно занимает от нескольких минут до 48 часов."
+    ),
+    "completed": (
+        "✅ Заказ #{order_id} (SMM #{smm_order_id}) полностью выполнен!\n"
+        "Пожалуйста, проверьте результат и подтвердите выполнение заказа:\n"
+        "https://funpay.com/orders/{order_id}/"
+        "{refill_after_block}"
+    ),
     "canceled": (
         "❌ Заказ #{order_id} (SMM #{smm_order_id}) отменён SMM-панелью.\n"
         "Если включён автовозврат, средства уже возвращены на ваш баланс FunPay."
@@ -115,7 +155,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_recreate_attempts": 3,
     "auto_refill": False,
     "refill_command_enabled": True,
-    "refill_command": "#рефилл",
+    "refill_command": "!рефилл",
     "poll_interval_sec": 60,
     # Уведомления в Telegram
     "notify_tg": True,
@@ -224,12 +264,21 @@ class AutoSmmPlugin(BasePlugin):
     def _load_all(self) -> None:
         raw_cfg = self._read_json(CONFIG_PATH, {})
         cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        migrated = False
         if isinstance(raw_cfg, dict):
+            migrated = bool(raw_cfg.get("_refill_v2_migrated"))
             for k, v in raw_cfg.items():
                 if k == "templates" and isinstance(v, dict):
                     cfg["templates"].update({str(a): str(b) for a, b in v.items() if isinstance(b, str) and b.strip()})
                 elif k in DEFAULT_CONFIG:
                     cfg[k] = v
+        if not migrated:
+            if str(cfg.get("refill_command") or "").strip() == "#рефилл":
+                cfg["refill_command"] = "!рефилл"
+            for tk, old_val in _LEGACY_TEMPLATES_V1.items():
+                if str(cfg["templates"].get(tk) or "").strip() == old_val.strip():
+                    cfg["templates"][tk] = DEFAULT_TEMPLATES[tk]
+        cfg["_refill_v2_migrated"] = True
         cfg["lot_ids"] = _normalize_lot_ids(cfg.get("lot_ids"))
         cfg["processed_orders"] = [
             str(x).lstrip("#").strip() for x in (cfg.get("processed_orders") or []) if str(x).strip()
@@ -345,6 +394,7 @@ class AutoSmmPlugin(BasePlugin):
         safe_cfg["has_api_key_2"] = bool(k2)
         safe_cfg["api_key_2_masked"] = _mask_token(k2) if k2 else ""
         safe_cfg.pop("processed_orders", None)
+        safe_cfg.pop("_refill_v2_migrated", None)
 
         orders_list = sorted(self.orders.values(), key=lambda x: int(x.get("created_at") or 0), reverse=True)
         completed = [o for o in orders_list if o.get("status") == "completed"]
@@ -398,8 +448,9 @@ class AutoSmmPlugin(BasePlugin):
             if k in patch:
                 self.config[k] = bool(patch[k])
         if "refill_command" in patch and patch["refill_command"] is not None:
-            cmd_val = str(patch["refill_command"]).strip().split()[0] if str(patch["refill_command"]).strip() else "#рефилл"
+            cmd_val = str(patch["refill_command"]).strip().split()[0] if str(patch["refill_command"]).strip() else "!рефилл"
             self.config["refill_command"] = cmd_val
+            self.config["_refill_v2_migrated"] = True
 
         int_bounds = {
             "request_timeout": (5, 60),
@@ -663,6 +714,21 @@ class AutoSmmPlugin(BasePlugin):
         tpl = str(tpls.get(key) or DEFAULT_TEMPLATES.get(key) or "")
         link_disp = str(extra.get("link") or rec.get("link") or "").replace("https://", "")
         slot = str(rec.get("api_slot") or "api1")
+        status_cmd = "статус" if slot == "api1" else "инфо"
+        refill_cmd = str(self.config.get("refill_command") or "!рефилл").strip() or "!рефилл"
+        refill_enabled = bool(self.config.get("refill_command_enabled", True))
+        refill_hint_block = (
+            f"\n\n📌 Команды в этом чате (после запуска):\n"
+            f"• {refill_cmd} — запросить докрутку (рефилл), если будут списания\n"
+            f"• !{status_cmd} — проверить статус и остаток"
+            if refill_enabled
+            else f"\n\n📌 Статус выполнения: !{status_cmd}"
+        )
+        refill_after_block = (
+            f"\n\n♻️ Если появятся списания и по услуге действует гарантия — напишите в этот чат: {refill_cmd}"
+            if refill_enabled
+            else ""
+        )
         mapping = {
             "order_id": rec.get("order_id") or "",
             "order_title": rec.get("description") or "",
@@ -673,7 +739,10 @@ class AutoSmmPlugin(BasePlugin):
             "smm_order_id": extra.get("smm_order_id") or rec.get("smm_order_id") or "",
             "new_smm_order_id": extra.get("new_smm_order_id") or "",
             "remains": extra.get("remains") if extra.get("remains") is not None else rec.get("remains", 0),
-            "status_cmd": "статус" if slot == "api1" else "инфо",
+            "status_cmd": status_cmd,
+            "refill_cmd": refill_cmd,
+            "refill_hint_block": refill_hint_block,
+            "refill_after_block": refill_after_block,
             "buyer": rec.get("buyer_username") or "",
         }
         for k, v in mapping.items():
@@ -1245,9 +1314,9 @@ class AutoSmmPlugin(BasePlugin):
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        custom_refill = str(self.config.get("refill_command") or "#рефилл").strip().lower()
-        refill_cmds = {"#рефилл", "!рефилл", "#refill", "!refill", custom_refill}
-        status_cmds = {"#статус", "#инфо", "!статус", "#status"}
+        custom_refill = str(self.config.get("refill_command") or "!рефилл").strip().lower()
+        refill_cmds = {"!рефилл", "#рефилл", "!refill", "#refill", custom_refill}
+        status_cmds = {"!статус", "#статус", "!инфо", "#инфо", "!status", "#status"}
         is_refill = cmd in refill_cmds
         is_status = cmd in status_cmds
         if not is_refill and not is_status:
@@ -1275,7 +1344,7 @@ class AutoSmmPlugin(BasePlugin):
         )
         target, reason = self._resolve_buyer_order(my_orders, arg)
         if reason == "ambiguous":
-            cmd_ex = str(self.config.get("refill_command") or "#рефилл") if is_refill else "#статус"
+            cmd_ex = str(self.config.get("refill_command") or "!рефилл") if is_refill else "!статус"
             lines = [
                 f"• {cmd_ex} {r['smm_order_id']} — "
                 f"{(r.get('service_name') or r.get('description') or 'Услуга')[:40]} "
