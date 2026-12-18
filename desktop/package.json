@@ -1,7 +1,19 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.1.8",
+  "version": "1.1.9",
   "releases": [
+    {
+      "version": "1.1.9",
+      "channel": "Stable",
+      "date": "2026-12-18T11:20:00Z",
+      "title": "Desktop и Worker 1.1.9",
+      "heading": "Новый плагин AutoStars: автовыдача Telegram Stars через Fragment и TON Wallet V4R2",
+      "changelog": [
+        "Добавлен плагин AutoStars с полной интеграцией Fragment API (автоматический hash, поиск получателя, updateStarsBuyState, initBuyStarsRequest, payload) и оплатой с TON Wallet V4R2 через TonAPI",
+        "Реализована верификация транзакций через TON Center API v3/traces с защитой статуса unknown от повторного списания, фоновой допроверкой, автовозвратом и фильтром номиналов allowed_quantities",
+        "Добавлены маскировка секретов (мнемоника, TonAPI, Fragment Cookie), живая проверка Fragment и TON, ручная выдача, запрос @username в чате и вкладка «📖 Инструкция»"
+      ]
+    },
     {
       "version": "1.1.8",
       "channel": "Stable",

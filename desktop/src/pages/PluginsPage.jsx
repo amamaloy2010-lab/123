@@ -3,6 +3,7 @@ import { startPlugin, stopPlugin } from "../api/workerApi";
 import AutoRobuxView from "../components/plugins/AutoRobuxView";
 import AutoRefundView from "../components/plugins/AutoRefundView";
 import AutoResponderView from "../components/plugins/AutoResponderView";
+import AutoStarsView from "../components/plugins/AutoStarsView";
 import AutoTicketView from "../components/plugins/AutoTicketView";
 import RentSteamView from "../components/plugins/RentSteamView";
 import { usePulse } from "../context/PulseContext";
@@ -43,6 +44,21 @@ const PLUGIN_META = {
     features: [
       { title: "🎮 Диалог в чате", desc: "Запрос ника, плейса и подтверждения + поддержка ссылок на GamePass." },
       { title: "📊 Мульти-мерчанты", desc: "Перебор ключей RBXCRATE от самого дешёвого курса до порога." },
+    ],
+  },
+  AutoStars: {
+    cat: "delivery",
+    icon: "🌟",
+    badge: "Fragment • TON V4R2",
+    shortDesc: "Автовыдача Telegram Stars через Fragment и TON-кошелёк",
+    subtitle: "Автоматическая покупка и выдача Telegram Stars с проверкой TON Center",
+    description:
+      "Отслеживает оплаченные заказы на звёзды Telegram, находит получателя через Fragment, оплачивает покупку с кошелька Wallet V4R2 и проверяет транзакцию в TON Center с защитой `unknown` от двойных списаний.",
+    features: [
+      { title: "🌟 Выдача через Fragment", desc: "Автоматическое получение API hash, поиск получателя и точный payload сделки." },
+      { title: "💎 Кошелёк TON Wallet V4R2", desc: "Оплата через TonAPI (TonConsole) с проверкой баланса и резерва газа." },
+      { title: "🛡️ Проверка TON Center и unknown", desc: "Верификация финализации trace; защита от повторной оплаты при сбое сети." },
+      { title: "💬 Диалог и ручная отправка", desc: "Если клиент не указал @ник — спросит в чате; доступна ручная выдача в 1 клик." },
     ],
   },
   AutoRefund: {
@@ -245,7 +261,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-[#18181B] border border-[#27272A] flex items-center justify-center text-lg">
-              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : targetConfigPlugin.name === "AutoTicket" ? "🎫" : targetConfigPlugin.name === "AutoRefund" ? "💸" : targetConfigPlugin.name === "RentSteam" ? "🔑" : "🔌"}
+              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : targetConfigPlugin.name === "AutoTicket" ? "🎫" : targetConfigPlugin.name === "AutoRefund" ? "💸" : targetConfigPlugin.name === "AutoStars" ? "🌟" : targetConfigPlugin.name === "RentSteam" ? "🔑" : "🔌"}
             </div>
             <div>
               <h1 className="text-lg font-bold text-white">{targetConfigPlugin.name}</h1>
@@ -435,6 +451,16 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     );
   }
 
+  if (openedPlugin && openedPlugin.name === "AutoStars") {
+    return (
+      <AutoStarsView
+        plugin={openedPlugin}
+        onBack={() => setOpenedPluginName("")}
+        onPluginToggled={(nextRunning) => updatePluginStatusLocal("AutoStars", nextRunning)}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -597,7 +623,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                             setTargetConfigPlugin(p);
                             setTargetSubTab("overview");
                             setPickedAccount(false);
-                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder" || p.name === "AutoTicket" || p.name === "AutoRefund" || p.name === "RentSteam" || p.name === "steam_rental") {
+                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder" || p.name === "AutoTicket" || p.name === "AutoRefund" || p.name === "AutoStars" || p.name === "RentSteam" || p.name === "steam_rental") {
                             setOpenedPluginName(p.name);
                           } else {
                             setSelectedName(p.name);
@@ -695,7 +721,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                     Выбрать аккаунт ({profile?.funpay_username || "FunPay"}) →
                   </button>
                 </div>
-              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" || selected.name === "AutoTicket" || selected.name === "AutoRefund" || selected.name === "RentSteam" || selected.name === "steam_rental" ? (
+              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" || selected.name === "AutoTicket" || selected.name === "AutoRefund" || selected.name === "AutoStars" || selected.name === "RentSteam" || selected.name === "steam_rental" ? (
                 <button
                   type="button"
                   onClick={() => setOpenedPluginName(selected.name)}

@@ -41,6 +41,7 @@ from app.routers.extras import router as extras_router, send_tg_event
 from app.routers.autorobux import router as autorobux_router
 from app.routers.autorefund import router as autorefund_router
 from app.routers.autoresponder import router as autoresponder_router
+from app.routers.autostars import router as autostars_router
 from app.routers.autoticket import router as autoticket_router
 from app.routers.rentsteam import router as rentsteam_router
 from app.routers.funpay import fetch_funpay_profile_sync, router as funpay_router
@@ -59,7 +60,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.1.8"
+WORKER_VERSION = "1.1.9"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 30
@@ -1299,6 +1300,7 @@ app.include_router(extras_router)
 app.include_router(autorobux_router)
 app.include_router(autorefund_router)
 app.include_router(autoresponder_router)
+app.include_router(autostars_router)
 app.include_router(autoticket_router)
 app.include_router(rentsteam_router)
 
@@ -1369,6 +1371,10 @@ async def system_update() -> dict[str, str]:
                     "plugins/auto_refund/manifest.json",
                     "plugins/auto_responder/plugin.py",
                     "plugins/auto_responder/manifest.json",
+                    "plugins/auto_stars/plugin.py",
+                    "plugins/auto_stars/fragment_engine.py",
+                    "plugins/auto_stars/manifest.json",
+                    "app/routers/autostars.py",
                     "plugins/auto_ticket/plugin.py",
                     "plugins/auto_ticket/manifest.json",
                     "plugins/steam_rental/plugin.py",
@@ -1466,6 +1472,25 @@ async def system_update() -> dict[str, str]:
                     _UPDATE_JOB.update({"state": "error", "error": err})
                     await emit_log("error", err, plugin="Worker", category="services")
                     return
+
+                # Доустанавливаем новые зависимости (например, tonutils для AutoStars), если отсутствуют
+                try:
+                    import tonutils  # noqa: F401,PLC0415
+                except ImportError:
+                    try:
+                        pip_proc = await asyncio.create_subprocess_exec(
+                            sys.executable,
+                            "-m",
+                            "pip",
+                            "install",
+                            "-q",
+                            "tonutils==0.5.8",
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        await asyncio.wait_for(pip_proc.communicate(), timeout=120.0)
+                    except Exception:
+                        pass
 
             if sys.platform.startswith("linux"):
                 import os  # noqa: PLC0415

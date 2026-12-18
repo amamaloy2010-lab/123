@@ -1,0 +1,8 @@
+{
+  "name": "AutoStars",
+  "version": "1.0.0",
+  "description": "Автоматическая выдача Telegram Stars через Fragment и TON-кошелёк (Wallet V4R2) с проверкой TON Center",
+  "category": "delivery",
+  "access": "Бесплатно",
+  "author": "FunPay Target"
+}

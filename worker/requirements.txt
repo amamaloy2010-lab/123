@@ -11,3 +11,4 @@ aiogram>=3.13.0
 httpx>=0.27.0
 FunPayAPI
 python-multipart>=0.0.9
+tonutils==0.5.8

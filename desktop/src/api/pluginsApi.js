@@ -410,3 +410,70 @@ export async function clearAutoRefundHistory() {
   const { data } = await getClient().post("/api/autorefund/history/clear");
   return data;
 }
+
+// --- AutoStars ---
+export async function fetchAutoStarsState() {
+  const { data } = await getClient().get("/api/autostars/state", { timeout: 20000 });
+  return data;
+}
+
+export async function updateAutoStarsConfig(patch) {
+  const { data } = await getClient().post("/api/autostars/config", { patch }, { timeout: 25000 });
+  return data;
+}
+
+export async function clearAutoStarsSecret(kind) {
+  const { data } = await getClient().delete(`/api/autostars/secrets/${encodeURIComponent(kind)}`);
+  return data;
+}
+
+export async function preflightAutoStars(testUsername = "") {
+  const { data } = await getClient().post(
+    "/api/autostars/preflight",
+    { test_username: testUsername },
+    { timeout: 35000 }
+  );
+  return data;
+}
+
+export async function manualDeliverAutoStars(username, quantity, orderId = "") {
+  const { data } = await getClient().post(
+    "/api/autostars/manual-deliver",
+    { username, quantity: Number(quantity), order_id: orderId },
+    { timeout: 120000 }
+  );
+  return data;
+}
+
+export async function recheckAutoStarsOrder(orderId) {
+  const { data } = await getClient().post(`/api/autostars/orders/${encodeURIComponent(orderId)}/recheck`, null, {
+    timeout: 35000,
+  });
+  return data;
+}
+
+export async function retryAutoStarsOrder(orderId) {
+  const { data } = await getClient().post(`/api/autostars/orders/${encodeURIComponent(orderId)}/retry`, null, {
+    timeout: 120000,
+  });
+  return data;
+}
+
+export async function resolveAutoStarsUsername(orderId, username) {
+  const { data } = await getClient().post(
+    `/api/autostars/orders/${encodeURIComponent(orderId)}/resolve-username`,
+    { username },
+    { timeout: 120000 }
+  );
+  return data;
+}
+
+export async function clearAutoStarsOrders(mode = "done") {
+  const { data } = await getClient().post("/api/autostars/orders/clear", { mode });
+  return data;
+}
+
+export async function installAutoStarsTonutils() {
+  const { data } = await getClient().post("/api/autostars/install-tonutils", null, { timeout: 130000 });
+  return data;
+}
