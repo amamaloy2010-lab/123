@@ -3,6 +3,7 @@ import { startPlugin, stopPlugin } from "../api/workerApi";
 import AutoRobuxView from "../components/plugins/AutoRobuxView";
 import AutoRefundView from "../components/plugins/AutoRefundView";
 import AutoResponderView from "../components/plugins/AutoResponderView";
+import AutoSmmView from "../components/plugins/AutoSmmView";
 import AutoStarsView from "../components/plugins/AutoStarsView";
 import AutoTicketView from "../components/plugins/AutoTicketView";
 import RentSteamView from "../components/plugins/RentSteamView";
@@ -59,6 +60,21 @@ const PLUGIN_META = {
       { title: "💎 Кошелёк TON Wallet V4R2", desc: "Оплата через TonAPI (TonConsole) с проверкой баланса и резерва газа." },
       { title: "🛡️ Проверка TON Center и unknown", desc: "Верификация финализации trace; защита от повторной оплаты при сбое сети." },
       { title: "💬 Диалог и ручная отправка", desc: "Если клиент не указал @ник — спросит в чате; доступна ручная выдача в 1 клик." },
+    ],
+  },
+  AutoSMM: {
+    cat: "delivery",
+    icon: "📈",
+    badge: "SMM Panel • API v2",
+    shortDesc: "Автонакрутка через SMM API 1 + API 2, теги ID:/#Quan и контроль статусов",
+    subtitle: "Автоматическая накрутка с привязкой лотов, множителями, подтверждением и авто-рефиллом",
+    description:
+      "Принимает заказы FunPay по привязанным лотам или тегам ID:/ID2:/#Quan:, запрашивает и подтверждает ссылку в чате (+/-), запускает накрутку через SMM API v2, отслеживает Completed/Partial/Canceled и отвечает на команды #статус, #инфо и #рефилл.",
+    features: [
+      { title: "🔌 Две SMM-панели (API 1 + API 2)", desc: "Просмотр каталога услуг панели, проверка балансов и маскировка API-ключей." },
+      { title: "🎯 Привязка лотов и теги ID:/#Quan:", desc: "Выбор лотов в UI как в RentSteam или теги в описании лота на FunPay." },
+      { title: "💬 Диалог, +/- и команды в чате", desc: "Безопасная проверка владельца для #статус / #инфо / #рефилл + антиспам." },
+      { title: "🛡️ Трекер статусов и Partial", desc: "Безопасное пересоздание остатков с лимитом, автовозврат при отмене и расчёт прибыли." },
     ],
   },
   AutoRefund: {
@@ -261,7 +277,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-[#18181B] border border-[#27272A] flex items-center justify-center text-lg">
-              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : targetConfigPlugin.name === "AutoTicket" ? "🎫" : targetConfigPlugin.name === "AutoRefund" ? "💸" : targetConfigPlugin.name === "AutoStars" ? "🌟" : targetConfigPlugin.name === "RentSteam" ? "🔑" : "🔌"}
+              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : targetConfigPlugin.name === "AutoTicket" ? "🎫" : targetConfigPlugin.name === "AutoRefund" ? "💸" : targetConfigPlugin.name === "AutoStars" ? "🌟" : targetConfigPlugin.name === "AutoSMM" ? "📈" : targetConfigPlugin.name === "RentSteam" ? "🔑" : "🔌"}
             </div>
             <div>
               <h1 className="text-lg font-bold text-white">{targetConfigPlugin.name}</h1>
@@ -461,6 +477,16 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     );
   }
 
+  if (openedPlugin && openedPlugin.name === "AutoSMM") {
+    return (
+      <AutoSmmView
+        plugin={openedPlugin}
+        onBack={() => setOpenedPluginName("")}
+        onPluginToggled={(nextRunning) => updatePluginStatusLocal("AutoSMM", nextRunning)}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -560,6 +586,8 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                                 ? "bg-gradient-to-br from-sky-500/20 to-indigo-500/25 border-sky-400/35 shadow-[0_0_16px_-6px_rgba(56,189,248,0.5)]"
                                 : p.name === "AutoRobux API"
                                 ? "bg-gradient-to-br from-blue-500/20 to-indigo-500/25 border-blue-400/35"
+                                : p.name === "AutoSMM"
+                                ? "bg-gradient-to-br from-emerald-500/20 to-cyan-500/25 border-emerald-400/35"
                                 : "bg-[#18181B] border-[#27272A]"
                             }`}
                           >
@@ -623,7 +651,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                             setTargetConfigPlugin(p);
                             setTargetSubTab("overview");
                             setPickedAccount(false);
-                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder" || p.name === "AutoTicket" || p.name === "AutoRefund" || p.name === "AutoStars" || p.name === "RentSteam" || p.name === "steam_rental") {
+                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder" || p.name === "AutoTicket" || p.name === "AutoRefund" || p.name === "AutoStars" || p.name === "AutoSMM" || p.name === "RentSteam" || p.name === "steam_rental") {
                             setOpenedPluginName(p.name);
                           } else {
                             setSelectedName(p.name);
@@ -721,7 +749,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                     Выбрать аккаунт ({profile?.funpay_username || "FunPay"}) →
                   </button>
                 </div>
-              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" || selected.name === "AutoTicket" || selected.name === "AutoRefund" || selected.name === "AutoStars" || selected.name === "RentSteam" || selected.name === "steam_rental" ? (
+              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" || selected.name === "AutoTicket" || selected.name === "AutoRefund" || selected.name === "AutoStars" || selected.name === "AutoSMM" || selected.name === "RentSteam" || selected.name === "steam_rental" ? (
                 <button
                   type="button"
                   onClick={() => setOpenedPluginName(selected.name)}

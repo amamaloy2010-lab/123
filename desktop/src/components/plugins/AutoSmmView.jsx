@@ -1,0 +1,1641 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  cancelAutoSmmOrder,
+  checkAutoSmmBalances,
+  checkAutoSmmOrder,
+  clearAutoSmmOrders,
+  clearAutoSmmSecret,
+  fetchAutoSmmServices,
+  fetchAutoSmmState,
+  inspectAutoSmmLotsTags,
+  manualCreateAutoSmmOrder,
+  refillAutoSmmOrder,
+  refreshAutoSmmLots,
+  retryAutoSmmOrder,
+  submitAutoSmmOrderLink,
+  updateAutoSmmConfig,
+} from "../../api/pluginsApi";
+import { formatWorkerError } from "../../api/workerApi";
+import NumberInput from "../NumberInput";
+
+const TABS = [
+  { id: "overview", label: "Обзор и заказы", icon: "📈" },
+  { id: "apis", label: "API и услуги", icon: "🔌" },
+  { id: "settings", label: "Настройки и лоты", icon: "⚙️" },
+  { id: "logs", label: "Логи", icon: "📜" },
+  { id: "guide", label: "Инструкция", icon: "📖" },
+];
+
+const STATUS_BADGE = {
+  completed: { label: "Выполнен", cls: "bg-[#22C55E]/15 text-[#22C55E] border-[#22C55E]/30" },
+  in_progress: { label: "В работе", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" },
+  processing: { label: "Отправка", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" },
+  await_link: { label: "Ждёт ссылку", cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30" },
+  await_confirm: { label: "Ждёт +/-", cls: "bg-amber-500/15 text-amber-300 border-amber-500/30" },
+  partial: { label: "Partial", cls: "bg-amber-500/15 text-amber-300 border-amber-500/30" },
+  failed: { label: "Ошибка", cls: "bg-rose-500/15 text-rose-300 border-rose-500/30" },
+  canceled: { label: "Отменён", cls: "bg-rose-500/15 text-rose-300 border-rose-500/30" },
+  refunded: { label: "Возврат", cls: "bg-zinc-700/40 text-zinc-300 border-zinc-600" },
+  pending: { label: "Ожидает", cls: "bg-zinc-700/40 text-zinc-300 border-zinc-600" },
+};
+
+const inputCls =
+  "w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-[#22C55E]";
+const cardCls = "bg-[#111114] border border-[#1F1F24] rounded-2xl p-4";
+
+const TWIBOOST_REF_URL = "https://twiboost.com/ref3843218";
+
+function openExternal(url) {
+  if (!url) return;
+  if (window.electronAPI?.openExternal) window.electronAPI.openExternal(url);
+  else window.open(url, "_blank", "noopener,noreferrer");
+}
+
+function Switch({ checked, onChange, disabled = false }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`w-10 h-5 rounded-full transition-colors duration-300 relative shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+        checked ? "bg-[#22C55E]" : "bg-zinc-700"
+      }`}
+    >
+      <span
+        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all duration-300 ${
+          checked ? "left-5" : "left-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
+export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
+  const [tab, setTab] = useState("overview");
+  const [state, setState] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState(null);
+
+  // API keys input (never prefilled with saved values)
+  const [newApiKey1, setNewApiKey1] = useState("");
+  const [newApiKey2, setNewApiKey2] = useState("");
+
+  // Services catalog viewer (cached per slot api1/api2)
+  const [serviceSlot, setServiceSlot] = useState("api1");
+  const [servicesBySlot, setServicesBySlot] = useState({ api1: [], api2: [] });
+  const [loadingServices, setLoadingServices] = useState(false);
+  const [serviceSearch, setServiceSearch] = useState("");
+  const [bindModalService, setBindModalService] = useState(null); // { slot, service }
+  const [bindModalSearch, setBindModalSearch] = useState("");
+  const [bindModalMult, setBindModalMult] = useState(1);
+  const [lotPickerOpenId, setLotPickerOpenId] = useState("");
+  const [lotPickerSearch, setLotPickerSearch] = useState("");
+
+  // Manual order & filters
+  const [manualSlot, setManualSlot] = useState("api1");
+  const [manualServiceId, setManualServiceId] = useState("");
+  const [manualLink, setManualLink] = useState("");
+  const [manualQty, setManualQty] = useState(100);
+  const [orderSearch, setOrderSearch] = useState("");
+  const [orderFilter, setOrderFilter] = useState("all");
+  const [linkMap, setLinkMap] = useState({});
+  const [lotSearch, setLotSearch] = useState("");
+  const [loadingLots, setLoadingLots] = useState(false);
+  const [showTplAdvanced, setShowTplAdvanced] = useState(false);
+  const stateGenRef = useRef(0);
+
+  const setBanner = (text, type = "success") => {
+    if (!text) {
+      setNotice(null);
+      return;
+    }
+    setNotice(typeof text === "string" ? { type, text } : text);
+  };
+
+  const applyState = useCallback(
+    (next, msg = "", type = "success") => {
+      if (next) {
+        stateGenRef.current += 1;
+        setState(next);
+        setDraft(JSON.parse(JSON.stringify(next.config || {})));
+        if (typeof next?.config?.enabled === "boolean") {
+          onPluginToggled?.(next.config.enabled);
+        }
+      }
+      if (msg) setBanner(msg, type);
+    },
+    [onPluginToggled]
+  );
+
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    const gen = stateGenRef.current;
+    try {
+      const data = await fetchAutoSmmState();
+      if (silent && gen !== stateGenRef.current) return;
+      setState(data);
+      setDraft((prev) => (silent && prev ? prev : JSON.parse(JSON.stringify(data.config || {}))));
+    } catch (e) {
+      if (!silent) setBanner(formatWorkerError(e, "Не удалось загрузить AutoSMM"), "error");
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load(false);
+    const t = setInterval(() => load(true), 10000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  const cfg = draft || state?.config || {};
+  const enabled = Boolean(state?.config?.enabled ?? cfg.enabled);
+  const stats = state?.stats || {};
+  const runtime = state?.runtime || {};
+  const orders = state?.orders || [];
+  const logs = state?.logs || [];
+  const availableLots = Array.isArray(state?.available_lots) ? state.available_lots : [];
+  const boundLots = Array.isArray(cfg.lot_ids) ? cfg.lot_ids : [];
+
+  const filteredOrders = useMemo(() => {
+    const q = orderSearch.trim().toLowerCase();
+    return orders.filter((o) => {
+      if (orderFilter === "attention" && !["await_link", "await_confirm", "failed", "canceled", "partial"].includes(o.status)) return false;
+      if (orderFilter === "active" && o.status !== "in_progress") return false;
+      if (orderFilter === "completed" && o.status !== "completed") return false;
+      if (q) {
+        const hay = `${o.order_id} ${o.smm_order_id || ""} ${o.buyer_username || ""} ${o.description || ""} ${o.link || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [orders, orderFilter, orderSearch]);
+
+  const services = useMemo(() => servicesBySlot[serviceSlot] || [], [servicesBySlot, serviceSlot]);
+
+  const filteredServices = useMemo(() => {
+    const q = serviceSearch.trim().toLowerCase();
+    const list = q
+      ? services.filter((s) => `${s.service} ${s.name} ${s.category}`.toLowerCase().includes(q))
+      : services;
+    return list.slice(0, 120);
+  }, [services, serviceSearch]);
+
+  const findServiceName = useCallback(
+    (slot, sid) => {
+      if (!sid) return "";
+      const list = servicesBySlot[slot === "api2" ? "api2" : "api1"] || [];
+      const found = list.find((s) => String(s.service) === String(sid));
+      return found?.name || "";
+    },
+    [servicesBySlot]
+  );
+
+  const setField = (k, v) => setDraft((prev) => ({ ...(prev || cfg), [k]: v }));
+  const setTpl = (k, v) =>
+    setDraft((prev) => {
+      const base = prev || cfg;
+      return { ...base, templates: { ...(base.templates || {}), [k]: v } };
+    });
+
+  const saveConfig = async (patch = null, okMsg = "Настройки AutoSMM сохранены") => {
+    setBusy(true);
+    try {
+      let payload = patch;
+      if (!payload) {
+        const {
+          enabled: _omit,
+          has_api_key: _h1,
+          api_key_masked: _m1,
+          has_api_key_2: _h2,
+          api_key_2_masked: _m2,
+          api_key: _k1,
+          api_key_2: _k2,
+          ...rest
+        } = cfg;
+        payload = rest;
+      }
+      const next = await updateAutoSmmConfig(payload);
+      applyState(next, okMsg, "success");
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Не удалось сохранить настройки AutoSMM"), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCheckBalances = async () => {
+    setBusy(true);
+    try {
+      const res = await checkAutoSmmBalances();
+      const b1 = res?.balances?.api1;
+      const b2 = res?.balances?.api2;
+      const parts = [];
+      if (b1) parts.push(b1.error ? `API 1: ошибка (${b1.error})` : `API 1: ${b1.balance} ${b1.currency}`);
+      if (b2) parts.push(b2.error ? `API 2: ошибка (${b2.error})` : `API 2: ${b2.balance} ${b2.currency}`);
+      applyState(res.state, `💰 ${parts.join(" · ")}`, parts.some((x) => x.includes("ошибка")) ? "warn" : "success");
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Не удалось проверить баланс SMM API"), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadServices = async (slot, switchTab = true) => {
+    if (switchTab) setServiceSlot(slot);
+    setLoadingServices(true);
+    try {
+      const res = await fetchAutoSmmServices(slot);
+      const list = res.services || [];
+      setServicesBySlot((prev) => ({ ...prev, [slot]: list }));
+      setBanner(`📋 Загружено услуг (${slot === "api2" ? "API 2" : "API 1"}): ${list.length}`, "info");
+      return list;
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Не удалось загрузить каталог услуг"), "error");
+      return [];
+    } finally {
+      setLoadingServices(false);
+    }
+  };
+
+  const openBindServiceToLot = async (svc, slot) => {
+    setBindModalService({ slot, service: svc });
+    setBindModalSearch("");
+    setBindModalMult(1);
+    if (availableLots.length === 0) {
+      await handleRefreshLots();
+    }
+  };
+
+  const handleConfirmBindServiceToLot = async (lot) => {
+    if (!bindModalService || !lot?.id) return;
+    const { slot, service } = bindModalService;
+    const lid = String(lot.id);
+    const mult = Math.max(1, Number(bindModalMult || 1));
+    const entry = {
+      id: lid,
+      title: String(lot.title || ""),
+      api_slot: slot,
+      service_id: Number(service.service),
+      service_name: String(service.name || ""),
+      multiplier: mult,
+    };
+    const exists = boundLots.some((x) => String(x.id) === lid);
+    const nextLots = exists
+      ? boundLots.map((x) => (String(x.id) === lid ? entry : x))
+      : [...boundLots, entry];
+    setBindModalService(null);
+    await saveConfig(
+      { lot_ids: nextLots },
+      `✅ Услуга #${service.service} привязана к лоту #${lid} (×${mult}) и сохранена`
+    );
+  };
+
+  const handleManualCreate = async () => {
+    const sid = Number(manualServiceId || 0);
+    const qty = Number(manualQty || 0);
+    if (sid <= 0 || qty <= 0 || !manualLink.trim()) {
+      setBanner("Укажите Service ID, ссылку и количество", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await manualCreateAutoSmmOrder(sid, manualLink.trim(), qty, manualSlot);
+      applyState(
+        res.state,
+        res.ok
+          ? `✅ Заказ запущен в ${manualSlot.toUpperCase()} (SMM ID: ${res.order?.smm_order_id})`
+          : `⚠️ Ошибка: ${res.order?.error || "не удалось создать"}`,
+        res.ok ? "success" : "warn"
+      );
+      if (res.ok) setManualLink("");
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Ошибка создания SMM-заказа"), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleBoundLot = (lot) => {
+    const lid = String(lot?.id || "");
+    if (!lid) return;
+    const exists = boundLots.some((x) => String(x.id) === lid);
+    const next = exists
+      ? boundLots.filter((x) => String(x.id) !== lid)
+      : [
+          ...boundLots,
+          {
+            id: lid,
+            title: String(lot.title || ""),
+            api_slot: lot.detected_slot || "api1",
+            service_id: lot.detected_service_id || null,
+            service_name: findServiceName(lot.detected_slot || "api1", lot.detected_service_id),
+            multiplier: lot.detected_multiplier || 1,
+          },
+        ];
+    setField("lot_ids", next);
+  };
+
+  const updateBoundLotFields = (lotId, patchObj) => {
+    setField(
+      "lot_ids",
+      boundLots.map((x) => (String(x.id) === String(lotId) ? { ...x, ...patchObj } : x))
+    );
+  };
+
+  const updateBoundLotField = (lotId, key, val) => updateBoundLotFields(lotId, { [key]: val });
+
+  const handleRefreshLots = async () => {
+    setLoadingLots(true);
+    try {
+      const res = await refreshAutoSmmLots();
+      const count = res?.state?.available_lots?.length ?? 0;
+      const upd = Number(res?.updated || 0);
+      applyState(
+        res.state,
+        `✅ Загружено лотов FunPay: ${count}${upd > 0 ? ` · считано тегов ID:/#Quan: ${upd}` : ""}`,
+        "success"
+      );
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Не удалось загрузить лоты FunPay"), "error");
+    } finally {
+      setLoadingLots(false);
+    }
+  };
+
+  const handleInspectTags = async () => {
+    setLoadingLots(true);
+    try {
+      const res = await inspectAutoSmmLotsTags();
+      applyState(res.state, `🏷️ Проверено лотов: ${res?.checked ?? 0}, обновлено тегов: ${res?.updated ?? 0}`, "info");
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Не удалось считать теги лотов"), "error");
+    } finally {
+      setLoadingLots(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="w-8 h-8 rounded-xl bg-[#111114] border border-[#1F1F24] text-zinc-300 hover:text-white flex items-center justify-center text-sm"
+          >
+            ←
+          </button>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/25 border border-emerald-400/35 flex items-center justify-center text-lg">
+            📈
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-bold text-white">AutoSMM</h2>
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full border ${
+                  enabled
+                    ? "bg-[#22C55E]/10 text-[#22C55E] border-[#22C55E]/30"
+                    : "bg-zinc-800 text-zinc-400 border-zinc-700"
+                }`}
+              >
+                {enabled ? "Активен" : "Остановлен"}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-400">
+              Автонакрутка через SMM Panel API v2 (API 1 + API 2) с подтверждением ссылки и контролем статусов
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleCheckBalances}
+            className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50 disabled:opacity-45"
+          >
+            💰 Проверить баланс API
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => saveConfig({ enabled: !enabled }, !enabled ? "AutoSMM запущен" : "AutoSMM остановлен")}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+              enabled
+                ? "bg-rose-500/15 border-rose-500/35 text-rose-300 hover:bg-rose-500/25"
+                : "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#22C55E] hover:bg-[#22C55E]/25"
+            }`}
+          >
+            {enabled ? "⏸ Остановить" : "▶ Запустить"}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => saveConfig()}
+            className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#22C55E] to-emerald-400 text-black font-semibold text-xs hover:brightness-105 disabled:opacity-45"
+          >
+            💾 Сохранить
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div
+          className={`rounded-xl border px-3.5 py-2 text-xs flex items-center justify-between gap-2 ${
+            notice.type === "error"
+              ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+              : notice.type === "warn"
+              ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+              : notice.type === "info"
+              ? "border-sky-500/40 bg-sky-500/10 text-sky-300"
+              : "border-[#22C55E]/35 bg-[#22C55E]/10 text-[#22C55E]"
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button type="button" onClick={() => setNotice(null)} className="text-zinc-400 hover:text-white">
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* KPIs */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className={cardCls}>
+          <div className="text-[11px] text-zinc-400">Выполнено и в работе</div>
+          <div className="text-2xl font-bold text-[#22C55E] mt-1 tabular-nums">
+            {(stats.completed_orders ?? 0) + (stats.active_orders ?? 0)}
+          </div>
+          <div className="text-[10px] text-zinc-500 mt-0.5 tabular-nums">
+            Всего накручено: {stats.total_units ?? 0} шт. · Прибыль: {stats.total_profit_rub ?? 0} ₽
+          </div>
+        </div>
+        <div className={cardCls}>
+          <div className="text-[11px] text-zinc-400">API 1 (`ID:`)</div>
+          <div className="text-2xl font-bold text-cyan-300 mt-1 tabular-nums">
+            {runtime.api1_balance?.balance !== undefined
+              ? `${runtime.api1_balance.balance} ${runtime.api1_balance.currency}`
+              : runtime.api1_configured
+              ? "Настроен"
+              : "Не настроен"}
+          </div>
+          <div className="text-[10px] text-zinc-500 mt-0.5 truncate">
+            {runtime.api1_balance?.error || cfg.api_url || "Укажите URL и API KEY во вкладке API"}
+          </div>
+        </div>
+        <div className={cardCls}>
+          <div className="text-[11px] text-zinc-400">API 2 (`ID2:`, опц.)</div>
+          <div className="text-2xl font-bold text-indigo-300 mt-1 tabular-nums">
+            {runtime.api2_balance?.balance !== undefined
+              ? `${runtime.api2_balance.balance} ${runtime.api2_balance.currency}`
+              : runtime.api2_configured
+              ? "Настроен"
+              : "Не задан"}
+          </div>
+          <div className="text-[10px] text-zinc-500 mt-0.5 truncate">
+            {runtime.api2_balance?.error || cfg.api_url_2 || "Резервная SMM-панель"}
+          </div>
+        </div>
+        <div className={cardCls}>
+          <div className="text-[11px] text-zinc-400">Ожидают / Внимание</div>
+          <div className="text-2xl font-bold text-amber-300 mt-1 tabular-nums">
+            {(stats.await_orders ?? 0) + (stats.failed_orders ?? 0)}
+          </div>
+          <div className="text-[10px] text-zinc-500 mt-0.5">
+            ждут клиента: {stats.await_orders ?? 0} · в работе: {stats.active_orders ?? 0} · ошибки/отмены: {stats.failed_orders ?? 0}
+          </div>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#1F1F24] pb-2">
+        {TABS.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-medium border transition flex items-center gap-1.5 ${
+              tab === t.id
+                ? "bg-[#18181B] text-white border-[#22C55E]/50"
+                : "bg-transparent text-zinc-400 border-transparent hover:text-zinc-200 hover:bg-[#111114]"
+            }`}
+          >
+            <span>{t.icon}</span>
+            <span>{t.label}</span>
+          </button>
+        ))}
+      </div>
+
+      {loading && !state ? (
+        <div className={`${cardCls} py-10 text-center text-xs text-zinc-400`}>Загрузка AutoSMM...</div>
+      ) : tab === "overview" ? (
+        <div className="space-y-4">
+          {/* Manual launch */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-semibold text-white">⚡ Ручной запуск накрутки</div>
+                <div className="text-[11px] text-zinc-400">Прямая отправка заказа в выбранную SMM-панель (без FunPay-заказа)</div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {["api1", "api2"].map((slot) => (
+                  <button
+                    key={slot}
+                    type="button"
+                    onClick={() => setManualSlot(slot)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] border ${
+                      manualSlot === slot
+                        ? "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#22C55E]"
+                        : "bg-[#09090B] border-[#23232A] text-zinc-400"
+                    }`}
+                  >
+                    {slot === "api1" ? "API 1" : "API 2"}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-[120px_1fr_120px_auto] gap-2.5 items-center">
+              <input
+                value={manualServiceId}
+                onChange={(e) => setManualServiceId(e.target.value)}
+                placeholder="Service ID"
+                className={inputCls}
+              />
+              <input
+                value={manualLink}
+                onChange={(e) => setManualLink(e.target.value)}
+                placeholder="https://t.me/... или ссылка на пост"
+                className={inputCls}
+              />
+              <NumberInput value={manualQty} min={1} fallback={100} onChange={(v) => setManualQty(v)} className={inputCls} />
+              <button
+                type="button"
+                disabled={busy || !manualServiceId || !manualLink.trim()}
+                onClick={handleManualCreate}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#22C55E] to-emerald-400 text-black font-semibold text-xs hover:brightness-105 disabled:opacity-45 whitespace-nowrap"
+              >
+                🚀 Запустить
+              </button>
+            </div>
+          </div>
+
+          {/* Orders list */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-white">📦 Заказы AutoSMM ({filteredOrders.length})</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={orderSearch}
+                  onChange={(e) => setOrderSearch(e.target.value)}
+                  placeholder="🔍 #ID, покупатель, ссылка..."
+                  className="bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-[#22C55E] w-48"
+                />
+                {[
+                  ["all", "Все"],
+                  ["active", "В работе"],
+                  ["attention", "Внимание"],
+                  ["completed", "Выполнено"],
+                ].map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setOrderFilter(id)}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] border ${
+                      orderFilter === id
+                        ? "bg-[#18181B] border-[#22C55E]/50 text-white"
+                        : "bg-[#09090B] border-[#23232A] text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {orders.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const res = await clearAutoSmmOrders("done");
+                        applyState(res.state, `Очищено завершённых: ${res.removed}`, "info");
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl text-[11px] bg-[#09090B] border border-[#23232A] text-zinc-400 hover:text-white"
+                  >
+                    🧹 Очистить
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {filteredOrders.length === 0 ? (
+              <div className="py-10 text-center text-xs text-zinc-500">Заказов AutoSMM пока нет.</div>
+            ) : (
+              <div className="space-y-2 max-h-[520px] overflow-y-auto pr-1">
+                {filteredOrders.map((o) => {
+                  const badge = STATUS_BADGE[o.status] || STATUS_BADGE.pending;
+                  return (
+                    <div key={o.order_id} className="rounded-xl border border-[#1F1F24] bg-[#0C0C0E] p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] border ${badge.cls}`}>{badge.label}</span>
+                          <span className="text-xs font-semibold text-white">#{o.order_id}</span>
+                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#18181B] border border-[#27272A] text-cyan-300">
+                            {(o.api_slot || "api1").toUpperCase()} · #{o.service_id}
+                          </span>
+                          <span className="text-xs text-amber-300 font-semibold">{o.amount} шт.</span>
+                          {o.smm_order_id && (
+                            <span className="text-[11px] text-zinc-400 font-mono">SMM #{o.smm_order_id} ({o.smm_status || "Pending"})</span>
+                          )}
+                          {o.buyer_username && <span className="text-[11px] text-zinc-500">· {o.buyer_username}</span>}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {o.smm_order_id && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const res = await checkAutoSmmOrder(o.order_id);
+                                    applyState(res.state, `Статус #${o.order_id}: ${res.order?.smm_status || res.order?.status}`, "info");
+                                  } catch (e) {
+                                    setBanner(formatWorkerError(e, "Ошибка проверки статуса"), "error");
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-200 hover:border-cyan-400/50"
+                              >
+                                🔄 Статус
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const res = await refillAutoSmmOrder(o.order_id);
+                                    applyState(res.state, `♻️ Запрос рефилла для #${o.order_id} отправлен`, "success");
+                                  } catch (e) {
+                                    setBanner(formatWorkerError(e, "Ошибка рефилла"), "error");
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[10px] text-emerald-300 hover:border-emerald-400/50"
+                              >
+                                ♻️ Рефилл
+                              </button>
+                              {o.status === "in_progress" && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      const res = await cancelAutoSmmOrder(o.order_id);
+                                      applyState(res.state, `Запрос на отмену #${o.order_id} отправлен`, "warn");
+                                    } catch (e) {
+                                      setBanner(formatWorkerError(e, "Ошибка отмены в SMM"), "error");
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[10px] text-rose-300"
+                                >
+                                  🚫 Отменить
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {(o.status === "failed" || o.status === "await_confirm" || o.status === "pending") && o.link && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await retryAutoSmmOrder(o.order_id);
+                                  applyState(
+                                    res.state,
+                                    res.ok ? `✅ Заказ #${o.order_id} запущен в SMM` : `⚠️ ${res.order?.error || "Ошибка"}`,
+                                    res.ok ? "success" : "warn"
+                                  );
+                                } catch (e) {
+                                  setBanner(formatWorkerError(e, "Ошибка отправки"), "error");
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/35 text-[10px] text-[#22C55E]"
+                            >
+                              ⚡ Запустить сейчас
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                        <div className="truncate max-w-full">
+                          {o.link ? (
+                            <span className="text-cyan-300 font-mono">{o.link}</span>
+                          ) : (
+                            <span className="text-zinc-500">{o.description}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 text-[10px] shrink-0">
+                          {o.smm_order_id && <span>Остаток: {o.remains ?? 0}</span>}
+                          {Number(o.charge || 0) > 0 && (
+                            <span>Расход: {o.charge} {o.smm_currency} · Прибыль: {o.profit_rub} ₽</span>
+                          )}
+                        </div>
+                      </div>
+
+                      {o.error && <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-2.5 py-1.5">{o.error}</div>}
+
+                      {o.status === "await_link" && (
+                        <div className="flex gap-2 pt-1">
+                          <input
+                            value={linkMap[o.order_id] || ""}
+                            onChange={(e) => setLinkMap((p) => ({ ...p, [o.order_id]: e.target.value }))}
+                            placeholder="Вставьте ссылку вручную и нажмите Запустить"
+                            className={inputCls}
+                          />
+                          <button
+                            type="button"
+                            disabled={busy || !(linkMap[o.order_id] || "").trim()}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const res = await submitAutoSmmOrderLink(o.order_id, linkMap[o.order_id], true);
+                                applyState(res.state, res.ok ? `✅ Ссылка принята, заказ #${o.order_id} отправлен` : `⚠️ ${res.order?.error || ""}`, res.ok ? "success" : "warn");
+                              } catch (e) {
+                                setBanner(formatWorkerError(e, "Ошибка отправки ссылки"), "error");
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 text-xs shrink-0"
+                          >
+                            Отправить в SMM
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : tab === "apis" ? (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-[#22C55E]/25 bg-gradient-to-r from-[#111114] to-[#0E1612] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-semibold text-white">
+                🌟 Поддерживаемый SMM-сервис для подключения — <span className="text-[#22C55E]">TwiBoost</span>
+              </div>
+              <div className="text-[11px] text-zinc-400">
+                Один из популярных сервисов с поддержкой стандартного API v2 (`https://twiboost.com/api/v2`). Зарегистрируйтесь, возьмите API-ключ в личном кабинете и вставьте ниже.
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => openExternal(TWIBOOST_REF_URL)}
+                className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#22C55E] to-emerald-400 text-black font-semibold text-xs hover:brightness-105 whitespace-nowrap"
+              >
+                🌐 Открыть TwiBoost ↗
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setField("api_url", "https://twiboost.com/api/v2");
+                  setBanner("URL https://twiboost.com/api/v2 подставлен в API 1 — вставьте свой API KEY и нажмите Сохранить", "info");
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-cyan-300 hover:border-cyan-400/50 whitespace-nowrap"
+              >
+                ⚡ Подставить URL в API 1
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+            {/* API 1 */}
+            <div className={`${cardCls} space-y-3`}>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">🔌 Основная SMM-панель (API 1)</h3>
+                  <div className="text-[11px] text-zinc-400">Используется для лотов с тегом <code className="text-cyan-300">ID:</code> или слотом API 1</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingServices || busy}
+                  onClick={() => handleLoadServices("api1")}
+                  className="px-2.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50"
+                >
+                  📋 Услуги API 1
+                </button>
+              </div>
+              <div>
+                <label className="text-[11px] text-zinc-400">API URL (обычно заканчивается на `/api/v2`)</label>
+                <input
+                  value={cfg.api_url || ""}
+                  onChange={(e) => setField("api_url", e.target.value)}
+                  placeholder="https://example.com/api/v2"
+                  className={`${inputCls} mt-1 font-mono`}
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] text-zinc-400">
+                    API KEY {cfg.has_api_key ? `(${cfg.api_key_masked})` : "(не задан)"}
+                  </label>
+                  {cfg.has_api_key && (
+                    <button
+                      type="button"
+                      onClick={() => clearAutoSmmSecret("api_key").then((s) => applyState(s, "API KEY 1 удалён", "info"))}
+                      className="text-[10px] text-rose-400 hover:underline"
+                    >
+                      Очистить ключ
+                    </button>
+                  )}
+                </div>
+                <div className="flex gap-2 mt-1">
+                  <input
+                    type="password"
+                    value={newApiKey1}
+                    onChange={(e) => setNewApiKey1(e.target.value)}
+                    placeholder={cfg.has_api_key ? "Вставьте новый ключ для замены" : "Вставьте API KEY панели 1"}
+                    className={inputCls}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !newApiKey1.trim()}
+                    onClick={async () => {
+                      await saveConfig({ api_url: cfg.api_url || "", api_key: newApiKey1.trim() }, "✅ API 1 сохранён");
+                      setNewApiKey1("");
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-[#22C55E]/15 border border-[#22C55E]/40 text-xs text-[#22C55E] shrink-0"
+                  >
+                    Сохранить
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* API 2 */}
+            <div className={`${cardCls} space-y-3`}>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">🔗 Дополнительная панель (API 2, опц.)</h3>
+                  <div className="text-[11px] text-zinc-400">Используется для лотов с тегом <code className="text-indigo-300">ID2:</code> или слотом API 2</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingServices || busy}
+                  onClick={() => handleLoadServices("api2")}
+                  className="px-2.5 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-indigo-300 hover:border-indigo-400/50"
+                >
+                  📋 Услуги API 2
+                </button>
+              </div>
+              <div>
+                <label className="text-[11px] text-zinc-400">API URL 2</label>
+                <input
+                  value={cfg.api_url_2 || ""}
+                  onChange={(e) => setField("api_url_2", e.target.value)}
+                  placeholder="https://second-panel.com/api/v2"
+                  className={`${inputCls} mt-1 font-mono`}
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] text-zinc-400">
+                    API KEY 2 {cfg.has_api_key_2 ? `(${cfg.api_key_2_masked})` : "(не задан)"}
+                  </label>
+                  {cfg.has_api_key_2 && (
+                    <button
+                      type="button"
+                      onClick={() => clearAutoSmmSecret("api_key_2").then((s) => applyState(s, "API KEY 2 удалён", "info"))}
+                      className="text-[10px] text-rose-400 hover:underline"
+                    >
+                      Очистить ключ
+                    </button>
+                  )}
+                </div>
+                <div className="flex gap-2 mt-1">
+                  <input
+                    type="password"
+                    value={newApiKey2}
+                    onChange={(e) => setNewApiKey2(e.target.value)}
+                    placeholder={cfg.has_api_key_2 ? "Вставьте новый ключ для замены" : "Вставьте API KEY панели 2"}
+                    className={inputCls}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !newApiKey2.trim()}
+                    onClick={async () => {
+                      await saveConfig({ api_url_2: cfg.api_url_2 || "", api_key_2: newApiKey2.trim() }, "✅ API 2 сохранён");
+                      setNewApiKey2("");
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-indigo-500/20 border border-indigo-400/40 text-xs text-indigo-200 shrink-0"
+                  >
+                    Сохранить
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="text-[11px] text-zinc-400">Резервный курс USD → RUB (если баланс панели в USD)</label>
+                <NumberInput
+                  value={cfg.usd_rub_rate ?? 95}
+                  min={1}
+                  fallback={95}
+                  allowFloat
+                  onChange={(v) => setField("usd_rub_rate", v)}
+                  className={`${inputCls} mt-1`}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Services Browser */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-semibold text-white">
+                  📋 Каталог услуг панели ({serviceSlot === "api2" ? "API 2" : "API 1"})
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Загрузите список услуг прямо из API панели, чтобы быстро найти Service ID, лимиты min/max и цену за 1000
+                </div>
+              </div>
+              <input
+                value={serviceSearch}
+                onChange={(e) => setServiceSearch(e.target.value)}
+                placeholder="🔍 Поиск по ID, названию, категории..."
+                className="bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-1.5 text-xs text-white outline-none focus:border-[#22C55E] w-64"
+              />
+            </div>
+
+            {loadingServices ? (
+              <div className="py-8 text-center text-xs text-zinc-400">Загрузка услуг с SMM-панели...</div>
+            ) : services.length === 0 ? (
+              <div className="py-8 text-center text-xs text-zinc-500">
+                Нажмите «📋 Услуги API 1» или «📋 Услуги API 2» выше после сохранения URL и ключа.
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1">
+                {filteredServices.map((s) => (
+                  <div
+                    key={`${serviceSlot}-${s.service}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1F1F24] bg-[#0C0C0E] px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 font-mono text-[11px] shrink-0">
+                          ID: {s.service}
+                        </span>
+                        <span className="text-white font-medium truncate">{s.name}</span>
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5">
+                        {s.category} · мин/макс: {s.min}–{s.max} · цена/1k: {s.rate}
+                        {s.refill ? " · ♻️ Рефилл" : ""}
+                        {s.cancel ? " · 🚫 Отмена" : ""}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy || loadingLots}
+                        onClick={() => openBindServiceToLot(s, serviceSlot)}
+                        className="px-2.5 py-1 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/35 text-[10px] text-[#22C55E] hover:bg-[#22C55E]/25 font-medium"
+                      >
+                        🔗 Привязать к лоту
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualSlot(serviceSlot);
+                          setManualServiceId(String(s.service));
+                          setTab("overview");
+                          setBanner(`Выбран Service ID ${s.service} (${serviceSlot.toUpperCase()}) для ручного запуска`, "info");
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-200 hover:border-cyan-400/50"
+                      >
+                        ⚡ Ручной
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : tab === "settings" ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          {/* Lots binding & switches */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-semibold text-white">🎯 Привязка лотов FunPay и теги `ID:` / `ID2:`</div>
+                <div className="text-[10px] text-zinc-400">
+                  Можно привязать лоты ниже или просто добавить `ID: &lt;число&gt;` / `#Quan: &lt;число&gt;` в описание лота на FunPay
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {runtime.api1_configured && (
+                  <button
+                    type="button"
+                    disabled={loadingServices || busy}
+                    onClick={() => handleLoadServices("api1", false)}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-emerald-300 hover:border-emerald-400/50"
+                  >
+                    📋 Услуги API 1 ({servicesBySlot.api1.length})
+                  </button>
+                )}
+                {runtime.api2_configured && (
+                  <button
+                    type="button"
+                    disabled={loadingServices || busy}
+                    onClick={() => handleLoadServices("api2", false)}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-indigo-300 hover:border-indigo-400/50"
+                  >
+                    📋 Услуги API 2 ({servicesBySlot.api2.length})
+                  </button>
+                )}
+                {boundLots.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={loadingLots || busy}
+                    onClick={handleInspectTags}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-amber-300 hover:border-amber-400/50"
+                  >
+                    🏷️ Считать ID:/#Quan
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={loadingLots || busy}
+                  onClick={handleRefreshLots}
+                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50"
+                >
+                  {loadingLots ? "Загрузка..." : "🔄 Загрузить лоты"}
+                </button>
+              </div>
+            </div>
+
+            <input
+              value={lotSearch}
+              onChange={(e) => setLotSearch(e.target.value)}
+              placeholder="🔍 Поиск по лотам FunPay..."
+              className={inputCls}
+            />
+
+            <div className="max-h-40 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+              {availableLots.length === 0 ? (
+                <div className="text-[11px] text-zinc-500 py-3 text-center">
+                  Нажмите «🔄 Загрузить лоты», чтобы привязать конкретные лоты (не забудьте «💾 Сохранить»).
+                </div>
+              ) : (
+                availableLots
+                  .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
+                  .map((l) => {
+                    const checked = boundLots.some((x) => String(x.id) === String(l.id));
+                    return (
+                      <button
+                        key={l.id}
+                        type="button"
+                        onClick={() => toggleBoundLot(l)}
+                        className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition ${
+                          checked
+                            ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                            : "border-transparent bg-transparent text-zinc-300 hover:bg-[#18181B]"
+                        }`}
+                      >
+                        <span className="truncate flex-1">{l.title}</span>
+                        {checked && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">✓ Привязан</span>
+                        )}
+                        <span className="text-zinc-500 shrink-0">#{l.id}</span>
+                      </button>
+                    );
+                  })
+              )}
+            </div>
+
+            {boundLots.length > 0 && (
+              <div className="rounded-xl bg-[#0C0C0E] border border-[#22C55E]/25 p-2.5 space-y-2">
+                <div className="text-[11px] text-[#22C55E] font-medium">
+                  ✓ Привязанные лоты ({boundLots.length}) — выберите услугу из каталога и множитель × шт.:
+                </div>
+                <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+                  {boundLots.map((b) => {
+                    const slot = b.api_slot === "api2" ? "api2" : "api1";
+                    const slotServices = servicesBySlot[slot] || [];
+                    const svcLabel = b.service_name || findServiceName(slot, b.service_id);
+                    const pickerOpen = lotPickerOpenId === String(b.id);
+                    const pickerFiltered = pickerOpen
+                      ? (lotPickerSearch.trim()
+                          ? slotServices.filter((s) =>
+                              `${s.service} ${s.name} ${s.category}`.toLowerCase().includes(lotPickerSearch.toLowerCase())
+                            )
+                          : slotServices
+                        ).slice(0, 80)
+                      : [];
+                    return (
+                      <div
+                        key={b.id}
+                        className="bg-[#09090B] border border-[#1F1F24] rounded-xl p-2.5 space-y-2 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-zinc-200 font-medium truncate" title={b.title}>
+                            #{b.id} · {b.title || "Лот"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => toggleBoundLot(b)}
+                            className="text-zinc-500 hover:text-rose-400 px-1 shrink-0"
+                            title="Отвязать лот"
+                          >
+                            ✕
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => updateBoundLotFields(b.id, { api_slot: slot === "api2" ? "api1" : "api2" })}
+                            className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[10px] text-cyan-300 shrink-0"
+                          >
+                            {slot === "api2" ? "API 2" : "API 1"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={loadingServices}
+                            onClick={async () => {
+                              if (pickerOpen) {
+                                setLotPickerOpenId("");
+                                return;
+                              }
+                              setLotPickerSearch("");
+                              setLotPickerOpenId(String(b.id));
+                              if (slotServices.length === 0) {
+                                await handleLoadServices(slot, false);
+                              }
+                            }}
+                            className={`flex-1 min-w-[140px] px-2.5 py-1 rounded-lg border text-left truncate transition ${
+                              b.service_id
+                                ? "bg-[#121C15] border-[#22C55E]/35 text-emerald-200"
+                                : "bg-[#18181B] border-amber-500/40 text-amber-300"
+                            }`}
+                          >
+                            {b.service_id
+                              ? `🎯 #${b.service_id}${svcLabel ? ` · ${svcLabel}` : ""} ▾`
+                              : "🎯 Выбрать услугу с сайта ▾"}
+                          </button>
+                          <input
+                            type="number"
+                            min={1}
+                            value={b.service_id ?? ""}
+                            onChange={(e) =>
+                              updateBoundLotFields(b.id, {
+                                service_id: e.target.value ? Number(e.target.value) : null,
+                                service_name: e.target.value ? findServiceName(slot, e.target.value) : "",
+                              })
+                            }
+                            placeholder="ID"
+                            title="Или введите числовой Service ID вручную"
+                            className="w-20 bg-[#111114] border border-[#27272A] rounded-lg px-2 py-1 text-[11px] text-amber-300 text-center outline-none"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-[10px] text-zinc-500 mr-1">Множитель (`#Quan`):</span>
+                            {[1, 10, 50, 100, 500, 1000].map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => updateBoundLotField(b.id, "multiplier", m)}
+                                className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                  Number(b.multiplier || 1) === m
+                                    ? "bg-[#22C55E]/20 border-[#22C55E]/40 text-[#22C55E] font-semibold"
+                                    : "bg-[#111114] border-[#23232A] text-zinc-400 hover:text-white"
+                                }`}
+                              >
+                                ×{m}
+                              </button>
+                            ))}
+                            <input
+                              type="number"
+                              min={1}
+                              value={b.multiplier ?? 1}
+                              onChange={(e) => updateBoundLotField(b.id, "multiplier", Math.max(1, Number(e.target.value || 1)))}
+                              className="w-16 bg-[#111114] border border-[#27272A] rounded px-1.5 py-0.5 text-[10px] text-white text-center outline-none"
+                            />
+                          </div>
+                          <span className={`text-[10px] ${b.service_id ? "text-zinc-400" : "text-amber-300"}`}>
+                            {b.service_id
+                              ? `1 шт. → ${Math.max(1, Number(b.multiplier || 1))} ед. (#${b.service_id})`
+                              : "⚠️ Укажите услугу"}
+                          </span>
+                        </div>
+
+                        {pickerOpen && (
+                          <div className="mt-1 rounded-xl border border-[#27272A] bg-[#111114] p-2 space-y-1.5">
+                            <input
+                              value={lotPickerSearch}
+                              onChange={(e) => setLotPickerSearch(e.target.value)}
+                              placeholder={`🔍 Поиск услуги в ${slot === "api2" ? "API 2" : "API 1"}...`}
+                              className={inputCls}
+                            />
+                            <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
+                              {loadingServices && slotServices.length === 0 ? (
+                                <div className="py-3 text-center text-[10px] text-zinc-400">Загрузка каталога услуг...</div>
+                              ) : pickerFiltered.length === 0 ? (
+                                <div className="py-3 text-center text-[10px] text-zinc-500">
+                                  Нет услуг по фильтру (проверьте API URL и API KEY в соседней вкладке)
+                                </div>
+                              ) : (
+                                pickerFiltered.map((s) => (
+                                  <button
+                                    key={`${slot}-pick-${s.service}`}
+                                    type="button"
+                                    onClick={() => {
+                                      updateBoundLotFields(b.id, {
+                                        service_id: Number(s.service),
+                                        service_name: String(s.name || ""),
+                                      });
+                                      setLotPickerOpenId("");
+                                    }}
+                                    className="w-full text-left px-2 py-1.5 rounded-lg bg-[#09090B] hover:bg-[#18181B] border border-transparent hover:border-[#22C55E]/40 flex items-center justify-between gap-2 transition"
+                                  >
+                                    <span className="truncate text-zinc-200 flex-1">
+                                      <span className="text-cyan-300 font-mono mr-1.5">#{s.service}</span>
+                                      {s.name}
+                                    </span>
+                                    <span className="text-[10px] text-zinc-500 shrink-0">{s.rate}/1k</span>
+                                  </button>
+                                ))
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2 pt-1">
+              {[
+                ["require_confirmation", "Запрашивать подтверждение ссылки (+/-)", "После ссылки клиент подтверждает заказ знаком + или отменяет знаком -"],
+                ["allow_tg_private", "Разрешать приватные ссылки Telegram (/c/ и +)", "Если выкл — бот просит публичную ссылку на пост/канал"],
+                ["auto_refund_on_error", "Автовозврат при ошибке/отмене в SMM", "Вернёт деньги на FunPay, если панель отклонила или отменила заказ"],
+                ["auto_recreate_partial", "Пересоздавать остаток при Partial", "При частичном выполнении автоматически дозаказывает remains (до лимита попыток)"],
+                ["auto_refill", "Авто-рефилл завершённых заказов", "Периодически отправляет refill для выполненных заказов за последние 48 часов"],
+                ["notify_tg", "Уведомления в Telegram", "Отчёты с чистой прибылью, балансами и ошибками"],
+              ].map(([key, title, desc]) => (
+                <div key={key} className="flex items-center justify-between gap-3 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5">
+                  <div>
+                    <div className="text-xs font-medium text-white">{title}</div>
+                    <div className="text-[10px] text-zinc-500">{desc}</div>
+                  </div>
+                  <Switch checked={Boolean(cfg[key])} onChange={(v) => setField(key, v)} />
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-[11px] text-zinc-400">Интервал опроса статусов (сек.)</label>
+                <NumberInput
+                  value={cfg.poll_interval_sec ?? 60}
+                  min={20}
+                  fallback={60}
+                  onChange={(v) => setField("poll_interval_sec", v)}
+                  className={`${inputCls} mt-1`}
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-zinc-400">Макс. пересозданий Partial</label>
+                <NumberInput
+                  value={cfg.max_recreate_attempts ?? 3}
+                  min={1}
+                  fallback={3}
+                  onChange={(v) => setField("max_recreate_attempts", v)}
+                  className={`${inputCls} mt-1`}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Chat Templates & TG notification switches */}
+          <div className={`${cardCls} space-y-3`}>
+            <div className="text-sm font-semibold text-white">💬 Шаблоны сообщений покупателю</div>
+            <div className="text-[11px] text-zinc-400">
+              Переменные: <code className="text-emerald-300">{"{order_id}"}</code>,{" "}
+              <code className="text-emerald-300">{"{order_title}"}</code>,{" "}
+              <code className="text-emerald-300">{"{amount}"}</code>,{" "}
+              <code className="text-emerald-300">{"{link}"}</code>,{" "}
+              <code className="text-emerald-300">{"{smm_order_id}"}</code>,{" "}
+              <code className="text-emerald-300">{"{status_cmd}"}</code>
+            </div>
+
+            <div>
+              <label className="text-[11px] text-zinc-400">Приветствие и запрос ссылки (`welcome`)</label>
+              <textarea rows={4} value={cfg.templates?.welcome || ""} onChange={(e) => setTpl("welcome", e.target.value)} className={`${inputCls} mt-1`} />
+            </div>
+
+            <div>
+              <label className="text-[11px] text-zinc-400">Подтверждение ссылки `+` / `-` (`confirm`)</label>
+              <textarea rows={4} value={cfg.templates?.confirm || ""} onChange={(e) => setTpl("confirm", e.target.value)} className={`${inputCls} mt-1`} />
+            </div>
+
+            <div>
+              <label className="text-[11px] text-zinc-400">Заказ отправлен в SMM (`created`)</label>
+              <textarea rows={4} value={cfg.templates?.created || ""} onChange={(e) => setTpl("created", e.target.value)} className={`${inputCls} mt-1`} />
+            </div>
+
+            <div className="rounded-xl border border-[#1F1F24] bg-[#0C0C0E] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowTplAdvanced((v) => !v)}
+                className="w-full px-3.5 py-2 flex items-center justify-between text-xs text-zinc-300 hover:bg-[#141419]"
+              >
+                <span>⚙️ Остальные шаблоны (Completed / Canceled / Partial) и детальные алерты TG</span>
+                <span>{showTplAdvanced ? "▲" : "▼"}</span>
+              </button>
+              {showTplAdvanced && (
+                <div className="p-3 border-t border-[#1F1F24] space-y-3">
+                  <div>
+                    <label className="text-[11px] text-zinc-400">Заказ выполнен (`completed`)</label>
+                    <textarea rows={3} value={cfg.templates?.completed || ""} onChange={(e) => setTpl("completed", e.target.value)} className={`${inputCls} mt-1`} />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-zinc-400">Отменён SMM-панелью (`canceled`)</label>
+                    <textarea rows={2} value={cfg.templates?.canceled || ""} onChange={(e) => setTpl("canceled", e.target.value)} className={`${inputCls} mt-1`} />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-zinc-400">Частичный заказ пересоздан (`partial`)</label>
+                    <textarea rows={2} value={cfg.templates?.partial || ""} onChange={(e) => setTpl("partial", e.target.value)} className={`${inputCls} mt-1`} />
+                  </div>
+                  {[
+                    ["notify_new_order", "TG: отчёт о новом заказе с прибылью"],
+                    ["notify_error_order", "TG: уведомление об ошибке SMM"],
+                    ["notify_balance_before", "TG: баланс панели до заказа"],
+                    ["notify_balance_after", "Показывать остаток баланса в отчёте"],
+                  ].map(([k, lbl]) => (
+                    <div key={k} className="flex items-center justify-between text-xs text-zinc-300">
+                      <span>{lbl}</span>
+                      <Switch checked={Boolean(cfg[k])} onChange={(v) => setField(k, v)} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : tab === "logs" ? (
+        <div className={`${cardCls} space-y-3`}>
+          <h3 className="text-sm font-semibold text-white">🪵 Журнал работы AutoSMM</h3>
+          {logs.length === 0 ? (
+            <div className="py-10 text-center text-xs text-zinc-500">Записей пока нет.</div>
+          ) : (
+            <div className="space-y-1.5 max-h-[460px] overflow-y-auto pr-1 font-mono text-[11px]">
+              {logs.map((l, idx) => (
+                <div key={idx} className="bg-[#09090B] border border-[#18181F] rounded-lg px-2.5 py-1.5 flex items-start gap-2">
+                  <span className="text-zinc-500 shrink-0">{l.ts}</span>
+                  <span className={l.level === "ERROR" ? "text-rose-300" : l.level === "WARN" ? "text-amber-300" : "text-zinc-200"}>
+                    {l.message}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-white">🚀 Быстрый старт (4 шага)</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1.5">
+                <div className="text-[#22C55E] font-semibold">Шаг 1 · Подключение SMM API</div>
+                <div className="text-zinc-400">
+                  Во вкладке «API и услуги» укажите <code className="text-white">API URL</code> (например{" "}
+                  <code className="text-cyan-300">.../api/v2</code>) и <code className="text-white">API KEY</code> основной панели. Один из готовых сервисов — TwiBoost.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openExternal(TWIBOOST_REF_URL)}
+                  className="text-[11px] text-[#22C55E] hover:underline font-medium"
+                >
+                  🌐 Перейти на TwiBoost ↗
+                </button>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 2 · Выбор услуги на сайте</div>
+                <div className="text-zinc-400">
+                  Нажмите <span className="text-zinc-200">📋 Услуги API 1</span> и прямо напротив нужной услуги нажмите{" "}
+                  <span className="text-emerald-300">🔗 Привязать к лоту</span> — каталог сам подгрузит лоты FunPay.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 3 · Пикер или теги `ID:`</div>
+                <div className="text-zinc-400">
+                  Выбирайте услугу и множитель <code className="text-amber-300">×100</code> прямо в карточке лота ИЛИ добавьте в описание на FunPay{" "}
+                  <code className="text-amber-300">ID: 365</code> и <code className="text-amber-300">#Quan: 100</code>.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 4 · Проверка и запуск</div>
+                <div className="text-zinc-400">
+                  Нажмите <span className="text-zinc-200">💰 Проверить баланс API</span> и запустите плагин кнопкой <span className="text-zinc-200">▶ Запустить</span> в шапке.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#22C55E]/30 bg-[#111114] p-5 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">🏷️ Теги описания лотов, множитель `#Quan` и команды в чате</h3>
+              <span className="px-2 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-[10px]">
+                API 1 + API 2 • Количество × #Quan
+              </span>
+            </div>
+            <p className="text-zinc-400">
+              Вы можете привязать лоты в интерфейсе ИЛИ прописать теги в конце описания на FunPay: <code className="text-cyan-300">ID: 365</code> (для API 1) или{" "}
+              <code className="text-indigo-300">ID2: 120</code> (для API 2), а также <code className="text-amber-300">#Quan: 100</code>.
+              Если покупатель оплатил <b className="text-zinc-200">2 шт.</b> лота с <code className="text-amber-300">#Quan: 100</code>, плагин закажет в панели <b className="text-amber-300">200 ед.</b>
+              Посторонние лоты без привязки и тегов полностью игнорируются.
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+                <div className="text-white font-semibold">Диалог с покупателем</div>
+                <div className="text-zinc-400">
+                  Если ссылки нет в самом заказе — бот отправляет инструкцию и ждёт URL. При включённом подтверждении просит <code className="text-white">+</code> (старт) или <code className="text-white">-</code> (автовозврат); при выключенном запускает накрутку сразу.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+                <div className="text-white font-semibold">Команды покупателя в чате</div>
+                <div className="text-zinc-400">
+                  <code className="text-cyan-300">#статус [id]</code> / <code className="text-indigo-300">#инфо [id]</code> — прогресс и остаток;{" "}
+                  <code className="text-emerald-300">#рефилл [id]</code> — запрос докрутки. Покупатель видит и может рефиллить только <b>свои</b> заказы из этого чата.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+              <h3 className="text-sm font-semibold text-white">🛡️ Контроль статусов, Partial и защита от потерь</h3>
+              <ul className="space-y-1.5 text-zinc-400">
+                <li>
+                  • <b className="text-zinc-200">Фоновый трекер:</b> проверяет активные заказы строго в их родной панели (`API 1` или `API 2`) и уведомляет покупателя при `Completed`.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Безопасный Partial:</b> остаток пересоздаётся <b>только</b> если опция явно включена, с жёстким лимитом попыток (`max_recreate_attempts`).
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Отмена и возвраты:</b> при `Canceled` в панели или отмене `-` срабатывает опциональный автовозврат; возврат на FunPay автоматически снимает ожидание ссылки.
+                </li>
+              </ul>
+            </div>
+
+            <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+              <h3 className="text-sm font-semibold text-white">🔐 Безопасность ключей, антиспам и прибыль</h3>
+              <ul className="space-y-1.5 text-zinc-400">
+                <li>
+                  • <b className="text-zinc-200">Защита секретов:</b> API KEY хранятся на сервере, передаются в панель через `POST` и маскируются в интерфейсе.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Антидубль и антиспам:</b> память `processed_orders` исключает двойной заказ, а системные уведомления FunPay и повторные сообщения игнорируются.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Расчёт прибыли:</b> списание с SMM-панели автоматически конвертируется по курсу USD/RUB (или по вашему резервному курсу) прямо в карточку заказа и Telegram-отчёт.
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Bind Service -> FunPay Lot Modal */}
+      {bindModalService && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setBindModalService(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-[#27272A] bg-[#111114] p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white">🔗 Привязка услуги к лоту FunPay</div>
+                <div className="text-xs text-cyan-300 mt-0.5 truncate">
+                  {bindModalService.slot === "api2" ? "API 2" : "API 1"} · ID {bindModalService.service.service} — {bindModalService.service.name}
+                </div>
+              </div>
+              <button type="button" onClick={() => setBindModalService(null)} className="text-zinc-400 hover:text-white text-sm">
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-zinc-400">Множитель количества (`#Quan`) за 1 шт. лота на FunPay:</div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[1, 10, 50, 100, 500, 1000].map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setBindModalMult(m)}
+                    className={`px-2.5 py-1 rounded-lg text-xs border ${
+                      Number(bindModalMult) === m
+                        ? "bg-[#22C55E]/20 border-[#22C55E]/40 text-[#22C55E] font-semibold"
+                        : "bg-[#09090B] border-[#23232A] text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    ×{m}
+                  </button>
+                ))}
+                <NumberInput value={bindModalMult} min={1} fallback={1} onChange={(v) => setBindModalMult(v)} className="w-24 bg-[#09090B] border border-[#23232A] rounded-lg px-2.5 py-1 text-xs text-white" />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-zinc-400">Кликните по лоту FunPay для мгновенной привязки и сохранения:</span>
+                <button
+                  type="button"
+                  disabled={loadingLots}
+                  onClick={handleRefreshLots}
+                  className="text-[11px] text-cyan-300 hover:underline"
+                >
+                  {loadingLots ? "Загрузка..." : "🔄 Обновить лоты"}
+                </button>
+              </div>
+              <input
+                value={bindModalSearch}
+                onChange={(e) => setBindModalSearch(e.target.value)}
+                placeholder="🔍 Поиск лота по названию или #ID..."
+                className={inputCls}
+              />
+              <div className="max-h-60 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+                {availableLots.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-zinc-500">
+                    {loadingLots ? "Загружаем ваши лоты FunPay..." : "Лоты не найдены. Проверьте подключение аккаунта FunPay."}
+                  </div>
+                ) : (
+                  availableLots
+                    .filter((l) => !bindModalSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(bindModalSearch.toLowerCase()))
+                    .map((l) => {
+                      const cur = boundLots.find((x) => String(x.id) === String(l.id));
+                      return (
+                        <button
+                          key={`modal-lot-${l.id}`}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleConfirmBindServiceToLot(l)}
+                          className={`w-full text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 transition ${
+                            cur
+                              ? "border-[#22C55E]/40 bg-[#121C15] text-white hover:border-[#22C55E]"
+                              : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B] hover:border-[#27272A]"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-medium">{l.title}</div>
+                            {cur?.service_id && (
+                              <div className="text-[10px] text-amber-300">
+                                Сейчас: {(cur.api_slot || "api1").toUpperCase()} #{cur.service_id} (×{cur.multiplier || 1}) → будет заменено
+                              </div>
+                            )}
+                          </div>
+                          <span className="px-2 py-1 rounded-lg bg-[#22C55E]/15 text-[#22C55E] text-[10px] shrink-0 font-semibold">
+                            ✓ Выбрать #{l.id}
+                          </span>
+                        </button>
+                      );
+                    })
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

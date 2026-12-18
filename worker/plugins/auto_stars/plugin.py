@@ -101,7 +101,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "delivery_retry_delay": 5.0,
     "auto_refund": False,
     "request_timeout": 12,
-    # Фильтрация лотов и диалог в FunPay
+    # Привязка лотов, фильтрация и диалог в FunPay
+    "lot_ids": [],
+    "processed_orders": [],
+    "enforce_allowed_quantities": False,
     "only_stars_lots": True,
     "stars_keywords": "зв,звезд,звёзд,stars,telegram stars",
     "allowed_quantities": list(DEFAULT_ALLOWED_QUANTITIES),
@@ -109,6 +112,80 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "notify_tg": True,
     "templates": dict(DEFAULT_TEMPLATES),
 }
+
+
+def parse_stars_description_tags(text: str) -> int | None:
+    """Извлекает тег #Stars:<N> из подробного описания лота/заказа FunPay."""
+    m = re.search(r"#stars\s*[:=]\s*(\d+)", str(text or ""), re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        val = int(m.group(1))
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _clean_order_desc(desc: str) -> tuple[str, int]:
+    """Удаляет хвост ', N шт.' из описания заказа и возвращает (clean_desc, amount)."""
+    raw = str(desc or "").strip()
+    amount = 1
+    m = re.search(r",\s*(\d+)\s*шт\.?\s*$", raw, re.IGNORECASE)
+    if m:
+        amount = max(1, int(m.group(1)))
+        raw = raw[: m.start()].strip()
+    return raw, amount
+
+
+def _normalize_lot_ids(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, dict):
+            lid = str(item.get("id") or "").strip()
+            title = str(item.get("title") or "").strip()
+            stars_raw = item.get("stars")
+        else:
+            lid = str(item or "").strip()
+            title = ""
+            stars_raw = None
+        if not lid or lid in seen:
+            continue
+        seen.add(lid)
+        stars_val: int | None = None
+        if stars_raw not in (None, "", 0, "0"):
+            try:
+                sv = int(stars_raw)
+                if sv > 0:
+                    stars_val = sv
+            except (TypeError, ValueError):
+                pass
+        out.append({"id": lid, "title": title, "stars": stars_val})
+    return out
+
+
+def _is_noise_message(msg: str, bot_name: str = "") -> bool:
+    """Отсекает системные уведомления FunPay и собственные сообщения плагина."""
+    low = str(msg or "").strip().lower()
+    if not low:
+        return True
+    if bot_name and low == bot_name.strip().lower():
+        return True
+    noise = (
+        "оплатил заказ",
+        "вернул деньги",
+        "подтвердил успешное выполнение",
+        "не забудьте потом нажать",
+        "оставил отзыв",
+        "ваш заказ #",
+        "спасибо за заказ #",
+        "чтобы отправить звёзды",
+        "не удалось найти пользователя",
+        "звёзды зачислены на ваш telegram",
+    )
+    return any(x in low for x in noise)
 
 _INSTANCE: AutoStarsPlugin | None = None
 
@@ -134,8 +211,10 @@ class AutoStarsPlugin(BasePlugin):
         self.logs: list[dict[str, Any]] = []
         self._account_auth: dict[str, str] = {}
         self._order_lock = asyncio.Lock()
+        self._chat_reply_lock = asyncio.Lock()
         self._recheck_task: asyncio.Task[None] | None = None
         self._seeded_orders: set[str] = set()
+        self._recent_chat_msgs: dict[str, float] = {}
         self._initial_sync_done: bool = False
         self._last_wallet_info: dict[str, Any] = {}
         self._load_all()
@@ -174,6 +253,10 @@ class AutoStarsPlugin(BasePlugin):
             cfg["allowed_quantities"] = clean_q or list(DEFAULT_ALLOWED_QUANTITIES)
         else:
             cfg["allowed_quantities"] = list(DEFAULT_ALLOWED_QUANTITIES)
+        cfg["lot_ids"] = _normalize_lot_ids(cfg.get("lot_ids"))
+        cfg["processed_orders"] = [
+            str(x).lstrip("#").strip() for x in (cfg.get("processed_orders") or []) if str(x).strip()
+        ][-2000:]
         cfg["mnemonic"] = normalize_mnemonic(cfg.get("mnemonic"))
         self.config = cfg
 
@@ -306,6 +389,7 @@ class AutoStarsPlugin(BasePlugin):
         safe_cfg["cookie_valid"] = bool(cookies) and not missing_cookie_keys
         safe_cfg["cookie_keys_present"] = sorted(cookies.keys())
         safe_cfg["missing_cookie_keys"] = missing_cookie_keys
+        safe_cfg.pop("processed_orders", None)
 
         orders_list = sorted(self.orders.values(), key=lambda x: int(x.get("created_at") or 0), reverse=True)
         completed = [o for o in orders_list if o.get("status") == "completed"]
@@ -323,6 +407,7 @@ class AutoStarsPlugin(BasePlugin):
             "stats": stats,
             "orders": orders_list[:200],
             "logs": self.logs[:150],
+            "available_lots": self._load_cached_lots(),
             "default_templates": dict(DEFAULT_TEMPLATES),
             "runtime": {
                 "tonutils_installed": ok_ton,
@@ -342,6 +427,7 @@ class AutoStarsPlugin(BasePlugin):
             "is_testnet",
             "show_sender",
             "auto_refund",
+            "enforce_allowed_quantities",
             "only_stars_lots",
             "ask_username_in_chat",
             "notify_tg",
@@ -407,6 +493,8 @@ class AutoStarsPlugin(BasePlugin):
             cleaned = sorted({int(x) for x in patch["allowed_quantities"] if str(x).strip().isdigit() and int(x) > 0})
             if cleaned:
                 self.config["allowed_quantities"] = cleaned
+        if "lot_ids" in patch:
+            self.config["lot_ids"] = _normalize_lot_ids(patch["lot_ids"])
 
         if "templates" in patch and isinstance(patch["templates"], dict):
             tpls = dict(self.config.get("templates") or DEFAULT_TEMPLATES)
@@ -460,53 +548,205 @@ class AutoStarsPlugin(BasePlugin):
         )
         return {"ok": True, "preflight": res, "state": self.get_state()}
 
-    # --------------------------------------------------------------- Order Parsing & Helpers
-    @staticmethod
-    def extract_order_info(description: str, order_html: str = "") -> tuple[str | None, int | None, int]:
+    # --------------------------------------------------------------- Lots, Parsing & Anti-spam Helpers
+    @classmethod
+    def extract_stars_from_text(cls, text: str) -> int | None:
+        raw = str(text or "")
+        if not raw.strip():
+            return None
+        tag_val = parse_stars_description_tags(raw)
+        if tag_val:
+            return tag_val
+        m_stars = re.search(r"(?<!\d)(\d+)\s*(?:зв(?:ёзд|езд|езды|ёзды)?|stars?|⭐|🌟)\b", raw, re.IGNORECASE)
+        if not m_stars:
+            m_stars = re.search(r"(\d+)\s*(?:зв|stars?|⭐)", raw, re.IGNORECASE)
+        return int(m_stars.group(1)) if m_stars else None
+
+    def _load_cached_lots(self) -> list[dict[str, Any]]:
+        try:
+            from app.cache import get_cache  # noqa: PLC0415
+
+            cached_lots = get_cache("lots") or {}
+            raw_list = list(cached_lots.get("lots") or []) if isinstance(cached_lots.get("lots"), list) else []
+            if not raw_list:
+                worker_data_dir = DATA_DIR.parent
+                for store_file in sorted(worker_data_dir.glob("lots_store_*.json")):
+                    try:
+                        store_data = json.loads(store_file.read_text(encoding="utf-8"))
+                        lbs = store_data.get("lots_by_subcat") or {}
+                        for cat_lots in lbs.values():
+                            if isinstance(cat_lots, list):
+                                raw_list.extend(cat_lots)
+                        if raw_list:
+                            break
+                    except Exception:
+                        pass
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in raw_list:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                lid = str(item.get("id"))
+                if lid in seen:
+                    continue
+                seen.add(lid)
+                title = str(item.get("title") or item.get("description") or "")
+                out.append({
+                    "id": lid,
+                    "title": title,
+                    "subcategory": str(item.get("subcategory") or ""),
+                    "price": float(item.get("price") or 0.0),
+                    "active": bool(item.get("active")),
+                    "detected_stars": self.extract_stars_from_text(title),
+                })
+            return out
+        except Exception:
+            return []
+
+    async def refresh_and_inspect_lots(self) -> dict[str, Any]:
+        gk, ua = await self._get_fp_auth()
+        if not gk:
+            raise ValueError("Нет подключённого аккаунта FunPay для загрузки лотов")
+        from app.cache import set_cache  # noqa: PLC0415
+        from app.routers.funpay import fetch_funpay_profile_sync  # noqa: PLC0415
+
+        profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua)
+        set_cache("lots", {
+            "total_lots_count": profile.get("total_lots_count", 0),
+            "active_lots_count": profile.get("active_lots_count", 0),
+            "lots": profile.get("lots") or [],
+        })
+        tag_stats = await self.inspect_bound_lots()
+        return {"ok": True, **tag_stats, "state": self.get_state()}
+
+    async def inspect_bound_lots(self) -> dict[str, Any]:
+        bound = self.config.get("lot_ids") or []
+        if not bound:
+            return {"checked": 0, "updated": 0}
+        gk, ua = await self._get_fp_auth()
+        if not gk:
+            return {"checked": 0, "updated": 0}
+        from bs4 import BeautifulSoup  # noqa: PLC0415
+        from app.funpay_session import get_fp_http_session  # noqa: PLC0415
+
+        def _fetch_one(lid: int) -> int | None:
+            sess, *_ = get_fp_http_session(gk, ua)
+            resp = sess.get(f"https://funpay.com/lots/offerEdit?offer={int(lid)}", timeout=15)
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "html.parser")
+            texts = [ta.get_text() or "" for ta in soup.find_all("textarea") if "desc" in str(ta.get("name") or "").lower() or not ta.get("name")]
+            return parse_stars_description_tags("\n".join(texts))
+
+        checked = 0
+        updated = 0
+        for item in bound:
+            try:
+                lid_int = int(str(item.get("id") or "").strip())
+            except ValueError:
+                continue
+            checked += 1
+            try:
+                tag_stars = await asyncio.to_thread(_fetch_one, lid_int)
+                if tag_stars and item.get("stars") != tag_stars:
+                    item["stars"] = tag_stars
+                    updated += 1
+            except Exception:
+                pass
+        if updated:
+            self._persist_all()
+            self._add_log(f"Считан тег #Stars для {updated} привязанных лотов")
+        return {"checked": checked, "updated": updated}
+
+    @classmethod
+    def extract_order_info(cls, description: str, order_html: str = "", extra_text: str = "") -> tuple[str | None, int | None, int]:
         desc = description if isinstance(description, str) else ""
         ohtml = order_html if isinstance(order_html, str) else ""
+        extra = extra_text if isinstance(extra_text, str) else ""
+        plain_html = re.sub(r"<[^>]+>", " ", ohtml)
+
         login: str | None = None
-        m_login = re.search(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{4,31})\b", desc)
-        if m_login:
-            login = m_login.group(1)
-        else:
+        for src in (desc, plain_html, extra):
+            m_login = re.search(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{4,31})\b", src)
+            if m_login and m_login.group(1).lower() != "funpay":
+                login = m_login.group(1)
+                break
+        if not login:
+            for src in (desc, plain_html, extra):
+                m_field = re.search(
+                    r"(?:username|юзернейм|ник|tg|telegram|получатель)\s*[:=-]\s*@?([A-Za-z][A-Za-z0-9_]{4,31})\b",
+                    src,
+                    re.IGNORECASE,
+                )
+                if m_field:
+                    login = m_field.group(1)
+                    break
+        if not login:
             parts = [p.strip().lstrip("@") for p in desc.split(",") if p.strip()]
             for cand in reversed(parts):
                 if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", cand):
                     login = cand
                     break
 
-        m_stars = re.search(r"(?<!\d)(\d+)\s*(?:зв(?:ёзд|езд|езды|ёзды)?|stars?|⭐|🌟)\b", desc, re.IGNORECASE)
-        if not m_stars:
-            m_stars = re.search(r"(\d+)\s*(?:зв|stars?|⭐)", desc, re.IGNORECASE)
-        stars = int(m_stars.group(1)) if m_stars else None
+        stars = parse_stars_description_tags(f"{extra}\n{desc}\n{plain_html}")
+        if stars is None:
+            stars = cls.extract_stars_from_text(desc)
+        if stars is None and extra:
+            stars = cls.extract_stars_from_text(extra)
 
         qty_patterns = (
             r"(?:количеств(?:о|а)|quantity|qty)\s*[:=]?\s*(\d+)",
             r"(?<!\d)(\d+)\s*шт\.?\b",
             r"(?:x|×)\s*(\d+)(?!\d)",
         )
-        qty = 1
-        plain_html = re.sub(r"<[^>]+>", " ", ohtml)
+        _, clean_qty = _clean_order_desc(desc)
+        qty = clean_qty
         for src in (desc, plain_html):
             for pat in qty_patterns:
                 m_qty = re.search(pat, src, re.IGNORECASE)
                 if m_qty:
-                    qty = int(m_qty.group(1))
+                    qty = max(1, int(m_qty.group(1)))
                     break
             if qty > 1:
                 break
         return login, stars, max(1, qty)
 
-    def _matches_stars_lot(self, description: str, unit_stars: int | None) -> bool:
+    def _match_lot_for_order(self, order: dict[str, Any]) -> tuple[bool, dict[str, Any] | None, int]:
+        desc_raw = str(order.get("description") or "")
+        clean_desc, parsed_amount = _clean_order_desc(desc_raw)
+        count = max(1, int(order.get("amount") or parsed_amount or 1))
+        low_desc = clean_desc.lower()
+        order_lot_id = str(order.get("lot_id") or "").strip()
+
+        bound_lots = self.config.get("lot_ids") or []
+        if bound_lots:
+            best_score = 0
+            best_lot: dict[str, Any] | None = None
+            for item in bound_lots:
+                if not isinstance(item, dict):
+                    continue
+                lid = str(item.get("id") or "").strip()
+                ltitle = str(item.get("title") or "").strip().lower()
+                score = 0
+                if order_lot_id and lid and order_lot_id == lid:
+                    score = 1000
+                elif ltitle:
+                    clean_lot_title, _ = _clean_order_desc(ltitle)
+                    if clean_lot_title and clean_lot_title == low_desc:
+                        score = 500 + len(clean_lot_title)
+                    elif clean_lot_title and len(clean_lot_title) >= 3 and (clean_lot_title in low_desc or low_desc in clean_lot_title):
+                        score = 200 + min(len(clean_lot_title), len(low_desc))
+                if score > best_score:
+                    best_score = score
+                    best_lot = item
+            return (best_lot is not None), best_lot, count
+
         if not self.config.get("only_stars_lots", True):
-            return unit_stars is not None
-        low = str(description or "").lower()
+            return True, None, count
         raw_kw = str(self.config.get("stars_keywords") or "зв,звезд,звёзд,stars,telegram stars")
         kws = [k.strip().lower() for k in raw_kw.split(",") if k.strip()]
         if not kws:
-            return unit_stars is not None
-        return any(k in low for k in kws)
+            return True, None, count
+        return any(k in low_desc for k in kws), None, count
 
     def _render_tpl(self, key: str, rec: dict[str, Any], **extra: Any) -> str:
         tpls = self.config.get("templates") or DEFAULT_TEMPLATES
@@ -643,8 +883,10 @@ class AutoStarsPlugin(BasePlugin):
                     cid = await self._resolve_chat_id(buyer, account)
                     rec["buyer_chat_id"] = cid
                     self._persist_all()
-                if cid and not oid.startswith("MANUAL"):
-                    await self._send_fp_chat(cid, self._render_tpl("delivered", rec), account)
+                if cid and not oid.startswith("MANUAL") and not rec.get("delivered_sent"):
+                    if await self._send_fp_chat(cid, self._render_tpl("delivered", rec), account):
+                        rec["delivered_sent"] = True
+                        self._persist_all()
                 await self._notify_tg(
                     f"🌟 <b>AutoStars: успешная выдача</b>\n\n"
                     f"🆔 Заказ: <code>#{html.escape(oid)}</code>\n"
@@ -715,9 +957,11 @@ class AutoStarsPlugin(BasePlugin):
             self._persist_all()
             self._add_log(f"Заказ #{oid}: транзакция подтверждена через TON Center (TX {tx_hash})")
             cid = int(rec.get("buyer_chat_id") or 0) or await self._resolve_chat_id(str(rec.get("buyer_username") or ""))
-            if cid and not oid.startswith("MANUAL"):
+            if cid and not oid.startswith("MANUAL") and not rec.get("delivered_sent"):
                 rec["buyer_chat_id"] = cid
-                await self._send_fp_chat(cid, self._render_tpl("delivered", rec))
+                if await self._send_fp_chat(cid, self._render_tpl("delivered", rec)):
+                    rec["delivered_sent"] = True
+                self._persist_all()
         elif st == "failed":
             rec["status"] = "failed"
             rec["error"] = str(err or "Транзакция отклонена в сети TON")
@@ -815,55 +1059,128 @@ class AutoStarsPlugin(BasePlugin):
                 return
             for o in orders:
                 oid = str(o.get("order_id") or "").lstrip("#").strip()
+                st_up = str(o.get("status") or "").upper()
+                if "REFUND" in st_up and oid:
+                    await self._handle_refund_order(oid)
+                    continue
                 if not oid or oid in self._seeded_orders:
                     continue
                 self._seeded_orders.add(oid)
-                if "PAID" in str(o.get("status") or "").upper():
+                if "PAID" in st_up:
                     await self._handle_order_event(o, acc, notify_buyer=True)
+        elif etype == "order_refunded":
+            order = data.get("order") or data
+            oid = str(order.get("order_id") or "").lstrip("#").strip()
+            if oid:
+                await self._handle_refund_order(oid)
         elif etype == "new_message":
             await self._handle_chat_message(data, acc)
 
+    def _is_order_processed(self, oid: str) -> bool:
+        return oid in self.orders or oid in set(self.config.get("processed_orders") or [])
+
+    def _mark_order_processed(self, oid: str) -> None:
+        processed = list(self.config.get("processed_orders") or [])
+        if oid not in processed:
+            processed.append(oid)
+        self.config["processed_orders"] = processed[-2000:]
+
+    async def _handle_refund_order(self, oid: str) -> None:
+        rec = self.orders.get(oid)
+        if not rec or rec.get("status") in ("completed", "unknown", "refunded"):
+            return
+        rec["status"] = "refunded"
+        rec["refunded"] = True
+        rec["error"] = "Заказ возвращён на FunPay"
+        rec["updated_at"] = int(time.time())
+        self._persist_all()
+        self._add_log(f"Заказ #{oid}: помечен как возвращённый (отмена ожидания @username)")
+
     async def _handle_order_event(self, o: dict[str, Any], acc: dict[str, Any], *, notify_buyer: bool = True) -> None:
         oid = str(o.get("order_id") or "").lstrip("#").strip()
-        if not oid or oid in self.orders:
+        if not oid or self._is_order_processed(oid):
             return
         st = str(o.get("status") or "").upper()
         if "PAID" not in st or "REFUND" in st or "CLOSED" in st:
             return
 
-        desc = str(o.get("description") or "").strip()
-        login, unit_stars, count = self.extract_order_info(desc)
-        if not self._matches_stars_lot(desc, unit_stars):
+        matched, matched_lot, count = self._match_lot_for_order(o)
+        if not matched:
             return
 
-        # Если нужно — добираем полные детали заказа (HTML/параметры) для точного @username/шт.
+        desc = str(o.get("description") or "").strip()
+        full_desc_hint = str(o.get("full_description") or "")
+        login, unit_stars, _ = self.extract_order_info(desc, extra_text=full_desc_hint)
+        if unit_stars is None and matched_lot:
+            if matched_lot.get("stars"):
+                unit_stars = int(matched_lot["stars"])
+            else:
+                unit_stars = self.extract_stars_from_text(str(matched_lot.get("title") or ""))
+
+        # Добираем полные детали заказа с FunPay (параметры формы + подробное описание #Stars:N)
         if (not login or not unit_stars) and acc.get("golden_key"):
             try:
+                from app.core.template_vars import parse_order_html_details  # noqa: PLC0415
                 from app.funpay_session import get_fp_account  # noqa: PLC0415
 
                 fp_acc = await asyncio.to_thread(get_fp_account, str(acc["golden_key"]), str(acc.get("user_agent") or ""))
                 full = await asyncio.to_thread(fp_acc.get_order, oid)
-                full_desc = " ".join(filter(None, [getattr(full, "short_description", None), getattr(full, "full_description", None)]))
-                l2, s2, c2 = self.extract_order_info(full_desc, getattr(full, "html", "") or "")
+                order_html = getattr(full, "html", "") or ""
+                parsed = parse_order_html_details(order_html, account_obj=fp_acc) if order_html else {}
+                extra_txt = "\n".join(filter(None, [
+                    getattr(full, "short_description", None),
+                    getattr(full, "full_description", None),
+                    parsed.get("order_full_desc"),
+                    parsed.get("order_params"),
+                ]))
+                l2, s2, c2 = self.extract_order_info(desc, order_html, extra_text=extra_txt)
                 login = login or l2
                 unit_stars = unit_stars or s2
                 if getattr(full, "amount", None):
-                    count = int(full.amount)
+                    count = max(1, int(full.amount))
                 elif c2 > 1:
                     count = c2
             except Exception:
                 pass
 
         if not unit_stars:
+            # В режиме привязанных лотов предупреждаем один раз; в режиме ключевых слов молча пропускаем посторонние заказы
+            self._mark_order_processed(oid)
+            if matched_lot is None:
+                self._persist_all()
+                return
+            now_bad = int(time.time())
+            self.orders[oid] = {
+                "order_id": oid,
+                "buyer_username": str(o.get("buyer") or "").strip(),
+                "buyer_chat_id": int(o.get("buyer_chat_id") or 0),
+                "description": desc,
+                "login": login or "",
+                "stars": 0,
+                "amount": count,
+                "total_stars": 0,
+                "status": "invalid",
+                "tx_hash": "",
+                "ton_amount": None,
+                "ton_destination": "",
+                "error": "У привязанного лота не задано кол-во Stars (добавьте число или #Stars:100).",
+                "created_at": now_bad,
+                "updated_at": now_bad,
+            }
+            self._persist_all()
+            self._add_log(f"Заказ #{oid}: привязанный лот без номинала Stars (добавьте #Stars:<число>)", "WARN")
             return
 
-        allowed = {int(x) for x in (self.config.get("allowed_quantities") or DEFAULT_ALLOWED_QUANTITIES)}
         total_stars = int(unit_stars) * max(1, int(count))
+        min_s = int(self.config.get("min_stars") or 50)
+        max_s = int(self.config.get("max_stars") or 10000000)
         buyer = str(o.get("buyer") or "").strip()
         cid = int(o.get("buyer_chat_id") or 0)
         now = int(time.time())
+        self._mark_order_processed(oid)
 
-        if int(unit_stars) not in allowed:
+        allowed = {int(x) for x in (self.config.get("allowed_quantities") or DEFAULT_ALLOWED_QUANTITIES)}
+        if self.config.get("enforce_allowed_quantities") and int(unit_stars) not in allowed:
             self.orders[oid] = {
                 "order_id": oid,
                 "buyer_username": buyer,
@@ -885,6 +1202,28 @@ class AutoStarsPlugin(BasePlugin):
             self._add_log(f"Заказ #{oid}: размер лота {unit_stars} Stars не входит в разрешённые", "WARN")
             return
 
+        if total_stars < min_s or total_stars > max_s:
+            self.orders[oid] = {
+                "order_id": oid,
+                "buyer_username": buyer,
+                "buyer_chat_id": cid,
+                "description": desc,
+                "login": login or "",
+                "stars": unit_stars,
+                "amount": count,
+                "total_stars": total_stars,
+                "status": "invalid",
+                "tx_hash": "",
+                "ton_amount": None,
+                "ton_destination": "",
+                "error": f"Итого {total_stars} Stars вне лимита {min_s}..{max_s}.",
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._persist_all()
+            self._add_log(f"Заказ #{oid}: {total_stars} Stars вне лимита {min_s}..{max_s}", "WARN")
+            return
+
         self.orders[oid] = {
             "order_id": oid,
             "buyer_username": buyer,
@@ -899,6 +1238,8 @@ class AutoStarsPlugin(BasePlugin):
             "ton_amount": None,
             "ton_destination": "",
             "error": "",
+            "ask_username_sent": False,
+            "delivered_sent": False,
             "created_at": now,
             "updated_at": now,
         }
@@ -909,9 +1250,10 @@ class AutoStarsPlugin(BasePlugin):
                 if not cid and buyer:
                     cid = await self._resolve_chat_id(buyer, acc)
                     self.orders[oid]["buyer_chat_id"] = cid
-                    self._persist_all()
-                if cid:
-                    await self._send_fp_chat(cid, self._render_tpl("ask_username", self.orders[oid]), acc)
+                if cid and not self.orders[oid].get("ask_username_sent"):
+                    if await self._send_fp_chat(cid, self._render_tpl("ask_username", self.orders[oid]), acc):
+                        self.orders[oid]["ask_username_sent"] = True
+                self._persist_all()
                 self._add_log(f"Заказ #{oid} ({total_stars} ⭐): запрошен @username у {buyer}")
             else:
                 self.orders[oid]["status"] = "invalid"
@@ -929,48 +1271,77 @@ class AutoStarsPlugin(BasePlugin):
         cid = int(ch.get("chat_id") or 0)
         text = str(ch.get("last_message") or "").strip()
         author = str(ch.get("author") or ch.get("name") or "").strip()
-        bot_name = str(acc.get("username") or "").strip().lower()
+        bot_name = str(acc.get("username") or "").strip()
         if not cid or not text:
             return
-        if bot_name and author.lower() == bot_name:
+        if bot_name and author.lower() == bot_name.lower():
             return
         if "funpay" in author.lower() or author.lower() in ("система", "support"):
             return
-
-        waiting = [
-            rec
-            for rec in self.orders.values()
-            if rec.get("status") == "await_username"
-            and (
-                (rec.get("buyer_chat_id") and int(rec["buyer_chat_id"]) == cid)
-                or (author and str(rec.get("buyer_username") or "").lower() == author.lower())
-            )
-        ]
-        if not waiting:
+        if _is_noise_message(text, bot_name):
             return
 
-        m_user = re.search(r"@([A-Za-z][A-Za-z0-9_]{4,31})", text) or re.fullmatch(
+        # Антидубль идентичного события из чата в течение 15 сек
+        now_ts = time.time()
+        msg_key = f"{cid}:{text[:120]}"
+        if now_ts - self._recent_chat_msgs.get(msg_key, 0.0) < 15.0:
+            return
+        self._recent_chat_msgs[msg_key] = now_ts
+        if len(self._recent_chat_msgs) > 500:
+            cutoff = now_ts - 60.0
+            self._recent_chat_msgs = {k: v for k, v in self._recent_chat_msgs.items() if v >= cutoff}
+
+        m_user = re.search(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{4,31})\b", text) or re.fullmatch(
             r"\s*([A-Za-z][A-Za-z0-9_]{4,31})\s*", text
         )
         if not m_user:
             return
         cand = m_user.group(1)
-
-        proc = self._processor()
-        try:
-            ok_rec, _recipient, rec_err = await proc.search_recipient(cand)
-        except Exception:
-            ok_rec, rec_err = True, ""
-
-        rec = waiting[0]
-        rec["login"] = cand
-        rec["buyer_chat_id"] = cid
-        if not ok_rec:
-            self._persist_all()
-            await self._send_fp_chat(cid, self._render_tpl("invalid_username", rec, error=rec_err), acc)
+        if cand.lower() in ("funpay", bot_name.lower()):
             return
 
-        rec["status"] = "pending"
-        self._persist_all()
-        self._add_log(f"Заказ #{rec['order_id']}: получен @{cand} из чата, запускаю выдачу")
-        await self._deliver_order_record(str(rec["order_id"]), acc)
+        target_oid: str | None = None
+        async with self._chat_reply_lock:
+            waiting = sorted(
+                [
+                    rec
+                    for rec in self.orders.values()
+                    if rec.get("status") == "await_username"
+                    and (
+                        (rec.get("buyer_chat_id") and int(rec["buyer_chat_id"]) == cid)
+                        or (author and str(rec.get("buyer_username") or "").lower() == author.lower())
+                    )
+                ],
+                key=lambda r: int(r.get("created_at") or 0),
+            )
+            if not waiting:
+                return
+            rec = waiting[0]
+            proc = self._processor()
+            try:
+                ok_rec, _recipient, rec_err = await proc.search_recipient(cand)
+            except Exception:
+                ok_rec, rec_err = True, ""
+
+            rec["buyer_chat_id"] = cid
+            if not ok_rec:
+                same_cand = str(rec.get("last_invalid_cand") or "").lower() == cand.lower()
+                cooldown_ok = (now_ts - float(rec.get("last_invalid_reply_at") or 0.0)) >= 60.0
+                if not same_cand or cooldown_ok:
+                    rec["login"] = cand
+                    rec["last_invalid_cand"] = cand.lower()
+                    rec["last_invalid_reply_at"] = now_ts
+                    self._persist_all()
+                    await self._send_fp_chat(cid, self._render_tpl("invalid_username", rec, error=rec_err), acc)
+                return
+
+            rec["login"] = cand
+            rec["status"] = "pending"
+            rec["error"] = ""
+            rec["updated_at"] = int(now_ts)
+            self._persist_all()
+            target_oid = str(rec["order_id"])
+
+        if target_oid:
+            self._add_log(f"Заказ #{target_oid}: получен @{cand} из чата, запускаю выдачу")
+            await self._deliver_order_record(target_oid, acc)

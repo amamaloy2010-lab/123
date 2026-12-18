@@ -137,6 +137,22 @@ async def autostars_clear_orders(req: ClearOrdersReq, request: Request) -> dict[
     return {"ok": True, "removed": removed, "state": p.get_state()}
 
 
+@router.post("/lots/refresh")
+async def autostars_refresh_lots(request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    try:
+        return await p.refresh_and_inspect_lots()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/lots/inspect-tags")
+async def autostars_inspect_lots_tags(request: Request) -> dict[str, Any]:
+    p = _get_plugin(request)
+    res = await p.inspect_bound_lots()
+    return {"ok": True, **res, "state": p.get_state()}
+
+
 @router.post("/install-tonutils")
 async def autostars_install_tonutils(request: Request) -> dict[str, Any]:
     p = _get_plugin(request)

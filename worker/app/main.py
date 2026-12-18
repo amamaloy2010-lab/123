@@ -41,6 +41,7 @@ from app.routers.extras import router as extras_router, send_tg_event
 from app.routers.autorobux import router as autorobux_router
 from app.routers.autorefund import router as autorefund_router
 from app.routers.autoresponder import router as autoresponder_router
+from app.routers.autosmm import router as autosmm_router
 from app.routers.autostars import router as autostars_router
 from app.routers.autoticket import router as autoticket_router
 from app.routers.rentsteam import router as rentsteam_router
@@ -60,7 +61,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.1.9"
+WORKER_VERSION = "1.1.14"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 30
@@ -1300,6 +1301,7 @@ app.include_router(extras_router)
 app.include_router(autorobux_router)
 app.include_router(autorefund_router)
 app.include_router(autoresponder_router)
+app.include_router(autosmm_router)
 app.include_router(autostars_router)
 app.include_router(autoticket_router)
 app.include_router(rentsteam_router)
@@ -1371,6 +1373,10 @@ async def system_update() -> dict[str, str]:
                     "plugins/auto_refund/manifest.json",
                     "plugins/auto_responder/plugin.py",
                     "plugins/auto_responder/manifest.json",
+                    "plugins/auto_smm/plugin.py",
+                    "plugins/auto_smm/smm_client.py",
+                    "plugins/auto_smm/manifest.json",
+                    "app/routers/autosmm.py",
                     "plugins/auto_stars/plugin.py",
                     "plugins/auto_stars/fragment_engine.py",
                     "plugins/auto_stars/manifest.json",

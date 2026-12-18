@@ -1,0 +1,8 @@
+{
+  "name": "AutoSMM",
+  "version": "1.1.0",
+  "description": "Автонакрутка через SMM Panel API v2 (API 1 + API 2): привязка лотов, множители #Quan, подтверждение ссылки и трекинг статусов",
+  "category": "delivery",
+  "access": "Бесплатно",
+  "author": "FunPay Target"
+}

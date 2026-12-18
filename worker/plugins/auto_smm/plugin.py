@@ -1,0 +1,1380 @@
+"""AutoSMM plugin — автоматическая накрутка (SMM Panel API v2) с API 1 + API 2."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import importlib.util
+import json
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from app.core.plugin_base import BasePlugin
+
+try:
+    from .smm_client import (
+        SmmApiClient,
+        clean_order_desc,
+        extract_links,
+        is_funpay_link,
+        is_noise_message,
+        is_tg_private_link,
+        normalize_api_url,
+        parse_smm_description_tags,
+    )
+except ImportError:
+    _smm_path = Path(__file__).resolve().parent / "smm_client.py"
+    _smm_mod = sys.modules.get("auto_smm_client")
+    if _smm_mod is None:
+        _smm_spec = importlib.util.spec_from_file_location("auto_smm_client", _smm_path)
+        if _smm_spec is None or _smm_spec.loader is None:
+            raise ImportError(f"Cannot load {_smm_path}")
+        _smm_mod = importlib.util.module_from_spec(_smm_spec)
+        sys.modules["auto_smm_client"] = _smm_mod
+        _smm_spec.loader.exec_module(_smm_mod)
+    SmmApiClient = _smm_mod.SmmApiClient
+    clean_order_desc = _smm_mod.clean_order_desc
+    extract_links = _smm_mod.extract_links
+    is_funpay_link = _smm_mod.is_funpay_link
+    is_noise_message = _smm_mod.is_noise_message
+    is_tg_private_link = _smm_mod.is_tg_private_link
+    normalize_api_url = _smm_mod.normalize_api_url
+    parse_smm_description_tags = _smm_mod.parse_smm_description_tags
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+CONFIG_PATH = DATA_DIR / "autosmm_config.json"
+ORDERS_PATH = DATA_DIR / "autosmm_orders.json"
+LOGS_PATH = DATA_DIR / "autosmm_logs.json"
+
+DEFAULT_TEMPLATES: dict[str, str] = {
+    "welcome": (
+        "🎉 Спасибо за ваш заказ #{order_id}!\n\n"
+        "📋 Детали заказа:\n"
+        "🛒 Лот: {order_title}\n"
+        "🔢 Количество: {amount} шт.\n"
+        "💰 Сумма: {price} {currency}\n\n"
+        "🔗 Отправьте одним сообщением ссылку, на которую нужно выполнить накрутку "
+        "(пост, видео, канал или профиль)."
+    ),
+    "confirm": (
+        "✅ Ссылка получена!\n\n"
+        "📋 Проверьте данные заказа #{order_id}:\n"
+        "🛒 Лот: {order_title}\n"
+        "🔢 Количество: {amount} шт.\n"
+        "🔗 Ссылка: {link}\n\n"
+        "📝 Что дальше?\n"
+        "• Если всё верно — отправьте: +\n"
+        "• Для отмены и возврата — отправьте: -\n"
+        "• Для замены ссылки — просто пришлите новую ссылку"
+    ),
+    "created": (
+        "📊 Ваш заказ СОЗДАН и отправлен в работу!\n"
+        "🆔 ID накрутки: {smm_order_id}\n"
+        "🔢 Количество: {amount} шт.\n\n"
+        "📋 Доступные команды в этом чате:\n"
+        "• #{status_cmd} {smm_order_id} — проверить прогресс и остаток\n"
+        "• #рефилл {smm_order_id} — запрос докрутки (если доступно)\n\n"
+        "⌛ Срок выполнения зависит от услуги и обычно занимает от нескольких минут до 48 часов."
+    ),
+    "completed": (
+        "✅ Заказ #{order_id} (SMM #{smm_order_id}) полностью выполнен!\n"
+        "Пожалуйста, проверьте результат и подтвердите выполнение заказа:\n"
+        "https://funpay.com/orders/{order_id}/"
+    ),
+    "canceled": (
+        "❌ Заказ #{order_id} (SMM #{smm_order_id}) отменён SMM-панелью.\n"
+        "Если включён автовозврат, средства уже возвращены на ваш баланс FunPay."
+    ),
+    "partial": (
+        "📈 По заказу #{order_id} выполнено частично — остаток {remains} шт. "
+        "перезапущен (новый SMM ID: {new_smm_order_id})."
+    ),
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "user_stopped": False,
+    # Основной API 1 (ID:) и дополнительный API 2 (ID2:)
+    "api_url": "",
+    "api_key": "",
+    "api_url_2": "",
+    "api_key_2": "",
+    "request_timeout": 20,
+    "usd_rub_rate": 95.0,
+    # Привязка лотов FunPay (RentSteam-стиль) и память заказов
+    "lot_ids": [],
+    "processed_orders": [],
+    # Поведение заказов и защит
+    "require_confirmation": True,
+    "allow_tg_private": False,
+    "auto_refund_on_error": True,
+    "auto_recreate_partial": False,
+    "max_recreate_attempts": 3,
+    "auto_refill": False,
+    "poll_interval_sec": 60,
+    # Уведомления в Telegram
+    "notify_tg": True,
+    "notify_new_order": True,
+    "notify_error_order": True,
+    "notify_balance_before": False,
+    "notify_balance_after": True,
+    "templates": dict(DEFAULT_TEMPLATES),
+}
+
+_INSTANCE: AutoSmmPlugin | None = None
+
+
+def get_autosmm_plugin() -> AutoSmmPlugin | None:
+    return _INSTANCE
+
+
+def _mask_token(raw: str) -> str:
+    s = str(raw or "").strip()
+    if len(s) >= 8:
+        return f"{s[:4]}...{s[-4:]}"
+    return "****" if s else ""
+
+
+def _normalize_lot_ids(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            lid = str(item or "").strip()
+            if lid and lid not in seen:
+                seen.add(lid)
+                out.append({"id": lid, "title": "", "api_slot": "api1", "service_id": None, "multiplier": 1})
+            continue
+        lid = str(item.get("id") or "").strip()
+        if not lid or lid in seen:
+            continue
+        seen.add(lid)
+        slot = "api2" if str(item.get("api_slot") or "").lower() == "api2" else "api1"
+        sid_raw = item.get("service_id")
+        sid: int | None = None
+        if sid_raw not in (None, "", 0, "0"):
+            try:
+                v = int(sid_raw)
+                if v > 0:
+                    sid = v
+            except (TypeError, ValueError):
+                pass
+        try:
+            mult = max(1, int(item.get("multiplier") or 1))
+        except (TypeError, ValueError):
+            mult = 1
+        out.append({
+            "id": lid,
+            "title": str(item.get("title") or "").strip(),
+            "api_slot": slot,
+            "service_id": sid,
+            "service_name": str(item.get("service_name") or "").strip(),
+            "multiplier": mult,
+        })
+    return out
+
+
+class AutoSmmPlugin(BasePlugin):
+    def __init__(self, manifest: dict[str, Any], log_callback: Any = None) -> None:
+        global _INSTANCE
+        super().__init__(manifest, log_callback=log_callback)
+        _INSTANCE = self
+        self.config: dict[str, Any] = {}
+        self.orders: dict[str, dict[str, Any]] = {}
+        self.logs: list[dict[str, Any]] = []
+        self._account_auth: dict[str, str] = {}
+        self._order_lock = asyncio.Lock()
+        self._chat_lock = asyncio.Lock()
+        self._monitor_task: asyncio.Task[None] | None = None
+        self._seeded_orders: set[str] = set()
+        self._recent_chat_msgs: dict[str, float] = {}
+        self._cmd_cooldowns: dict[int, float] = {}
+        self._initial_sync_done: bool = False
+        self._last_balances: dict[str, Any] = {}
+        self._cached_fx_rate: tuple[float, float] = (0.0, 0.0)
+        self._load_all()
+
+    # --------------------------------------------------------------- storage
+    @staticmethod
+    def _read_json(path: Path, default: Any) -> Any:
+        try:
+            if path.is_file():
+                return json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            pass
+        return default
+
+    def _save_json(self, path: Path, data: Any) -> None:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            print(f"[AutoSMM] Не удалось сохранить {path.name}: {exc}")
+
+    def _load_all(self) -> None:
+        raw_cfg = self._read_json(CONFIG_PATH, {})
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        if isinstance(raw_cfg, dict):
+            for k, v in raw_cfg.items():
+                if k == "templates" and isinstance(v, dict):
+                    cfg["templates"].update({str(a): str(b) for a, b in v.items() if isinstance(b, str) and b.strip()})
+                elif k in DEFAULT_CONFIG:
+                    cfg[k] = v
+        cfg["lot_ids"] = _normalize_lot_ids(cfg.get("lot_ids"))
+        cfg["processed_orders"] = [
+            str(x).lstrip("#").strip() for x in (cfg.get("processed_orders") or []) if str(x).strip()
+        ][-2000:]
+        self.config = cfg
+
+        raw_orders = self._read_json(ORDERS_PATH, {})
+        self.orders = raw_orders if isinstance(raw_orders, dict) else {}
+        raw_logs = self._read_json(LOGS_PATH, [])
+        self.logs = raw_logs[:200] if isinstance(raw_logs, list) else []
+
+    def _persist_all(self) -> None:
+        if len(self.orders) > 500:
+            items = sorted(self.orders.items(), key=lambda kv: int(kv[1].get("updated_at") or 0), reverse=True)
+            self.orders = dict(items[:500])
+        self._save_json(CONFIG_PATH, self.config)
+        self._save_json(ORDERS_PATH, self.orders)
+        self._save_json(LOGS_PATH, self.logs[:200])
+
+    def _add_log(self, message: str, level: str = "INFO") -> None:
+        lvl = str(level or "INFO").upper()
+        self.logs.insert(0, {"ts": datetime.now().strftime("%d.%m %H:%M:%S"), "level": lvl, "message": str(message)})
+        self.logs = self.logs[:200]
+        self._save_json(LOGS_PATH, self.logs)
+        if message in ("Плагин AutoSMM запущен", "Плагин AutoSMM остановлен"):
+            return
+        try:
+            from app.sockets import emit_log  # noqa: PLC0415
+
+            loop = asyncio.get_running_loop()
+            emit_lvl = "error" if lvl == "ERROR" else ("warn" if lvl == "WARN" else "info")
+            loop.create_task(emit_log(emit_lvl, message, plugin="AutoSMM", category="plugins", dedupe_sec=3.0))
+        except Exception:
+            pass
+
+    async def _notify_tg(self, text: str) -> None:
+        if not self.config.get("notify_tg", True):
+            return
+        try:
+            from app.routers.extras import send_tg_event  # noqa: PLC0415
+
+            await send_tg_event("order", text)
+        except Exception:
+            pass
+
+    # --------------------------------------------------------------- lifecycle
+    async def on_start(self) -> None:
+        self.config["enabled"] = True
+        self.config["user_stopped"] = False
+        self._initial_sync_done = False
+        self._persist_all()
+        if self._monitor_task is None or self._monitor_task.done():
+            self._monitor_task = asyncio.create_task(self._monitor_loop())
+        self._add_log("Плагин AutoSMM запущен")
+        await self.log("AutoSMM запущен")
+
+    async def on_stop(self) -> None:
+        self.config["enabled"] = False
+        self.config["user_stopped"] = True
+        self._persist_all()
+        task = self._monitor_task
+        self._monitor_task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._add_log("Плагин AutoSMM остановлен")
+        await self.log("AutoSMM остановлен")
+
+    async def _monitor_loop(self) -> None:
+        await asyncio.sleep(15)
+        while self.config.get("enabled"):
+            try:
+                await self.poll_active_orders()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._add_log(f"Ошибка проверки статусов SMM: {exc}", "WARN")
+            delay = max(20, min(300, int(self.config.get("poll_interval_sec") or 60)))
+            await asyncio.sleep(delay)
+
+    # --------------------------------------------------------------- state & config
+    def _load_cached_lots(self) -> list[dict[str, Any]]:
+        try:
+            from app.cache import get_cache  # noqa: PLC0415
+
+            cached = get_cache("lots") or {}
+            raw_list = list(cached.get("lots") or []) if isinstance(cached.get("lots"), list) else []
+            if not raw_list:
+                worker_data_dir = DATA_DIR.parent
+                for sf in sorted(worker_data_dir.glob("lots_store_*.json")):
+                    try:
+                        sd = json.loads(sf.read_text(encoding="utf-8"))
+                        for cat_lots in (sd.get("lots_by_subcat") or {}).values():
+                            if isinstance(cat_lots, list):
+                                raw_list.extend(cat_lots)
+                        if raw_list:
+                            break
+                    except Exception:
+                        pass
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in raw_list:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                lid = str(item["id"])
+                if lid in seen:
+                    continue
+                seen.add(lid)
+                title = str(item.get("title") or item.get("description") or "")
+                slot, sid, mult = parse_smm_description_tags(title)
+                out.append({
+                    "id": lid,
+                    "title": title,
+                    "subcategory": str(item.get("subcategory") or ""),
+                    "price": float(item.get("price") or 0.0),
+                    "active": bool(item.get("active")),
+                    "detected_slot": slot or "api1",
+                    "detected_service_id": sid,
+                    "detected_multiplier": mult,
+                })
+            return out
+        except Exception:
+            return []
+
+    def get_state(self) -> dict[str, Any]:
+        k1 = str(self.config.get("api_key") or "").strip()
+        k2 = str(self.config.get("api_key_2") or "").strip()
+
+        safe_cfg = json.loads(json.dumps(self.config))
+        safe_cfg["api_key"] = ""
+        safe_cfg["has_api_key"] = bool(k1)
+        safe_cfg["api_key_masked"] = _mask_token(k1) if k1 else ""
+        safe_cfg["api_key_2"] = ""
+        safe_cfg["has_api_key_2"] = bool(k2)
+        safe_cfg["api_key_2_masked"] = _mask_token(k2) if k2 else ""
+        safe_cfg.pop("processed_orders", None)
+
+        orders_list = sorted(self.orders.values(), key=lambda x: int(x.get("created_at") or 0), reverse=True)
+        completed = [o for o in orders_list if o.get("status") == "completed"]
+        active = [o for o in orders_list if o.get("status") in ("in_progress", "processing")]
+        awaiting = [o for o in orders_list if o.get("status") in ("await_link", "await_confirm", "pending")]
+        failed = [o for o in orders_list if o.get("status") in ("failed", "canceled", "partial")]
+
+        stats = {
+            "completed_orders": len(completed),
+            "active_orders": len(active),
+            "await_orders": len(awaiting),
+            "failed_orders": len(failed),
+            "total_units": sum(int(o.get("amount") or 0) for o in completed + active),
+            "total_profit_rub": round(sum(float(o.get("profit_rub") or 0.0) for o in completed + active), 2),
+        }
+
+        return {
+            "config": safe_cfg,
+            "stats": stats,
+            "orders": orders_list[:200],
+            "logs": self.logs[:150],
+            "available_lots": self._load_cached_lots(),
+            "default_templates": dict(DEFAULT_TEMPLATES),
+            "runtime": {
+                "api1_configured": bool(self.config.get("api_url") and k1),
+                "api2_configured": bool(self.config.get("api_url_2") and k2),
+                "api1_balance": self._last_balances.get("api1"),
+                "api2_balance": self._last_balances.get("api2"),
+                "checked_at": self._last_balances.get("checked_at"),
+            },
+        }
+
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            return self.get_state()
+
+        bool_keys = (
+            "enabled",
+            "require_confirmation",
+            "allow_tg_private",
+            "auto_refund_on_error",
+            "auto_recreate_partial",
+            "auto_refill",
+            "notify_tg",
+            "notify_new_order",
+            "notify_error_order",
+            "notify_balance_before",
+            "notify_balance_after",
+        )
+        for k in bool_keys:
+            if k in patch:
+                self.config[k] = bool(patch[k])
+
+        int_bounds = {
+            "request_timeout": (5, 60),
+            "poll_interval_sec": (20, 300),
+            "max_recreate_attempts": (1, 10),
+        }
+        for k, (lo, hi) in int_bounds.items():
+            if k in patch and patch[k] != "":
+                try:
+                    self.config[k] = max(lo, min(hi, int(patch[k])))
+                except (TypeError, ValueError):
+                    pass
+
+        if patch.get("usd_rub_rate") not in (None, ""):
+            try:
+                val = float(str(patch["usd_rub_rate"]).replace(",", "."))
+                self.config["usd_rub_rate"] = max(1.0, min(1000.0, val))
+            except (TypeError, ValueError):
+                pass
+
+        for uk in ("api_url", "api_url_2"):
+            if uk in patch and patch[uk] is not None:
+                self.config[uk] = normalize_api_url(str(patch[uk]))
+
+        if "lot_ids" in patch:
+            self.config["lot_ids"] = _normalize_lot_ids(patch["lot_ids"])
+
+        if "templates" in patch and isinstance(patch["templates"], dict):
+            tpls = dict(self.config.get("templates") or DEFAULT_TEMPLATES)
+            for tk, tv in patch["templates"].items():
+                if tk in DEFAULT_TEMPLATES and isinstance(tv, str) and tv.strip():
+                    tpls[tk] = tv
+            self.config["templates"] = tpls
+
+        for kk in ("api_key", "api_key_2"):
+            if isinstance(patch.get(kk), str) and patch[kk].strip():
+                self.config[kk] = patch[kk].strip()
+
+        self._persist_all()
+        self._add_log("Настройки AutoSMM обновлены")
+        return self.get_state()
+
+    def clear_secret(self, kind: str) -> dict[str, Any]:
+        if kind == "api_key":
+            self.config["api_key"] = ""
+            self._last_balances.pop("api1", None)
+        elif kind == "api_key_2":
+            self.config["api_key_2"] = ""
+            self._last_balances.pop("api2", None)
+        else:
+            raise ValueError("Неизвестный тип секрета")
+        self._persist_all()
+        self._add_log(f"Секрет {kind} очищен", "WARN")
+        return self.get_state()
+
+    # --------------------------------------------------------------- API helpers & FX
+    def _client(self, slot: str = "api1") -> SmmApiClient:
+        timeout = int(self.config.get("request_timeout") or 20)
+        if slot == "api2":
+            return SmmApiClient(str(self.config.get("api_url_2") or ""), str(self.config.get("api_key_2") or ""), timeout)
+        return SmmApiClient(str(self.config.get("api_url") or ""), str(self.config.get("api_key") or ""), timeout)
+
+    async def check_balances(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for slot in ("api1", "api2"):
+            cli = self._client(slot)
+            if not cli.configured:
+                continue
+            try:
+                bal = await cli.get_balance()
+                out[slot] = bal
+                self._last_balances[slot] = bal
+            except Exception as exc:
+                out[slot] = {"error": str(exc)}
+                self._last_balances[slot] = {"error": str(exc)}
+        if not out:
+            raise ValueError("Не настроен ни один SMM API (заполните API URL и API KEY)")
+        self._last_balances["checked_at"] = datetime.now().strftime("%d.%m %H:%M:%S")
+        return {"ok": True, "balances": out, "state": self.get_state()}
+
+    async def fetch_services(self, slot: str = "api1") -> list[dict[str, Any]]:
+        cli = self._client(slot)
+        if not cli.configured:
+            raise ValueError(f"Сначала укажите API URL и API KEY для {'API 2' if slot == 'api2' else 'API 1'}")
+        return await cli.get_services()
+
+    async def _get_usd_rub_rate(self) -> float:
+        now = time.monotonic()
+        cached_rate, cached_at = self._cached_fx_rate
+        if cached_rate > 0 and (now - cached_at) < 21600:
+            return cached_rate
+        fallback = float(self.config.get("usd_rub_rate") or 95.0)
+        try:
+            def _fetch() -> float:
+                r = requests.get("https://www.cbr-xml-daily.ru/daily_json.js", timeout=6)
+                r.raise_for_status()
+                return float(r.json()["Valute"]["USD"]["Value"])
+
+            rate = await asyncio.to_thread(_fetch)
+            if rate > 1:
+                self._cached_fx_rate = (round(rate, 2), now)
+                return round(rate, 2)
+        except Exception:
+            pass
+        return fallback
+
+    async def _calc_profit_rub(self, order_price_rub: float, charge: float, currency: str) -> float:
+        cur = str(currency or "USD").upper()
+        cost_rub = float(charge or 0.0)
+        if cur in ("USD", "$"):
+            rate = await self._get_usd_rub_rate()
+            cost_rub = float(charge or 0.0) * rate
+        return round(float(order_price_rub or 0.0) - cost_rub, 2)
+
+    # --------------------------------------------------------------- FunPay auth & lots
+    async def _get_fp_auth(self) -> tuple[str, str]:
+        gk = str(self._account_auth.get("golden_key") or "").strip()
+        ua = str(self._account_auth.get("user_agent") or "").strip()
+        if gk:
+            return gk, ua
+        try:
+            from sqlalchemy import select  # noqa: PLC0415
+            from app.database import async_session_factory  # noqa: PLC0415
+            from app.models import FunPayAccount  # noqa: PLC0415
+
+            async with async_session_factory() as db:
+                acc = (await db.execute(select(FunPayAccount).where(FunPayAccount.is_active.is_(True)))).scalar_one_or_none()
+            if acc and acc.golden_key:
+                self._account_auth = {
+                    "golden_key": acc.golden_key,
+                    "user_agent": acc.user_agent or "",
+                    "username": acc.funpay_username or "",
+                }
+                return acc.golden_key, acc.user_agent or ""
+        except Exception:
+            pass
+        return "", ""
+
+    async def refresh_and_inspect_lots(self) -> dict[str, Any]:
+        gk, ua = await self._get_fp_auth()
+        if not gk:
+            raise ValueError("Нет подключённого аккаунта FunPay для загрузки лотов")
+        from app.cache import set_cache  # noqa: PLC0415
+        from app.routers.funpay import fetch_funpay_profile_sync  # noqa: PLC0415
+
+        profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua)
+        set_cache("lots", {
+            "total_lots_count": profile.get("total_lots_count", 0),
+            "active_lots_count": profile.get("active_lots_count", 0),
+            "lots": profile.get("lots") or [],
+        })
+        res = await self.inspect_bound_lots()
+        return {"ok": True, **res, "state": self.get_state()}
+
+    async def inspect_bound_lots(self) -> dict[str, Any]:
+        bound = self.config.get("lot_ids") or []
+        if not bound:
+            return {"checked": 0, "updated": 0}
+        gk, ua = await self._get_fp_auth()
+        if not gk:
+            return {"checked": 0, "updated": 0}
+        from bs4 import BeautifulSoup  # noqa: PLC0415
+        from app.funpay_session import get_fp_http_session  # noqa: PLC0415
+
+        def _fetch_one(lid: int) -> tuple[str | None, int | None, int]:
+            sess, *_ = get_fp_http_session(gk, ua)
+            resp = sess.get(f"https://funpay.com/lots/offerEdit?offer={int(lid)}", timeout=15)
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "html.parser")
+            texts = [ta.get_text() or "" for ta in soup.find_all("textarea") if "desc" in str(ta.get("name") or "").lower() or not ta.get("name")]
+            return parse_smm_description_tags("\n".join(texts))
+
+        checked = 0
+        updated = 0
+        for item in bound:
+            try:
+                lid_int = int(str(item.get("id") or "").strip())
+            except ValueError:
+                continue
+            checked += 1
+            try:
+                slot, sid, mult = await asyncio.to_thread(_fetch_one, lid_int)
+                if sid and (item.get("service_id") != sid or item.get("api_slot") != (slot or "api1") or item.get("multiplier") != mult):
+                    item["api_slot"] = slot or "api1"
+                    item["service_id"] = sid
+                    item["multiplier"] = mult
+                    updated += 1
+            except Exception:
+                pass
+        if updated:
+            self._persist_all()
+            self._add_log(f"Считаны теги ID:/ID2:/#Quan для {updated} привязанных лотов")
+        return {"checked": checked, "updated": updated}
+
+    async def _send_fp_chat(self, chat_id: int, text: str, account: dict[str, Any] | None = None) -> bool:
+        clean = str(text or "").strip()
+        if not clean or not chat_id:
+            return False
+        gk = str((account or {}).get("golden_key") or "").strip()
+        ua = str((account or {}).get("user_agent") or "").strip()
+        if not gk:
+            gk, ua = await self._get_fp_auth()
+        if not gk:
+            return False
+        try:
+            from app.routers.chats import _send_chat_message_sync  # noqa: PLC0415
+
+            await asyncio.to_thread(_send_chat_message_sync, gk, ua, int(chat_id), clean)
+            return True
+        except Exception as exc:
+            self._add_log(f"Не удалось отправить сообщение в чат #{chat_id}: {exc}", "WARN")
+            return False
+
+    async def _resolve_chat_id(self, buyer_username: str, account: dict[str, Any] | None = None) -> int:
+        if not buyer_username:
+            return 0
+        gk = str((account or {}).get("golden_key") or "").strip()
+        ua = str((account or {}).get("user_agent") or "").strip()
+        if not gk:
+            gk, ua = await self._get_fp_auth()
+        if not gk:
+            return 0
+        try:
+            from app.routers.chats import _find_chat_by_username_sync  # noqa: PLC0415
+
+            cid = await asyncio.to_thread(_find_chat_by_username_sync, gk, ua, buyer_username)
+            return int(cid or 0)
+        except Exception:
+            return 0
+
+    async def _refund_fp_order(self, oid: str, account: dict[str, Any] | None = None) -> bool:
+        if not oid or oid.startswith("MANUAL"):
+            return False
+        gk = str((account or {}).get("golden_key") or "").strip()
+        ua = str((account or {}).get("user_agent") or "").strip()
+        if not gk:
+            gk, ua = await self._get_fp_auth()
+        if not gk:
+            return False
+        try:
+            from app.routers.orders import _change_order_status_sync  # noqa: PLC0415
+
+            await asyncio.to_thread(_change_order_status_sync, gk, ua, oid, "refund")
+            return True
+        except Exception as exc:
+            self._add_log(f"Заказ #{oid}: не удалось сделать возврат на FunPay — {exc}", "ERROR")
+            return False
+
+    def _render_tpl(self, key: str, rec: dict[str, Any], **extra: Any) -> str:
+        tpls = self.config.get("templates") or DEFAULT_TEMPLATES
+        tpl = str(tpls.get(key) or DEFAULT_TEMPLATES.get(key) or "")
+        link_disp = str(extra.get("link") or rec.get("link") or "").replace("https://", "")
+        slot = str(rec.get("api_slot") or "api1")
+        mapping = {
+            "order_id": rec.get("order_id") or "",
+            "order_title": rec.get("description") or "",
+            "amount": rec.get("amount") or 0,
+            "price": rec.get("price") or 0,
+            "currency": rec.get("currency") or "₽",
+            "link": link_disp,
+            "smm_order_id": extra.get("smm_order_id") or rec.get("smm_order_id") or "",
+            "new_smm_order_id": extra.get("new_smm_order_id") or "",
+            "remains": extra.get("remains") if extra.get("remains") is not None else rec.get("remains", 0),
+            "status_cmd": "статус" if slot == "api1" else "инфо",
+            "buyer": rec.get("buyer_username") or "",
+        }
+        for k, v in mapping.items():
+            tpl = tpl.replace("{" + k + "}", str(v))
+        return tpl
+
+    # --------------------------------------------------------------- Matching & Delivery
+    def _match_bound_lot(self, order: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
+        desc_raw = str(order.get("description") or "")
+        clean_desc, parsed_amt = clean_order_desc(desc_raw)
+        count = max(1, int(order.get("amount") or parsed_amt or 1))
+        low_desc = clean_desc.lower()
+        order_lot_id = str(order.get("lot_id") or "").strip()
+
+        best_score = 0
+        best_lot: dict[str, Any] | None = None
+        for item in self.config.get("lot_ids") or []:
+            if not isinstance(item, dict):
+                continue
+            lid = str(item.get("id") or "").strip()
+            ltitle = str(item.get("title") or "").strip().lower()
+            score = 0
+            if order_lot_id and lid and order_lot_id == lid:
+                score = 1000
+            elif ltitle:
+                cl, _ = clean_order_desc(ltitle)
+                if cl and cl == low_desc:
+                    score = 500 + len(cl)
+                elif cl and len(cl) >= 3 and (cl in low_desc or low_desc in cl):
+                    score = 200 + min(len(cl), len(low_desc))
+            if score > best_score:
+                best_score = score
+                best_lot = item
+        return best_lot, count
+
+    def _is_order_processed(self, oid: str) -> bool:
+        return oid in self.orders or oid in set(self.config.get("processed_orders") or [])
+
+    def _mark_order_processed(self, oid: str) -> None:
+        processed = list(self.config.get("processed_orders") or [])
+        if oid not in processed:
+            processed.append(oid)
+        self.config["processed_orders"] = processed[-2000:]
+
+    async def _submit_to_smm(self, oid: str, account: dict[str, Any] | None = None) -> dict[str, Any]:
+        async with self._order_lock:
+            rec = self.orders.get(oid)
+            if not rec:
+                raise ValueError("Заказ не найден")
+            if rec.get("status") in ("in_progress", "completed", "processing"):
+                return rec
+
+            slot = str(rec.get("api_slot") or "api1")
+            service_id = int(rec.get("service_id") or 0)
+            link = str(rec.get("link") or "").strip()
+            amount = max(1, int(rec.get("amount") or 1))
+            if not service_id or not link:
+                rec["status"] = "failed"
+                rec["error"] = "Не указан Service ID или ссылка."
+                rec["updated_at"] = int(time.time())
+                self._persist_all()
+                return rec
+
+            cli = self._client(slot)
+            if not cli.configured:
+                rec["status"] = "failed"
+                rec["error"] = f"Не настроен {'API 2' if slot == 'api2' else 'API 1'}."
+                rec["updated_at"] = int(time.time())
+                self._persist_all()
+                self._add_log(f"Заказ #{oid}: ошибка — {rec['error']}", "ERROR")
+                return rec
+
+            if self.config.get("notify_balance_before"):
+                try:
+                    b = await cli.get_balance()
+                    await self._notify_tg(f"💰 <b>AutoSMM ({slot.upper()})</b> баланс до заказа #{html.escape(oid)}: <code>{b['balance']} {html.escape(b['currency'])}</code>")
+                except Exception:
+                    pass
+
+            rec["status"] = "processing"
+            rec["error"] = ""
+            rec["updated_at"] = int(time.time())
+            self._persist_all()
+
+            cid = int(rec.get("buyer_chat_id") or 0)
+            try:
+                smm_id = await cli.create_order(service_id, link, amount)
+            except Exception as exc:
+                err_str = str(exc)
+                rec["status"] = "failed"
+                rec["error"] = err_str
+                rec["updated_at"] = int(time.time())
+                self._persist_all()
+                self._add_log(f"Заказ #{oid}: ошибка SMM — {err_str}", "ERROR")
+                if cid and not oid.startswith("MANUAL"):
+                    await self._send_fp_chat(cid, f"❌ Ошибка при создании заказа накрутки: {err_str}", account)
+                if self.config.get("notify_error_order", True):
+                    await self._notify_tg(
+                        f"❌ <b>AutoSMM: ошибка создания #{html.escape(oid)}</b>\n"
+                        f"Сервис: <code>{slot.upper()} / {service_id}</code>\n"
+                        f"Причина: <code>{html.escape(err_str)}</code>"
+                    )
+                if self.config.get("auto_refund_on_error") and not oid.startswith("MANUAL"):
+                    if await self._refund_fp_order(oid, account):
+                        rec["refunded"] = True
+                        self._persist_all()
+                        self._add_log(f"Заказ #{oid}: выполнен автовозврат средств")
+                return rec
+
+            # Успешное создание заказа на SMM-панели
+            rec["smm_order_id"] = smm_id
+            rec["status"] = "in_progress"
+            rec["remains"] = amount
+            rec["updated_at"] = int(time.time())
+
+            # Пробуем сразу получить цену с панели и баланс
+            try:
+                st = await cli.get_order_status(smm_id)
+                rec["charge"] = float(st.get("charge") or 0.0)
+                rec["start_count"] = int(st.get("start_count") or 0)
+                rec["remains"] = int(st.get("remains") or amount)
+                rec["smm_status"] = str(st.get("status") or "Pending")
+                bal = await cli.get_balance()
+                self._last_balances[slot] = bal
+                rec["smm_currency"] = bal.get("currency") or st.get("currency") or "USD"
+                rec["profit_rub"] = await self._calc_profit_rub(
+                    float(rec.get("price") or 0.0),
+                    float(rec["charge"]),
+                    str(rec["smm_currency"]),
+                )
+            except Exception:
+                pass
+
+            self._persist_all()
+            self._add_log(f"Заказ #{oid}: запущена накрутка SMM #{smm_id} (сервис {service_id}, кол-во {amount})")
+
+            if cid and not oid.startswith("MANUAL") and not rec.get("created_sent"):
+                if await self._send_fp_chat(cid, self._render_tpl("created", rec), account):
+                    rec["created_sent"] = True
+                    self._persist_all()
+
+            if self.config.get("notify_new_order", True):
+                bal_txt = ""
+                if self.config.get("notify_balance_after", True) and isinstance(self._last_balances.get(slot), dict):
+                    b_info = self._last_balances[slot]
+                    if "balance" in b_info:
+                        bal_txt = f"\n💰 Остаток {slot.upper()}: <code>{b_info['balance']} {html.escape(str(b_info.get('currency') or ''))}</code>"
+                await self._notify_tg(
+                    f"✅ <b>AutoSMM: создан заказ</b>\n\n"
+                    f"🆔 FunPay: <code>#{html.escape(oid)}</code> | SMM: <code>{html.escape(smm_id)}</code>\n"
+                    f"👤 Покупатель: <code>{html.escape(str(rec.get('buyer_username') or '—'))}</code>\n"
+                    f"🎯 Сервис: <code>{slot.upper()} #{service_id}</code> × <code>{amount}</code>\n"
+                    f"💵 Сумма: <code>{rec.get('price') or 0} ₽</code> | Прибыль: <code>{rec.get('profit_rub') or 0} ₽</code>\n"
+                    f"🔗 Ссылка: <code>{html.escape(link)}</code>{bal_txt}"
+                )
+            return rec
+
+    async def manual_create_order(self, service_id: int, link: str, quantity: int, api_slot: str = "api1") -> dict[str, Any]:
+        slot = "api2" if str(api_slot).lower() == "api2" else "api1"
+        links = extract_links(link)
+        if not links:
+            raise ValueError("Укажите корректную http/https ссылку")
+        qty = int(quantity)
+        if qty <= 0 or int(service_id) <= 0:
+            raise ValueError("Service ID и количество должны быть больше 0")
+        oid = f"MANUAL-{int(time.time())}"
+        now = int(time.time())
+        self.orders[oid] = {
+            "order_id": oid,
+            "buyer_username": "Ручной запуск",
+            "buyer_chat_id": 0,
+            "description": f"Ручная накрутка #{service_id}",
+            "price": 0.0,
+            "currency": "₽",
+            "api_slot": slot,
+            "service_id": int(service_id),
+            "amount": qty,
+            "link": links[0],
+            "status": "pending",
+            "smm_order_id": "",
+            "smm_status": "",
+            "remains": qty,
+            "start_count": 0,
+            "charge": 0.0,
+            "smm_currency": "",
+            "profit_rub": 0.0,
+            "recreate_count": 0,
+            "error": "",
+            "created_at": now,
+            "updated_at": now,
+        }
+        self._persist_all()
+        return await self._submit_to_smm(oid)
+
+    async def submit_order_link(self, oid: str, link: str, auto_start: bool = True) -> dict[str, Any]:
+        rec = self.orders.get(oid)
+        if not rec:
+            raise ValueError("Заказ не найден")
+        if rec.get("status") in ("in_progress", "completed", "processing"):
+            raise ValueError(f"Заказ #{oid} уже в статусе {rec.get('status')}")
+        links = extract_links(link)
+        if not links:
+            raise ValueError("Некорректная http/https ссылка")
+        rec["link"] = links[0]
+        rec["status"] = "pending"
+        rec["error"] = ""
+        rec["updated_at"] = int(time.time())
+        self._persist_all()
+        return await self._submit_to_smm(oid) if auto_start else rec
+
+    async def check_order_now(self, oid: str) -> dict[str, Any]:
+        rec = self.orders.get(oid)
+        if not rec or not rec.get("smm_order_id"):
+            raise ValueError("У заказа нет ID в SMM-панели")
+        await self._poll_single_order(rec)
+        return rec
+
+    async def refill_order_now(self, oid: str) -> dict[str, Any]:
+        rec = self.orders.get(oid)
+        if not rec or not rec.get("smm_order_id"):
+            raise ValueError("У заказа нет ID в SMM-панели")
+        slot = str(rec.get("api_slot") or "api1")
+        cli = self._client(slot)
+        res = await cli.refill_order(rec["smm_order_id"])
+        rec["refill_requested_at"] = int(time.time())
+        self._persist_all()
+        self._add_log(f"Заказ #{oid} (SMM #{rec['smm_order_id']}): отправлен запрос на рефилл ({res})")
+        return {"ok": True, "refill": res, "state": self.get_state()}
+
+    async def cancel_order_now(self, oid: str) -> dict[str, Any]:
+        rec = self.orders.get(oid)
+        if not rec or not rec.get("smm_order_id"):
+            raise ValueError("У заказа нет ID в SMM-панели")
+        slot = str(rec.get("api_slot") or "api1")
+        cli = self._client(slot)
+        res = await cli.cancel_order(rec["smm_order_id"])
+        self._add_log(f"Заказ #{oid} (SMM #{rec['smm_order_id']}): отправлен запрос на отмену ({res})")
+        return {"ok": True, "cancel": res, "state": self.get_state()}
+
+    def clear_orders(self, mode: str = "done") -> int:
+        if mode == "all":
+            keep = {k: v for k, v in self.orders.items() if v.get("status") in ("in_progress", "processing")}
+        else:
+            keep = {
+                k: v
+                for k, v in self.orders.items()
+                if v.get("status") not in ("completed", "failed", "canceled", "refunded")
+            }
+        removed = len(self.orders) - len(keep)
+        self.orders = keep
+        self._persist_all()
+        return removed
+
+    # --------------------------------------------------------------- Active Monitor
+    async def _poll_single_order(self, rec: dict[str, Any]) -> None:
+        smm_id = str(rec.get("smm_order_id") or "").strip()
+        oid = str(rec.get("order_id") or "")
+        if not smm_id:
+            return
+        slot = str(rec.get("api_slot") or "api1")
+        cli = self._client(slot)
+        if not cli.configured:
+            return
+
+        st = await cli.get_order_status(smm_id)
+        raw_status = str(st.get("status") or "").strip()
+        low_status = raw_status.lower()
+        remains = int(st.get("remains") or 0)
+        rec["smm_status"] = raw_status
+        rec["remains"] = remains
+        rec["start_count"] = int(st.get("start_count") or rec.get("start_count") or 0)
+        if st.get("charge"):
+            rec["charge"] = float(st["charge"])
+            rec["profit_rub"] = await self._calc_profit_rub(
+                float(rec.get("price") or 0.0),
+                float(rec["charge"]),
+                str(rec.get("smm_currency") or st.get("currency") or "USD"),
+            )
+        rec["updated_at"] = int(time.time())
+        cid = int(rec.get("buyer_chat_id") or 0)
+
+        if low_status == "completed":
+            rec["status"] = "completed"
+            rec["remains"] = 0
+            self._persist_all()
+            self._add_log(f"Заказ #{oid} (SMM #{smm_id}): выполнен")
+            if cid and not oid.startswith("MANUAL") and not rec.get("completion_sent"):
+                if await self._send_fp_chat(cid, self._render_tpl("completed", rec)):
+                    rec["completion_sent"] = True
+                    self._persist_all()
+            return
+
+        if low_status in ("canceled", "cancelled", "refunded"):
+            rec["status"] = "canceled"
+            self._persist_all()
+            self._add_log(f"Заказ #{oid} (SMM #{smm_id}): отменён панелью ({raw_status})", "WARN")
+            if cid and not oid.startswith("MANUAL") and not rec.get("cancel_sent"):
+                if await self._send_fp_chat(cid, self._render_tpl("canceled", rec)):
+                    rec["cancel_sent"] = True
+            if self.config.get("auto_refund_on_error") and not rec.get("refunded") and not oid.startswith("MANUAL"):
+                if await self._refund_fp_order(oid):
+                    rec["refunded"] = True
+            self._persist_all()
+            return
+
+        if low_status == "partial":
+            recreates = int(rec.get("recreate_count") or 0)
+            max_recreates = max(1, int(self.config.get("max_recreate_attempts") or 3))
+            if self.config.get("auto_recreate_partial") and remains > 0 and recreates < max_recreates:
+                try:
+                    new_smm_id = await cli.create_order(int(rec["service_id"]), str(rec["link"]), remains)
+                    rec["recreate_count"] = recreates + 1
+                    rec["smm_order_id"] = new_smm_id
+                    rec["status"] = "in_progress"
+                    rec["smm_status"] = "Pending (recreated)"
+                    self._persist_all()
+                    self._add_log(f"Заказ #{oid}: Partial остаток {remains} пересоздан -> SMM #{new_smm_id}")
+                    if cid and not oid.startswith("MANUAL"):
+                        await self._send_fp_chat(cid, self._render_tpl("partial", rec, new_smm_order_id=new_smm_id, remains=remains))
+                    return
+                except Exception as r_exc:
+                    self._add_log(f"Заказ #{oid}: не удалось пересоздать Partial ({r_exc})", "ERROR")
+
+            rec["status"] = "partial"
+            self._persist_all()
+            self._add_log(f"Заказ #{oid} (SMM #{smm_id}): Partial (остаток {remains})", "WARN")
+            return
+
+        self._persist_all()
+
+    async def poll_active_orders(self) -> None:
+        now = int(time.time())
+        active = [rec for rec in list(self.orders.values()) if rec.get("status") == "in_progress" and rec.get("smm_order_id")]
+        for rec in active:
+            try:
+                await self._poll_single_order(rec)
+            except Exception as exc:
+                self._add_log(f"Ошибка опроса SMM #{rec.get('smm_order_id')}: {exc}", "WARN")
+
+        # Опциональный авто-рефилл для завершённых за последние 48ч (раз в 6 часов)
+        if self.config.get("auto_refill"):
+            for rec in list(self.orders.values()):
+                if rec.get("status") != "completed" or not rec.get("smm_order_id"):
+                    continue
+                age = now - int(rec.get("created_at") or 0)
+                since_refill = now - int(rec.get("refill_requested_at") or 0)
+                if age <= 172800 and age >= 3600 and since_refill >= 21600:
+                    try:
+                        await self._client(str(rec.get("api_slot") or "api1")).refill_order(rec["smm_order_id"])
+                        rec["refill_requested_at"] = now
+                        self._persist_all()
+                    except Exception:
+                        pass
+
+    # --------------------------------------------------------------- Events
+    async def on_event(self, data: dict[str, Any]) -> None:
+        acc = data.get("account") or {}
+        if isinstance(acc, dict) and acc.get("golden_key"):
+            self._account_auth = {
+                "golden_key": str(acc["golden_key"]),
+                "user_agent": str(acc.get("user_agent") or ""),
+                "username": str(acc.get("username") or ""),
+            }
+        if not self.config.get("enabled"):
+            return
+
+        etype = data.get("type")
+        if etype == "new_order":
+            await self._handle_order_event(data.get("order") or {}, acc, notify_buyer=True)
+        elif etype == "sync_paid_orders":
+            orders = data.get("orders") or []
+            if not self._initial_sync_done:
+                self._initial_sync_done = True
+                for o in orders:
+                    oid = str(o.get("order_id") or "").lstrip("#").strip()
+                    if oid:
+                        self._seeded_orders.add(oid)
+                return
+            for o in orders:
+                oid = str(o.get("order_id") or "").lstrip("#").strip()
+                st_up = str(o.get("status") or "").upper()
+                if "REFUND" in st_up and oid:
+                    await self._handle_refund_order(oid)
+                    continue
+                if not oid or oid in self._seeded_orders:
+                    continue
+                self._seeded_orders.add(oid)
+                if "PAID" in st_up:
+                    await self._handle_order_event(o, acc, notify_buyer=True)
+        elif etype == "order_refunded":
+            order = data.get("order") or data
+            oid = str(order.get("order_id") or "").lstrip("#").strip()
+            if oid:
+                await self._handle_refund_order(oid)
+        elif etype == "new_message":
+            await self._handle_chat_message(data, acc)
+
+    async def _handle_refund_order(self, oid: str) -> None:
+        rec = self.orders.get(oid)
+        if not rec or rec.get("status") in ("completed", "in_progress", "refunded"):
+            return
+        rec["status"] = "refunded"
+        rec["refunded"] = True
+        rec["error"] = "Заказ возвращён на FunPay"
+        rec["updated_at"] = int(time.time())
+        self._persist_all()
+        self._add_log(f"Заказ #{oid}: возврат на FunPay (отмена ожидания ссылки)")
+
+    async def _handle_order_event(self, o: dict[str, Any], acc: dict[str, Any], *, notify_buyer: bool = True) -> None:
+        oid = str(o.get("order_id") or "").lstrip("#").strip()
+        if not oid or self._is_order_processed(oid):
+            return
+        st = str(o.get("status") or "").upper()
+        if "PAID" not in st or "REFUND" in st or "CLOSED" in st:
+            return
+
+        matched_lot, count = self._match_bound_lot(o)
+        desc = str(o.get("description") or "").strip()
+        full_desc_hint = str(o.get("full_description") or "")
+
+        api_slot: str | None = (matched_lot or {}).get("api_slot")
+        service_id: int | None = (matched_lot or {}).get("service_id")
+        multiplier: int = max(1, int((matched_lot or {}).get("multiplier") or 1))
+        found_links = [u for u in extract_links(f"{desc}\n{full_desc_hint}") if not is_funpay_link(u)]
+
+        if not service_id or not found_links:
+            t_slot, t_sid, t_mult = parse_smm_description_tags(f"{desc}\n{full_desc_hint}")
+            if not service_id and t_sid:
+                api_slot, service_id, multiplier = t_slot or "api1", t_sid, t_mult
+
+        # Добираем подробности заказа с FunPay (ID:/ID2:/#Quan: из описания лота + ссылка из формы заказа)
+        if (not service_id or (not found_links and matched_lot is not None)) and acc.get("golden_key"):
+            try:
+                from app.core.template_vars import parse_order_html_details  # noqa: PLC0415
+                from app.funpay_session import get_fp_account  # noqa: PLC0415
+
+                fp_acc = await asyncio.to_thread(get_fp_account, str(acc["golden_key"]), str(acc.get("user_agent") or ""))
+                full = await asyncio.to_thread(fp_acc.get_order, oid)
+                order_html = getattr(full, "html", "") or ""
+                parsed = parse_order_html_details(order_html, account_obj=fp_acc) if order_html else {}
+                extra_txt = "\n".join(filter(None, [
+                    getattr(full, "short_description", None),
+                    getattr(full, "full_description", None),
+                    parsed.get("order_full_desc"),
+                    parsed.get("order_params"),
+                ]))
+                if getattr(full, "amount", None):
+                    count = max(1, int(full.amount))
+                if not service_id:
+                    t_slot, t_sid, t_mult = parse_smm_description_tags(extra_txt)
+                    if t_sid:
+                        api_slot, service_id, multiplier = t_slot or "api1", t_sid, t_mult
+                if not found_links:
+                    found_links = [u for u in extract_links(extra_txt) if not is_funpay_link(u)]
+            except Exception:
+                pass
+
+        # Если лот не привязан и нигде не найдены теги ID:/ID2: -> молча игнорируем посторонний заказ!
+        if not service_id:
+            return
+
+        total_amount = max(1, int(count)) * max(1, int(multiplier))
+        buyer = str(o.get("buyer") or "").strip()
+        cid = int(o.get("buyer_chat_id") or 0)
+        if not cid and buyer:
+            cid = await self._resolve_chat_id(buyer, acc)
+
+        now = int(time.time())
+        self._mark_order_processed(oid)
+
+        link = found_links[0] if found_links else ""
+        if link and not self.config.get("allow_tg_private") and is_tg_private_link(link):
+            link = ""
+
+        require_conf = bool(self.config.get("require_confirmation", True))
+        if not link:
+            status_init = "await_link"
+        elif require_conf:
+            status_init = "await_confirm"
+        else:
+            status_init = "pending"
+
+        self.orders[oid] = {
+            "order_id": oid,
+            "buyer_username": buyer,
+            "buyer_chat_id": cid,
+            "description": desc,
+            "price": float(o.get("price") or 0.0),
+            "currency": str(o.get("currency") or "₽"),
+            "api_slot": api_slot or "api1",
+            "service_id": int(service_id),
+            "amount": total_amount,
+            "link": link,
+            "status": status_init,
+            "smm_order_id": "",
+            "smm_status": "",
+            "remains": total_amount,
+            "start_count": 0,
+            "charge": 0.0,
+            "smm_currency": "",
+            "profit_rub": 0.0,
+            "recreate_count": 0,
+            "error": "",
+            "welcome_sent": False,
+            "created_sent": False,
+            "completion_sent": False,
+            "cancel_sent": False,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self._persist_all()
+
+        if status_init == "pending":
+            await self._submit_to_smm(oid, acc)
+            return
+
+        if status_init == "await_confirm" and cid and notify_buyer:
+            await self._send_fp_chat(cid, self._render_tpl("confirm", self.orders[oid]), acc)
+            self._add_log(f"Заказ #{oid}: ссылка найдена, запрошено подтверждение (+/-)")
+            return
+
+        if status_init == "await_link" and cid and notify_buyer:
+            if await self._send_fp_chat(cid, self._render_tpl("welcome", self.orders[oid]), acc):
+                self.orders[oid]["welcome_sent"] = True
+                self._persist_all()
+            self._add_log(f"Заказ #{oid} ({total_amount} шт., {api_slot or 'api1'} #{service_id}): запрошена ссылка у {buyer}")
+
+    async def _handle_buyer_command(self, cid: int, author: str, text: str, acc: dict[str, Any]) -> bool:
+        parts = text.split()
+        if not parts:
+            return False
+        cmd = parts[0].lower()
+        if cmd not in ("#статус", "#инфо", "#рефилл"):
+            return False
+
+        now_ts = time.time()
+        if now_ts - self._cmd_cooldowns.get(cid, 0.0) < 10.0:
+            return True
+        self._cmd_cooldowns[cid] = now_ts
+
+        # Ищем заказ строго среди заказов ЭТОГО чата/покупателя (защита от просмотра чужих заказов!)
+        req_smm_id = parts[1].strip().lstrip("#") if len(parts) > 1 and parts[1].strip().lstrip("#").isdigit() else ""
+        my_orders = sorted(
+            [
+                r for r in self.orders.values()
+                if r.get("smm_order_id")
+                and (
+                    (r.get("buyer_chat_id") and int(r["buyer_chat_id"]) == cid)
+                    or (author and str(r.get("buyer_username") or "").lower() == author.lower())
+                )
+            ],
+            key=lambda x: int(x.get("created_at") or 0),
+            reverse=True,
+        )
+        target = next((r for r in my_orders if str(r["smm_order_id"]) == req_smm_id), None) if req_smm_id else (my_orders[0] if my_orders else None)
+        if not target:
+            await self._send_fp_chat(cid, "⚠️ Не найден ваш активный заказ накрутки.", acc)
+            return True
+
+        smm_id = str(target["smm_order_id"])
+        slot = str(target.get("api_slot") or "api1")
+        if cmd == "#инфо" and not req_smm_id and self._client("api2").configured and slot != "api2":
+            pass
+        cli = self._client(slot)
+        if cmd == "#рефилл":
+            try:
+                await cli.refill_order(smm_id)
+                target["refill_requested_at"] = int(now_ts)
+                self._persist_all()
+                await self._send_fp_chat(cid, f"✅ Запрос на рефилл по заказу #{smm_id} отправлен!", acc)
+            except Exception as exc:
+                await self._send_fp_chat(cid, f"🔴 Не удалось выполнить рефилл (#{smm_id}): {exc}", acc)
+            return True
+
+        try:
+            st = await cli.get_order_status(smm_id)
+            start_disp = "*" if int(st.get("start_count") or 0) == 0 else str(st["start_count"])
+            msg = (
+                f"📈 Статус накрутки #{smm_id}\n"
+                f"• Статус: {st['status']}\n"
+                f"• Было: {start_disp}\n"
+                f"• Осталось выполнить: {st['remains']}"
+            )
+            await self._send_fp_chat(cid, msg, acc)
+        except Exception:
+            await self._send_fp_chat(cid, f"🔴 Не удалось получить статус заказа #{smm_id}.", acc)
+        return True
+
+    async def _handle_chat_message(self, data: dict[str, Any], acc: dict[str, Any]) -> None:
+        if data.get("is_my_purchase_chat"):
+            return
+        ch = data.get("chat") or {}
+        cid = int(ch.get("chat_id") or 0)
+        text = str(ch.get("last_message") or "").strip()
+        author = str(ch.get("author") or ch.get("name") or "").strip()
+        bot_name = str(acc.get("username") or "").strip()
+        if not cid or not text:
+            return
+        if bot_name and author.lower() == bot_name.lower():
+            return
+        if "funpay" in author.lower() or author.lower() in ("система", "support"):
+            return
+        if is_noise_message(text, bot_name):
+            return
+
+        now_ts = time.time()
+        msg_key = f"{cid}:{text[:120]}"
+        if now_ts - self._recent_chat_msgs.get(msg_key, 0.0) < 15.0:
+            return
+        self._recent_chat_msgs[msg_key] = now_ts
+        if len(self._recent_chat_msgs) > 500:
+            cutoff = now_ts - 60.0
+            self._recent_chat_msgs = {k: v for k, v in self._recent_chat_msgs.items() if v >= cutoff}
+
+        if await self._handle_buyer_command(cid, author, text, acc):
+            return
+
+        submit_oid: str | None = None
+        async with self._chat_lock:
+            waiting = sorted(
+                [
+                    rec for rec in self.orders.values()
+                    if rec.get("status") in ("await_link", "await_confirm")
+                    and (
+                        (rec.get("buyer_chat_id") and int(rec["buyer_chat_id"]) == cid)
+                        or (author and str(rec.get("buyer_username") or "").lower() == author.lower())
+                    )
+                ],
+                key=lambda r: int(r.get("created_at") or 0),
+            )
+            if not waiting:
+                return
+            rec = waiting[0]
+            rec["buyer_chat_id"] = cid
+            links = [u for u in extract_links(text) if not is_funpay_link(u)]
+
+            if rec["status"] == "await_confirm":
+                if text == "+":
+                    rec["status"] = "pending"
+                    rec["updated_at"] = int(now_ts)
+                    self._persist_all()
+                    submit_oid = str(rec["order_id"])
+                elif text == "-":
+                    rec["status"] = "canceled"
+                    rec["error"] = "Отменён покупателем (-)"
+                    rec["updated_at"] = int(now_ts)
+                    self._persist_all()
+                    await self._send_fp_chat(cid, "❌ Заказ отменён.", acc)
+                    if await self._refund_fp_order(str(rec["order_id"]), acc):
+                        rec["refunded"] = True
+                        self._persist_all()
+                    return
+                elif links:
+                    cand = links[0]
+                    if not self.config.get("allow_tg_private") and is_tg_private_link(cand):
+                        await self._send_fp_chat(cid, "❌ Приватные ссылки Telegram (/c/ или +) отключены. Отправьте публичную ссылку.", acc)
+                        return
+                    rec["link"] = cand
+                    rec["updated_at"] = int(now_ts)
+                    self._persist_all()
+                    await self._send_fp_chat(cid, self._render_tpl("confirm", rec), acc)
+                    return
+                else:
+                    # Не отвечаем на случайный текст чаще раза в 45 секунд
+                    if now_ts - float(rec.get("last_hint_at") or 0.0) >= 45.0:
+                        rec["last_hint_at"] = now_ts
+                        self._persist_all()
+                        await self._send_fp_chat(cid, "⚪️ Отправьте + для запуска, - для возврата, или пришлите новую ссылку.", acc)
+                    return
+            else:
+                if not links:
+                    return
+                cand = links[0]
+                if not self.config.get("allow_tg_private") and is_tg_private_link(cand):
+                    await self._send_fp_chat(
+                        cid,
+                        "❌ Приватные ссылки Telegram (/c/ или +) не поддерживаются для этого лота. Отправьте публичную ссылку на пост/канал.",
+                        acc,
+                    )
+                    return
+                rec["link"] = cand
+                rec["updated_at"] = int(now_ts)
+                if self.config.get("require_confirmation", True):
+                    rec["status"] = "await_confirm"
+                    self._persist_all()
+                    await self._send_fp_chat(cid, self._render_tpl("confirm", rec), acc)
+                    return
+                rec["status"] = "pending"
+                self._persist_all()
+                submit_oid = str(rec["order_id"])
+
+        if submit_oid:
+            await self._submit_to_smm(submit_oid, acc)

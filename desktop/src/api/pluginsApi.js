@@ -477,3 +477,92 @@ export async function installAutoStarsTonutils() {
   const { data } = await getClient().post("/api/autostars/install-tonutils", null, { timeout: 130000 });
   return data;
 }
+
+export async function refreshAutoStarsLots() {
+  const { data } = await getClient().post("/api/autostars/lots/refresh", null, { timeout: 45000 });
+  return data;
+}
+
+export async function inspectAutoStarsLotsTags() {
+  const { data } = await getClient().post("/api/autostars/lots/inspect-tags", null, { timeout: 30000 });
+  return data;
+}
+
+// --- AutoSMM ---
+export async function fetchAutoSmmState() {
+  const { data } = await getClient().get("/api/autosmm/state", { timeout: 20000 });
+  return data;
+}
+
+export async function updateAutoSmmConfig(patch) {
+  const { data } = await getClient().post("/api/autosmm/config", { patch }, { timeout: 25000 });
+  return data;
+}
+
+export async function clearAutoSmmSecret(kind) {
+  const { data } = await getClient().delete(`/api/autosmm/secrets/${encodeURIComponent(kind)}`);
+  return data;
+}
+
+export async function checkAutoSmmBalances() {
+  const { data } = await getClient().post("/api/autosmm/balances", null, { timeout: 25000 });
+  return data;
+}
+
+export async function fetchAutoSmmServices(slot = "api1") {
+  const { data } = await getClient().get(`/api/autosmm/services/${encodeURIComponent(slot)}`, { timeout: 35000 });
+  return data;
+}
+
+export async function manualCreateAutoSmmOrder(serviceId, link, quantity, apiSlot = "api1") {
+  const { data } = await getClient().post(
+    "/api/autosmm/manual-order",
+    { service_id: Number(serviceId), link, quantity: Number(quantity), api_slot: apiSlot },
+    { timeout: 30000 }
+  );
+  return data;
+}
+
+export async function submitAutoSmmOrderLink(orderId, link, autoStart = true) {
+  const { data } = await getClient().post(
+    `/api/autosmm/orders/${encodeURIComponent(orderId)}/submit-link`,
+    { link, auto_start: autoStart },
+    { timeout: 30000 }
+  );
+  return data;
+}
+
+export async function retryAutoSmmOrder(orderId) {
+  const { data } = await getClient().post(`/api/autosmm/orders/${encodeURIComponent(orderId)}/retry`, null, { timeout: 30000 });
+  return data;
+}
+
+export async function checkAutoSmmOrder(orderId) {
+  const { data } = await getClient().post(`/api/autosmm/orders/${encodeURIComponent(orderId)}/check`, null, { timeout: 25000 });
+  return data;
+}
+
+export async function refillAutoSmmOrder(orderId) {
+  const { data } = await getClient().post(`/api/autosmm/orders/${encodeURIComponent(orderId)}/refill`, null, { timeout: 25000 });
+  return data;
+}
+
+export async function cancelAutoSmmOrder(orderId) {
+  const { data } = await getClient().post(`/api/autosmm/orders/${encodeURIComponent(orderId)}/cancel`, null, { timeout: 25000 });
+  return data;
+}
+
+export async function clearAutoSmmOrders(mode = "done") {
+  const { data } = await getClient().post("/api/autosmm/orders/clear", { mode });
+  return data;
+}
+
+export async function refreshAutoSmmLots() {
+  const { data } = await getClient().post("/api/autosmm/lots/refresh", null, { timeout: 45000 });
+  return data;
+}
+
+export async function inspectAutoSmmLotsTags() {
+  const { data } = await getClient().post("/api/autosmm/lots/inspect-tags", null, { timeout: 30000 });
+  return data;
+}

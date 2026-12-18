@@ -3,10 +3,12 @@ import {
   clearAutoStarsOrders,
   clearAutoStarsSecret,
   fetchAutoStarsState,
+  inspectAutoStarsLotsTags,
   installAutoStarsTonutils,
   manualDeliverAutoStars,
   preflightAutoStars,
   recheckAutoStarsOrder,
+  refreshAutoStarsLots,
   resolveAutoStarsUsername,
   retryAutoStarsOrder,
   updateAutoStarsConfig,
@@ -85,6 +87,9 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
   const [orderFilter, setOrderFilter] = useState("all");
   const [resolveMap, setResolveMap] = useState({});
   const [customQtyInput, setCustomQtyInput] = useState("");
+  const [lotSearch, setLotSearch] = useState("");
+  const [loadingLots, setLoadingLots] = useState(false);
+  const [showAdvancedFilter, setShowAdvancedFilter] = useState(false);
   const stateGenRef = useRef(0);
 
   const setBanner = (text, type = "success") => {
@@ -137,6 +142,8 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
   const runtime = state?.runtime || {};
   const orders = state?.orders || [];
   const logs = state?.logs || [];
+  const availableLots = Array.isArray(state?.available_lots) ? state.available_lots : [];
+  const boundLots = Array.isArray(cfg.lot_ids) ? cfg.lot_ids : [];
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -239,6 +246,67 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
     setField("allowed_quantities", next);
   };
 
+  const toggleBoundLot = (lot) => {
+    const lid = String(lot?.id || "");
+    if (!lid) return;
+    const exists = boundLots.some((x) => String(x.id) === lid);
+    const next = exists
+      ? boundLots.filter((x) => String(x.id) !== lid)
+      : [
+          ...boundLots,
+          {
+            id: lid,
+            title: String(lot.title || ""),
+            stars: lot.detected_stars ? Number(lot.detected_stars) : null,
+          },
+        ];
+    setField("lot_ids", next);
+  };
+
+  const setBoundLotStars = (lotId, starsVal) => {
+    const num = Number(starsVal || 0);
+    setField(
+      "lot_ids",
+      boundLots.map((x) =>
+        String(x.id) === String(lotId) ? { ...x, stars: num > 0 ? Math.floor(num) : null } : x
+      )
+    );
+  };
+
+  const handleRefreshLots = async () => {
+    setLoadingLots(true);
+    try {
+      const res = await refreshAutoStarsLots();
+      const count = res?.state?.available_lots?.length ?? 0;
+      const upd = Number(res?.updated || 0);
+      applyState(
+        res.state,
+        `✅ Загружено лотов FunPay: ${count}${upd > 0 ? ` · считано тегов #Stars: ${upd}` : ""}`,
+        "success"
+      );
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Не удалось загрузить лоты FunPay"), "error");
+    } finally {
+      setLoadingLots(false);
+    }
+  };
+
+  const handleInspectLotTags = async () => {
+    setLoadingLots(true);
+    try {
+      const res = await inspectAutoStarsLotsTags();
+      applyState(
+        res.state,
+        `🏷️ Проверено лотов: ${res?.checked ?? 0}, обновлено #Stars: ${res?.updated ?? 0}`,
+        "info"
+      );
+    } catch (e) {
+      setBanner(formatWorkerError(e, "Не удалось считать теги #Stars из лотов"), "error");
+    } finally {
+      setLoadingLots(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -287,14 +355,18 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
           >
             🔍 Проверить Fragment и TON
           </button>
-          <div className="flex items-center gap-2 bg-[#111114] border border-[#1F1F24] rounded-xl px-3 py-1.5">
-            <span className="text-xs text-zinc-300">Автовыдача</span>
-            <Switch
-              checked={enabled}
-              disabled={busy}
-              onChange={(val) => saveConfig({ enabled: val }, val ? "AutoStars включён" : "AutoStars остановлен")}
-            />
-          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => saveConfig({ enabled: !enabled }, !enabled ? "AutoStars запущен" : "AutoStars остановлен")}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition disabled:opacity-45 ${
+              enabled
+                ? "bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/25"
+                : "bg-[#22C55E] text-[#09090B] hover:bg-[#16A34A]"
+            }`}
+          >
+            {enabled ? "⏸ Остановить" : "▶ Запустить"}
+          </button>
           <button
             type="button"
             disabled={busy}
@@ -868,100 +940,127 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
         </div>
       ) : tab === "settings" ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-          {/* Filtering, quantities, retries, auto-refund */}
+          {/* Lot binding (RentSteam style), fallback keywords & protections */}
           <div className={`${cardCls} space-y-3`}>
-            <div className="text-sm font-semibold text-white">🎯 Фильтрация лотов и подтверждение TON</div>
-
-            <div className="flex items-center justify-between gap-3 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="text-xs font-medium text-white">Только лоты Telegram Stars</div>
-                <div className="text-[10px] text-zinc-500">Заказы без ключевых слов Stars будут игнорироваться</div>
+                <div className="text-sm font-semibold text-white">🎯 Привязка лотов FunPay</div>
+                <div className="text-[10px] text-zinc-400">
+                  {boundLots.length > 0
+                    ? `Активен точный режим (как RentSteam): выбрано лотов — ${boundLots.length}`
+                    : "Лоты не выбраны — работает резервный фильтр по ключевым словам"}
+                </div>
               </div>
-              <Switch checked={cfg.only_stars_lots !== false} onChange={(v) => setField("only_stars_lots", v)} />
-            </div>
-
-            <div>
-              <label className="text-[11px] text-zinc-400">Ключевые слова в названии лота (через запятую)</label>
-              <input
-                value={cfg.stars_keywords || ""}
-                onChange={(e) => setField("stars_keywords", e.target.value)}
-                className={`${inputCls} mt-1`}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-[11px] text-zinc-400">Разрешённые размеры лота (`allowed_quantities`):</div>
-              <div className="flex flex-wrap gap-1.5">
-                {Array.from(new Set([...ALL_QTY_PRESETS, ...allowedQtyList]))
-                  .sort((a, b) => a - b)
-                  .map((q) => {
-                    const active = allowedQtyList.includes(q);
-                    return (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => toggleQty(q)}
-                        className={`px-2.5 py-1 rounded-lg text-xs border transition ${
-                          active
-                            ? "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#22C55E] font-semibold"
-                            : "bg-[#09090B] border-[#23232A] text-zinc-500 hover:text-zinc-300"
-                        }`}
-                      >
-                        {q}
-                      </button>
-                    );
-                  })}
-              </div>
-              <div className="flex gap-2">
-                <input
-                  value={customQtyInput}
-                  onChange={(e) => setCustomQtyInput(e.target.value)}
-                  placeholder="Добавить своё количество (напр.: 750)"
-                  className={inputCls}
-                />
+              <div className="flex items-center gap-1.5">
+                {boundLots.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={loadingLots || busy}
+                    onClick={handleInspectLotTags}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#09090B] border border-[#23232A] text-[11px] text-amber-300 hover:border-amber-400/50 disabled:opacity-45"
+                  >
+                    🏷️ #Stars
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    const val = parseInt(customQtyInput.trim(), 10);
-                    if (val > 0 && !allowedQtyList.includes(val)) {
-                      setField("allowed_quantities", [...allowedQtyList, val].sort((a, b) => a - b));
-                    }
-                    setCustomQtyInput("");
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white shrink-0"
+                  disabled={loadingLots || busy}
+                  onClick={handleRefreshLots}
+                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-[11px] text-cyan-300 hover:border-cyan-400/50 disabled:opacity-45"
                 >
-                  + Добавить
+                  {loadingLots ? "Загрузка..." : "🔄 Загрузить лоты"}
                 </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-[11px] text-zinc-400">Мин. Stars (Fragment мин. 50)</label>
-                <NumberInput
-                  value={cfg.min_stars ?? 50}
-                  min={50}
-                  fallback={50}
-                  onChange={(v) => setField("min_stars", v)}
-                  className={`${inputCls} mt-1`}
-                />
-              </div>
-              <div>
-                <label className="text-[11px] text-zinc-400">Попыток проверки TON Center</label>
-                <NumberInput
-                  value={cfg.confirmation_attempts ?? 25}
-                  min={1}
-                  fallback={25}
-                  onChange={(v) => setField("confirmation_attempts", v)}
-                  className={`${inputCls} mt-1`}
-                />
-              </div>
+            <input
+              value={lotSearch}
+              onChange={(e) => setLotSearch(e.target.value)}
+              placeholder="🔍 Поиск по вашим лотам FunPay..."
+              className={inputCls}
+            />
+
+            <div className="max-h-44 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+              {availableLots.length === 0 ? (
+                <div className="text-[11px] text-zinc-500 py-3 text-center">
+                  Нажмите «🔄 Загрузить лоты» справа сверху, чтобы привязать конкретные лоты Stars (не забудьте «💾 Сохранить»).
+                </div>
+              ) : (
+                availableLots
+                  .filter((l) => !lotSearch.trim() || `${l.title} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
+                  .map((l) => {
+                    const checked = boundLots.some((x) => String(x.id) === String(l.id));
+                    return (
+                      <button
+                        key={l.id}
+                        type="button"
+                        onClick={() => toggleBoundLot(l)}
+                        className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition ${
+                          checked
+                            ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                            : "border-transparent bg-transparent text-zinc-300 hover:bg-[#18181B]"
+                        }`}
+                      >
+                        <span className="truncate flex-1">{l.title}</span>
+                        {l.detected_stars && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-300 shrink-0">
+                            {l.detected_stars} ⭐
+                          </span>
+                        )}
+                        {checked && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">
+                            ✓ Выбран
+                          </span>
+                        )}
+                        <span className="text-zinc-500 shrink-0">#{l.id}</span>
+                      </button>
+                    );
+                  })
+              )}
             </div>
+
+            {boundLots.length > 0 && (
+              <div className="rounded-xl bg-[#0C0C0E] border border-[#22C55E]/25 p-2.5 space-y-2">
+                <div className="text-[11px] text-[#22C55E] font-medium">
+                  ✓ Привязанные лоты ({boundLots.length}) — номинал берётся из #Stars:N, названия или поля справа:
+                </div>
+                <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                  {boundLots.map((b) => (
+                    <div
+                      key={b.id}
+                      className="flex items-center gap-2 bg-[#09090B] border border-[#1F1F24] rounded-lg px-2.5 py-1.5 text-[11px]"
+                    >
+                      <span className="text-zinc-500 shrink-0">#{b.id}</span>
+                      <span className="text-zinc-200 truncate flex-1" title={b.title}>
+                        {b.title || `Лот #${b.id}`}
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={b.stars ?? ""}
+                        onChange={(e) => setBoundLotStars(b.id, e.target.value)}
+                        placeholder="авто ⭐"
+                        title="Оставьте пустым для автоопределения из #Stars:N или названия"
+                        className="w-20 bg-[#111114] border border-[#27272A] rounded-lg px-2 py-1 text-[11px] text-amber-300 text-center outline-none focus:border-[#22C55E]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleBoundLot(b)}
+                        className="text-zinc-500 hover:text-rose-400 px-1"
+                        title="Отвязать лот"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-3 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5">
               <div>
                 <div className="text-xs font-medium text-white">Запрашивать @username в чате</div>
-                <div className="text-[10px] text-zinc-500">Если клиент не указал юзернейм при оплате заказа</div>
+                <div className="text-[10px] text-zinc-500">Без спама и дублей, с проверкой ника через Fragment</div>
               </div>
               <Switch checked={cfg.ask_username_in_chat !== false} onChange={(v) => setField("ask_username_in_chat", v)} />
             </div>
@@ -977,9 +1076,131 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
             <div className="flex items-center justify-between gap-3 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5">
               <div>
                 <div className="text-xs font-medium text-white">Уведомления в Telegram</div>
-                <div className="text-[10px] text-zinc-500">Успешные выдачи, unknown и ошибки</div>
+                <div className="text-[10px] text-zinc-500">Только по реальным заказам Stars (без спама на чужих лотах)</div>
               </div>
               <Switch checked={cfg.notify_tg !== false} onChange={(v) => setField("notify_tg", v)} />
+            </div>
+
+            {/* Collapsible additional / legacy keyword & limit settings */}
+            <div className="rounded-xl border border-[#1F1F24] bg-[#0C0C0E] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowAdvancedFilter((v) => !v)}
+                className="w-full px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#141419] transition"
+              >
+                <div>
+                  <div className="text-xs font-medium text-zinc-200">⚙️ Дополнительные настройки (ключевые слова, лимиты, TON)</div>
+                  <div className="text-[10px] text-zinc-500">
+                    {boundLots.length > 0
+                      ? "Лимиты min/max Stars, список allowed_quantities и попытки TON Center"
+                      : "Ключевые слова фильтрации, лимиты Stars и попытки TON Center"}
+                  </div>
+                </div>
+                <span className="text-xs text-zinc-400">{showAdvancedFilter ? "▲" : "▼"}</span>
+              </button>
+
+              {showAdvancedFilter && (
+                <div className="px-3.5 pb-3.5 pt-2 border-t border-[#1F1F24] space-y-3">
+                  <div className="flex items-center justify-between gap-3 rounded-xl bg-[#09090B] border border-[#1F1F24] px-3 py-2">
+                    <div>
+                      <div className="text-xs font-medium text-white">Фильтр по ключевым словам (если лоты не привязаны)</div>
+                      <div className="text-[10px] text-zinc-500">Игнорировать заказы без ключевых слов Stars</div>
+                    </div>
+                    <Switch checked={cfg.only_stars_lots !== false} onChange={(v) => setField("only_stars_lots", v)} />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] text-zinc-400">Ключевые слова в названии лота (через запятую)</label>
+                    <input
+                      value={cfg.stars_keywords || ""}
+                      onChange={(e) => setField("stars_keywords", e.target.value)}
+                      className={`${inputCls} mt-1`}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[11px] text-zinc-400">Мин. Stars (Fragment мин. 50)</label>
+                      <NumberInput
+                        value={cfg.min_stars ?? 50}
+                        min={50}
+                        fallback={50}
+                        onChange={(v) => setField("min_stars", v)}
+                        className={`${inputCls} mt-1`}
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-zinc-400">Попыток проверки TON Center</label>
+                      <NumberInput
+                        value={cfg.confirmation_attempts ?? 25}
+                        min={1}
+                        fallback={25}
+                        onChange={(v) => setField("confirmation_attempts", v)}
+                        className={`${inputCls} mt-1`}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-xl bg-[#09090B] border border-[#1F1F24] px-3 py-2">
+                    <div>
+                      <div className="text-xs font-medium text-white">Строгий белый список номиналов (`allowed_quantities`)</div>
+                      <div className="text-[10px] text-zinc-500">Если выкл — принимаются любые номиналы от Мин. Stars</div>
+                    </div>
+                    <Switch
+                      checked={Boolean(cfg.enforce_allowed_quantities)}
+                      onChange={(v) => setField("enforce_allowed_quantities", v)}
+                    />
+                  </div>
+
+                  {Boolean(cfg.enforce_allowed_quantities) && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] text-zinc-400">Разрешённые размеры лота за 1 шт.:</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Array.from(new Set([...ALL_QTY_PRESETS, ...allowedQtyList]))
+                          .sort((a, b) => a - b)
+                          .map((q) => {
+                            const active = allowedQtyList.includes(q);
+                            return (
+                              <button
+                                key={q}
+                                type="button"
+                                onClick={() => toggleQty(q)}
+                                className={`px-2.5 py-1 rounded-lg text-xs border transition ${
+                                  active
+                                    ? "bg-[#22C55E]/15 border-[#22C55E]/40 text-[#22C55E] font-semibold"
+                                    : "bg-[#09090B] border-[#23232A] text-zinc-500 hover:text-zinc-300"
+                                }`}
+                              >
+                                {q}
+                              </button>
+                            );
+                          })}
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          value={customQtyInput}
+                          onChange={(e) => setCustomQtyInput(e.target.value)}
+                          placeholder="Добавить номинал (напр.: 750)"
+                          className={inputCls}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const val = parseInt(customQtyInput.trim(), 10);
+                            if (val > 0 && !allowedQtyList.includes(val)) {
+                              setField("allowed_quantities", [...allowedQtyList, val].sort((a, b) => a - b));
+                            }
+                            setCustomQtyInput("");
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-white shrink-0"
+                        >
+                          + Добавить
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1071,16 +1292,16 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
                 </div>
               </div>
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
-                <div className="text-[#22C55E] font-semibold">Шаг 3 · Фильтр лотов</div>
+                <div className="text-[#22C55E] font-semibold">Шаг 3 · Привязка лотов или #Stars</div>
                 <div className="text-zinc-400">
-                  В «Настройках» отметьте разрешённые номиналы (<code className="text-amber-300">50, 100, 500...</code>) и ключевые слова лотов, чтобы не задевать посторонние товары.
+                  В «Настройках» загрузите и выберите ваши лоты Stars (как в RentSteam) — остальные товары будут полностью игнорироваться. При необходимости укажите <code className="text-amber-300">#Stars:100</code> в описании лота.
                 </div>
               </div>
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
                 <div className="text-[#22C55E] font-semibold">Шаг 4 · Проверка и запуск</div>
                 <div className="text-zinc-400">
-                  Нажмите <span className="text-zinc-200">🔍 Проверить Fragment и TON</span> и включите тумблер{" "}
-                  <span className="text-zinc-200">Автовыдача</span> в шапке.
+                  Нажмите <span className="text-zinc-200">🔍 Проверить Fragment и TON</span> и запустите плагин кнопкой{" "}
+                  <span className="text-zinc-200">▶ Запустить</span> в шапке.
                 </div>
               </div>
             </div>
@@ -1088,15 +1309,15 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
 
           <div className="rounded-2xl border border-[#22C55E]/30 bg-[#111114] p-5 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-white">🌟 Как распознаются заказы FunPay и выдаются Stars</h3>
+              <h3 className="text-sm font-semibold text-white">🌟 Привязка лотов, тег #Stars и расчёт заказа</h3>
               <span className="px-2 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-[10px]">
-                Единицы × количество (шт.)
+                Как RentSteam · Без спама
               </span>
             </div>
             <p className="text-zinc-400">
-              Плагин извлекает <code className="text-cyan-300">@username</code> и номинал Stars из описания/параметров заказа и умножает на количество{" "}
-              (<code className="text-white">шт.</code>). Например: лот <b className="text-zinc-200">«100 звёзд Telegram, @durov» × 2 шт.</b> автоматически отправит{" "}
-              <b className="text-amber-300">200 Stars</b> на <code className="text-cyan-300">@durov</code>.
+              Если в настройках выбраны конкретные лоты FunPay, AutoStars обрабатывает <b className="text-zinc-200">только их</b> и молча пропускает все остальные заказы без ошибок и сообщений.
+              Номинал берётся по приоритету: <code className="text-amber-300">#Stars:&lt;N&gt;</code> в описании → число в настройке лота → число из названия заказа, и умножается на{" "}
+              <code className="text-white">шт.</code> Например: лот с тегом <code className="text-amber-300">#Stars:100</code> × <b className="text-zinc-200">3 шт.</b> = <b className="text-amber-300">300 Stars</b>.
             </p>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
@@ -1106,9 +1327,9 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
                 </div>
               </div>
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
-                <div className="text-white font-semibold">Если покупатель забыл @username</div>
+                <div className="text-white font-semibold">Умный запрос @username (без флуда)</div>
                 <div className="text-zinc-400">
-                  Когда включена опция «Запрашивать @username в чате», заказ переходит в статус <code className="text-cyan-300">Ждёт @ник</code>, бот сам спрашивает юзернейм в переписке и завершает выдачу после ответа покупателя.
+                  Если клиент не указал ник при оплате, заказ ждёт ответ в чате (<code className="text-cyan-300">Ждёт @ник</code>). Бот игнорирует системные уведомления FunPay, повторные дубли сообщений и ставит кулдаун 60 сек. на подсказки об ошибке ника.
                 </div>
               </div>
             </div>
@@ -1116,16 +1337,16 @@ export default function AutoStarsView({ onBack, onPluginToggled } = {}) {
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
-              <h3 className="text-sm font-semibold text-white">🛡️ Консервативная защита от двойной оплаты</h3>
+              <h3 className="text-sm font-semibold text-white">🛡️ Защита от дублей и двойной оплаты</h3>
               <ul className="space-y-1.5 text-zinc-400">
                 <li>
-                  • <b className="text-zinc-200">Статус `unknown`:</b> если результат отправки TON или trace индексатора не подтверждён однозначно, заказ помечается <code className="text-amber-300">unknown</code> и <b>никогда</b> не оплачивается повторно.
+                  • <b className="text-zinc-200">Память заказов (`processed_orders`):</b> ID заказа запоминается на сервере — даже после очистки истории или рестарта заказ не выполнится второй раз.
                 </li>
                 <li>
-                  • <b className="text-zinc-200">Фоновая допроверка:</b> каждые 30 секунд воркер сам перепроверяет `unknown`-заказы с известным `tx_hash` в TON Center и завершает их без второго списания TON.
+                  • <b className="text-zinc-200">Статус `unknown`:</b> если результат отправки TON или trace индексатора не подтверждён однозначно, заказ помечается <code className="text-amber-300">unknown</code> и <b>никогда</b> не оплачивается повторно (фоновая проверка каждые 30 сек.).
                 </li>
                 <li>
-                  • <b className="text-zinc-200">Опциональный автовозврат:</b> срабатывает только при однозначной ошибке <code className="text-rose-300">failed</code> (до отправки средств), но не при `unknown`.
+                  • <b className="text-zinc-200">Автоотмена при возврате:</b> если заказ был возвращён на FunPay до ввода @ника, ожидание сразу снимается.
                 </li>
               </ul>
             </div>
