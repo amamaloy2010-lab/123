@@ -775,7 +775,10 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
           <button
             type="button"
             disabled={busy}
-            onClick={() => save(cfg)}
+            onClick={() => {
+              const { enabled: _omit, ...rest } = cfg;
+              save(rest);
+            }}
             className="px-3.5 py-1.5 rounded-xl bg-[#111114] border border-[#23232A] text-xs text-zinc-200 hover:border-[#22C55E]/40 disabled:opacity-50"
           >
             {busy ? "Сохранение..." : "💾 Сохранить"}

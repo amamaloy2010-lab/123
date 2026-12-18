@@ -14,8 +14,6 @@ import {
   forceAutoRobuxOrder,
   greetAutoRobuxOrder,
   resumeAutoRobuxOrders,
-  startPlugin,
-  stopPlugin,
   syncAutoRobuxOrder,
   updateAutoRobuxConfig,
   upsertAutoRobuxMerchant,
@@ -146,20 +144,21 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
     return () => clearInterval(id);
   }, []);
 
-  const isRunning = Boolean(state?.config?.enabled || plugin?.running || plugin?.enabled);
+  const isRunning =
+    typeof state?.config?.enabled === "boolean"
+      ? state.config.enabled
+      : Boolean(plugin?.running || plugin?.enabled || plugin?.status === "running");
 
   const toggleRun = async () => {
     setBusy(true);
     try {
-      if (isRunning) {
-        await stopPlugin(plugin.name);
-        await updateAutoRobuxConfig({ enabled: false });
-      } else {
-        await startPlugin(plugin.name);
-        await updateAutoRobuxConfig({ enabled: true });
-      }
-      await load(true);
-      onPluginToggled?.(!isRunning);
+      const nextEnabled = !isRunning;
+      const next = await updateAutoRobuxConfig({ enabled: nextEnabled });
+      setState(next);
+      setCfgDraft(next.config);
+      onPluginToggled?.(Boolean(next?.config?.enabled ?? nextEnabled));
+      setNotice(nextEnabled ? "AutoRobux API запущен" : "AutoRobux API остановлен");
+      setTimeout(() => setNotice(""), 2500);
     } finally {
       setBusy(false);
     }

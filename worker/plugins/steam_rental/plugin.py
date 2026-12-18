@@ -492,9 +492,14 @@ class SteamRentalPlugin(BasePlugin):
         self.config["enabled"] = False
         self.config["user_stopped"] = True
         self._save_json(CONFIG_PATH, self.config)
-        if self._watcher_task and not self._watcher_task.done():
-            self._watcher_task.cancel()
+        task = self._watcher_task
         self._watcher_task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         self._add_log("Плагин RentSteam остановлен")
         await self.log("RentSteam остановлен")
 

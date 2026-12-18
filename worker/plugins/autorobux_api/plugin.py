@@ -221,6 +221,7 @@ class AutoRobuxAPIPlugin(BasePlugin):
             "merchants_status": {},
         }
         self._poll_task: asyncio.Task[None] | None = None
+        self._watch_task: asyncio.Task[None] | None = None
         self._account_auth: dict[str, str] = {}
         self._greet_attempt: dict[str, float] = {}
         self._greet_count: dict[str, int] = {}
@@ -343,14 +344,22 @@ class AutoRobuxAPIPlugin(BasePlugin):
             return f"Добавить +{float(self.config.get('calc_percent') or 0):g}%"
         return "Без учёта комиссии (100 → 100 R$, придёт 70)"
 
+    async def _cancel_task(self, attr_name: str) -> None:
+        task = getattr(self, attr_name, None)
+        setattr(self, attr_name, None)
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
     async def on_start(self) -> None:
         self.config["enabled"] = True
         self.config["user_stopped"] = False  # снимаем защиту при явном запуске
         self._save_json(CONFIG_PATH, self.config)
         self._add_log("Плагин запущен")
-        wt = getattr(self, "_watch_task", None)
-        if wt and not wt.done():
-            wt.cancel()
+        await self._cancel_task("_watch_task")
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._poll_loop())
         if self._resume_task is None or self._resume_task.done():
@@ -362,10 +371,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
         self.config["user_stopped"] = True  # защита от авто-возобновления
         self._save_json(CONFIG_PATH, self.config)
         self._add_log("Плагин остановлен")
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
-        if self._resume_task and not self._resume_task.done():
-            self._resume_task.cancel()
+        await self._cancel_task("_poll_task")
+        await self._cancel_task("_resume_task")
+        await self._cancel_task("_watch_task")
         await self.log("AutoRobux API остановлен")
 
     def _ensure_processing_watcher(self) -> None:
@@ -603,7 +611,9 @@ class AutoRobuxAPIPlugin(BasePlugin):
         }
         min_bal = float(self.config.get("min_balance_usd") or 4.0)
         if (
-            bal_val is not None
+            self.config.get("enabled")
+            and not self.config.get("user_stopped")
+            and bal_val is not None
             and self.config.get("auto_disable_lots", True)
             and float(bal_val) < min_bal
             and (now - getattr(self, "_last_low_bal_check", 0.0)) > 300.0
@@ -613,6 +623,8 @@ class AutoRobuxAPIPlugin(BasePlugin):
         return self._market_cache
 
     async def _disable_gamepass_lots(self, bal_val: float, min_bal: float) -> None:
+        if not self.config.get("enabled") or self.config.get("user_stopped"):
+            return
         gk = self._account_auth.get("golden_key")
         ua = self._account_auth.get("user_agent") or ""
         if not gk:

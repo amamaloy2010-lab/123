@@ -59,6 +59,97 @@ class FunPayProfileResponse(BaseModel):
     today_revenue: float = 0.0
     today_orders: int = 0
     active_orders_count: int = 0
+    available_balance: float | None = None
+    frozen_balance: float | None = None
+    withdraw_balance: dict | None = None
+
+
+def _extract_withdraw_balance(
+    account,
+    b_html: str,
+    lots: list[dict],
+    total_rub_fallback: float,
+) -> dict | None:
+    """Extracts total/available/frozen balance in RUB/USD/EUR from FunPay."""
+    from bs4 import BeautifulSoup  # noqa: PLC0415
+    from app.core.hold_tracker import save_withdraw_balance  # noqa: PLC0415
+
+    total_rub = float(total_rub_fallback or 0.0)
+    available_rub: float | None = None
+    total_usd = 0.0
+    available_usd: float | None = None
+    total_eur = 0.0
+    available_eur: float | None = None
+
+    def _f(val) -> float | None:
+        if val is None or str(val).strip() == "":
+            return None
+        try:
+            return float(str(val).replace(" ", "").replace("\xa0", "").replace(",", "."))
+        except Exception:
+            return None
+
+    try:
+        soup = BeautifulSoup(b_html or "", "html.parser")
+        sel = soup.find("select", {"name": "method"})
+        if sel and sel.get("data-balance-rub") is not None:
+            tr = _f(sel.get("data-balance-total-rub"))
+            ar = _f(sel.get("data-balance-rub"))
+            if tr is not None:
+                total_rub = tr
+            if ar is not None:
+                available_rub = ar
+            tu = _f(sel.get("data-balance-total-usd"))
+            au = _f(sel.get("data-balance-usd"))
+            te = _f(sel.get("data-balance-total-eur"))
+            ae = _f(sel.get("data-balance-eur"))
+            if tu is not None:
+                total_usd = tu
+            if au is not None:
+                available_usd = au
+            if te is not None:
+                total_eur = te
+            if ae is not None:
+                available_eur = ae
+    except Exception:
+        pass
+
+    if available_rub is None:
+        candidate_lot_ids: list[int] = []
+        for item in lots or []:
+            lid = str(item.get("id") or "").strip()
+            if lid.isdigit():
+                candidate_lot_ids.append(int(lid))
+                break
+        candidate_lot_ids.append(18853876)
+        for lot_id in candidate_lot_ids:
+            try:
+                bal = account.get_balance(lot_id=lot_id)
+                total_rub = float(getattr(bal, "total_rub", total_rub) or 0.0)
+                available_rub = float(getattr(bal, "available_rub", 0.0) or 0.0)
+                total_usd = float(getattr(bal, "total_usd", 0.0) or 0.0)
+                available_usd = float(getattr(bal, "available_usd", 0.0) or 0.0)
+                total_eur = float(getattr(bal, "total_eur", 0.0) or 0.0)
+                available_eur = float(getattr(bal, "available_eur", 0.0) or 0.0)
+                break
+            except Exception:
+                continue
+
+    if available_rub is None and total_rub <= 0:
+        return None
+
+    frozen_rub = max(0.0, round(total_rub - available_rub, 2)) if available_rub is not None else None
+    wb = save_withdraw_balance({
+        "total_rub": total_rub,
+        "available_rub": available_rub,
+        "frozen_rub": frozen_rub,
+        "total_usd": total_usd,
+        "available_usd": available_usd,
+        "total_eur": total_eur,
+        "available_eur": available_eur,
+    })
+    set_cache("withdraw_balance", wb)
+    return wb
 
 
 def _parse_rating_and_reviews(html: str) -> tuple[str, int]:
@@ -351,6 +442,7 @@ def fetch_funpay_profile_sync(
         _, sells = account.get_sells()
         return sells or []
 
+    b_html = ""
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_user = pool.submit(_get_user)
         f_bal = pool.submit(_get_balance_html)
@@ -409,10 +501,17 @@ def fetch_funpay_profile_sync(
             today_orders += 1
             today_revenue += float(getattr(s, "price", 0.0) or 0.0)
 
+    withdraw_balance = _extract_withdraw_balance(account, b_html, lots, balance_rub)
+    if withdraw_balance and float(withdraw_balance.get("total_rub") or 0.0) > 0 and balance_rub <= 0:
+        balance_rub = float(withdraw_balance["total_rub"])
+
     return {
         "username": str(getattr(account, "username", "") or ""),
         "id": getattr(account, "id", None),
         "balance": round(balance_rub, 2),
+        "available_balance": withdraw_balance.get("available_rub") if withdraw_balance else None,
+        "frozen_balance": withdraw_balance.get("frozen_rub") if withdraw_balance else None,
+        "withdraw_balance": withdraw_balance,
         "total_lots_count": total_lots_count,
         "active_lots_count": active_lots_count,
         "global_hidden": global_hidden,
@@ -491,6 +590,9 @@ async def connect_funpay_account(
         today_revenue=profile["today_revenue"],
         today_orders=profile["today_orders"],
         active_orders_count=profile["active_orders_count"],
+        available_balance=profile.get("available_balance"),
+        frozen_balance=profile.get("frozen_balance"),
+        withdraw_balance=profile.get("withdraw_balance"),
     )
     set_cache("profile", resp.model_dump())
     set_cache(
@@ -557,6 +659,9 @@ async def get_funpay_profile(
     today_revenue = cached_prof.get("today_revenue", 0.0)
     today_orders = cached_prof.get("today_orders", 0)
     active_orders_count = cached_prof.get("active_orders_count", 0)
+    from app.core.hold_tracker import get_withdraw_balance  # noqa: PLC0415
+
+    withdraw_balance = cached_prof.get("withdraw_balance") or get_cache("withdraw_balance") or get_withdraw_balance()
     if acc.is_active:
         try:
             profile = await asyncio.to_thread(
@@ -576,6 +681,7 @@ async def get_funpay_profile(
             today_revenue = profile["today_revenue"]
             today_orders = profile["today_orders"]
             active_orders_count = profile["active_orders_count"]
+            withdraw_balance = profile.get("withdraw_balance") or withdraw_balance
             set_cache("funpay_profile", {
                 "total_lots_count": total_lots_count,
                 "global_hidden": global_hidden,
@@ -585,6 +691,7 @@ async def get_funpay_profile(
                 "today_revenue": today_revenue,
                 "today_orders": today_orders,
                 "active_orders_count": active_orders_count,
+                "withdraw_balance": withdraw_balance,
             })
             await db.commit()
         except FunPayUnavailable as exc:
@@ -609,6 +716,9 @@ async def get_funpay_profile(
         today_revenue=today_revenue,
         today_orders=today_orders,
         active_orders_count=active_orders_count,
+        available_balance=withdraw_balance.get("available_rub") if withdraw_balance else None,
+        frozen_balance=withdraw_balance.get("frozen_rub") if withdraw_balance else None,
+        withdraw_balance=withdraw_balance,
     )
     set_cache("profile", resp.model_dump())
     return resp

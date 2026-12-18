@@ -158,7 +158,12 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
   const saveConfig = async (patch = null, okMsg = "Настройки AutoTicket сохранены") => {
     setBusy(true);
     try {
-      const next = await updateAutoTicketConfig(patch || cfg);
+      let payload = patch;
+      if (!payload) {
+        const { enabled: _omit, ...rest } = cfg;
+        payload = rest;
+      }
+      const next = await updateAutoTicketConfig(payload);
       applyState(next, okMsg, "success");
     } catch (e) {
       setBanner(formatWorkerError(e, "Не удалось сохранить настройки"), "error");

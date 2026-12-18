@@ -358,7 +358,21 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
   const platforms = viewData?.platforms || data?.platforms || [];
   const totalPlatformRevenue = platforms.reduce((s, p) => s + Number(p.revenue || 0), 0);
   const connectedAccounts = platforms.reduce((s, p) => s + Number(p.accounts || 0), 0);
-  const balanceTotal = viewData?.balance?.total ?? data?.balance?.total ?? profile?.balance ?? 0;
+  const balanceObj = viewData?.balance || data?.balance || {};
+  const balanceTotal = balanceObj?.total ?? profile?.balance ?? 0;
+  const balanceAvailable = balanceObj?.available ?? profile?.available_balance ?? null;
+  const balanceFrozen = balanceObj?.frozen ?? profile?.frozen_balance ?? null;
+  const balanceByCur = balanceObj?.by_currency || profile?.withdraw_balance || null;
+  const withdrawSchedule = viewData?.withdraw_schedule || data?.withdraw_schedule || null;
+  const periodsSummary = viewData?.periods_summary || data?.periods_summary || null;
+  const fmtBucket = (b) => {
+    if (!b) return "0,00 ₽";
+    const parts = [];
+    if (Number(b.RUB || 0) > 0) parts.push(`+${money(b.RUB, "RUB")}`);
+    if (Number(b.USD || 0) > 0) parts.push(`+${money(b.USD, "USD")}`);
+    if (Number(b.EUR || 0) > 0) parts.push(`+${money(b.EUR, "EUR")}`);
+    return parts.length ? parts.join(", ") : "0,00 ₽";
+  };
   const periodLabel = range.start
     ? `${range.start} — ${range.end || range.start}`
     : PERIODS.find(([id]) => id === period)?.[1];
@@ -614,7 +628,13 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           value={money(balanceTotal)}
           delta={null}
           loading={loading && !data}
-          hint={isAccountMode ? `FunPay • ${profile?.funpay_username || "не привязан"}` : "Сумма по подключённым аккаунтам"}
+          hint={
+            balanceAvailable !== null
+              ? `К выводу: ${money(balanceAvailable)}${Number(balanceFrozen || 0) > 0 ? ` · Холд: ${money(balanceFrozen)}` : ""}`
+              : isAccountMode
+              ? `FunPay • ${profile?.funpay_username || "не привязан"}`
+              : "Сумма по подключённым аккаунтам"
+          }
         />
         <StatCard
           icon="🪙"
@@ -646,6 +666,137 @@ export default function FinancialsPage({ workspaceMode = "target", onOpenAccount
           updatingHint="Появится после полной загрузки"
           hint="По завершённым заказам"
         />
+      </div>
+
+      {/* ---------- Withdraw / Hold + Multi-period Sales & Refunds ---------- */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+        <div className={`${card} p-5 min-w-0`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="text-sm font-semibold text-white flex items-center gap-2">
+              <span className="text-emerald-300">💸</span> Доступно к выводу и холд (48 ч)
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px]">
+              {balanceByCur && Number(balanceByCur.total_usd || 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-lg bg-white/5 border border-white/10 text-zinc-200 tabular-nums">
+                  {money(balanceByCur.available_usd ?? balanceByCur.total_usd, "USD")}
+                </span>
+              )}
+              {balanceByCur && Number(balanceByCur.total_eur || 0) > 0 && (
+                <span className="px-2 py-0.5 rounded-lg bg-white/5 border border-white/10 text-zinc-200 tabular-nums">
+                  {money(balanceByCur.available_eur ?? balanceByCur.total_eur, "EUR")}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 mb-3">
+            <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-3.5 py-2.5">
+              <div className="text-[11px] text-emerald-200/80">Можно вывести сейчас</div>
+              <div className="text-lg font-bold text-white tabular-nums mt-0.5">
+                {balanceAvailable !== null ? money(balanceAvailable) : "—"}
+              </div>
+            </div>
+            <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2.5">
+              <div className="text-[11px] text-amber-200/80">Заморожено (холд FunPay)</div>
+              <div className="text-lg font-bold text-white tabular-nums mt-0.5">
+                {balanceFrozen !== null ? money(balanceFrozen) : "—"}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            {[
+              ["Через 1 час", withdrawSchedule?.in_1h],
+              ["Через 1 день", withdrawSchedule?.in_1d],
+              ["Через 2 дня", withdrawSchedule?.in_2d],
+            ].map(([label, bucket]) => (
+              <div key={label} className="rounded-xl border border-white/[0.07] bg-black/25 px-3 py-2">
+                <div className="text-[10px] text-zinc-400">{label}</div>
+                <div className="text-xs font-semibold text-zinc-100 tabular-nums mt-0.5">
+                  {fmtBucket(bucket)}
+                </div>
+                {Number(bucket?.count || 0) > 0 && (
+                  <div className="text-[10px] text-zinc-500 mt-0.5">{bucket.count} зак.</div>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-2.5 text-[10px] text-zinc-500 leading-relaxed">
+            {balanceAvailable === null
+              ? "Откройте профиль FunPay или нажмите «Обновить», чтобы загрузить баланс вывода."
+              : Number(withdrawSchedule?.tracked_count || 0) > 0
+              ? `В таймере разморозки отслеживается заказов за 48ч: ${withdrawSchedule.tracked_count}.`
+              : Number(balanceFrozen || 0) > 0
+              ? "Новые подтверждённые заказы автоматически попадут в расписание разблокировки (+1ч / +1д / +2д)."
+              : "Все подтверждённые средства сейчас доступны к выводу."}
+          </div>
+        </div>
+
+        <div className={`${card} p-5 min-w-0`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="text-sm font-semibold text-white flex items-center gap-2">
+              <span className="text-rose-300">📊</span> Продажи и возвраты по периодам
+            </div>
+            <div className="text-[11px] text-zinc-400">
+              В работе: <span className="text-white font-semibold tabular-nums">{cur?.processing_orders ?? 0}</span>
+              {cur?.pending_amount ? ` (${money(cur.pending_amount)})` : ""}
+            </div>
+          </div>
+
+          <div className="divide-y divide-white/[0.06] text-xs">
+            {PERIODS.map(([pid, plabel]) => {
+              const row = periodsSummary?.[pid];
+              const isReady = row ? row.ready !== false : false;
+              const isSel = !range.start && period === pid;
+              return (
+                <div
+                  key={pid}
+                  onClick={() => {
+                    setRange({ start: "", end: "" });
+                    setPeriod(pid);
+                  }}
+                  className={`py-2 px-2 -mx-2 rounded-lg flex items-center justify-between gap-3 cursor-pointer hover:bg-white/[0.04] ${
+                    isSel ? "bg-violet-500/[0.08]" : ""
+                  }`}
+                >
+                  <span className={`w-20 shrink-0 font-medium ${isSel ? "text-violet-200" : "text-zinc-300"}`}>
+                    {plabel}
+                  </span>
+                  {!row ? (
+                    <span className="text-zinc-500 text-[11px]">—</span>
+                  ) : !isReady ? (
+                    <span className="text-amber-300 text-[11px]">⏳ Обновляется…</span>
+                  ) : (
+                    <>
+                      <div className="flex-1 min-w-0 text-right tabular-nums">
+                        <span className="text-emerald-300 font-semibold">{row.sales_count} прод.</span>
+                        <span className="text-zinc-400 ml-1.5">{money(row.sales_amount)}</span>
+                      </div>
+                      <div className="w-36 shrink-0 text-right tabular-nums">
+                        {row.refunds_count > 0 ? (
+                          <span className="text-rose-300">
+                            {row.refunds_count} возвр. ({row.refund_rate}%)
+                          </span>
+                        ) : (
+                          <span className="text-zinc-500">0 возвр.</span>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {cur && (
+            <div className="mt-2.5 flex items-center justify-between text-[10px] text-zinc-500">
+              <span>
+                Возвраты ({periodLabel}): {cur.refunds_count ?? 0} шт. на {money(cur.refunds_amount)}
+              </span>
+              <span>Отмен: {cur.cancelled_count ?? 0}</span>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* ---------- Chart + Donut ---------- */}

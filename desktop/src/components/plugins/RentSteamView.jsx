@@ -470,6 +470,10 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
     setNotice("");
     try {
       const payload = { ...(patch || cfg) };
+      const isToggleOnly = Boolean(patch && Object.keys(patch).length === 1 && "enabled" in patch);
+      if (!isToggleOnly) {
+        delete payload.enabled;
+      }
       if (payload.review_bonus_minutes === "" || payload.review_bonus_minutes === undefined) {
         payload.review_bonus_minutes = 60;
       }

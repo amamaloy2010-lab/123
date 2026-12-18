@@ -132,6 +132,7 @@ def _metrics(rows: list) -> dict:
         if st in ("completed", "processing"):
             active += 1
     revenue = round(by_cur.get("RUB", 0.0), 2)
+    denom = completed + refunds_count
     return {
         "revenue": revenue,
         "revenue_by_currency": {k: round(v, 2) for k, v in by_cur.items()},
@@ -140,12 +141,44 @@ def _metrics(rows: list) -> dict:
         "processing_orders": processing,
         "refunds_count": refunds_count,
         "cancelled_count": cancelled_count,
+        "refund_rate": round(refunds_count / denom * 100.0, 1) if denom else 0.0,
         "total_all_statuses": len(rows),
         "average_check": round(revenue / completed, 2) if completed else 0.0,
         "pending_amount": round(pending, 2),
         "refunds_amount": round(refunds, 2),
         "gross_turnover": round(revenue + pending, 2),
     }
+
+
+def build_periods_summary(
+    all_rows: list,
+    now: datetime,
+    periods_ready: dict[str, bool] | None = None,
+) -> dict[str, dict]:
+    """Сводка продаж и возвратов сразу по всем 4 периодам (день, неделя, месяц, всё время)."""
+    msk_tz = timezone(timedelta(hours=3))
+    today_start_utc = now.astimezone(msk_tz).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    cutoffs: dict[str, datetime | None] = {
+        "day": today_start_utc,
+        "week": now - timedelta(days=7),
+        "month": now - timedelta(days=30),
+        "all": None,
+    }
+    out: dict[str, dict] = {}
+    for pkey, start_dt in cutoffs.items():
+        subset = [r for r in all_rows if start_dt is None or _aware(r.updated_at) >= start_dt]
+        m = _metrics(subset)
+        out[pkey] = {
+            "ready": bool((periods_ready or {}).get(pkey, True)),
+            "sales_count": m["completed_orders"],
+            "sales_amount": m["revenue"],
+            "processing_count": m["processing_orders"],
+            "pending_amount": m["pending_amount"],
+            "refunds_count": m["refunds_count"],
+            "refunds_amount": m["refunds_amount"],
+            "refund_rate": m["refund_rate"],
+        }
+    return out
 
 
 _SYNC_STATE: dict = {
@@ -620,14 +653,33 @@ async def get_finance_overview(
         "full_sync_done": effective_full_done,
     }
 
+    from app.cache import get_cache  # noqa: PLC0415
+    from app.core.hold_tracker import get_hold_schedule, get_withdraw_balance  # noqa: PLC0415
+
+    wb = get_cache("withdraw_balance") or get_withdraw_balance()
+    avail_rub = wb.get("available_rub") if isinstance(wb, dict) else None
+    frozen_rub = wb.get("frozen_rub") if isinstance(wb, dict) else None
+    if frozen_rub is None and avail_rub is not None:
+        frozen_rub = max(0.0, round(fp_balance - float(avail_rub), 2))
+    elif fp_balance > 0 and avail_rub is not None and fp_balance > float(avail_rub):
+        frozen_rub = max(0.0, round(fp_balance - float(avail_rub), 2))
+
     return {
         "period": period,
         "is_complete": period_is_complete,
         "incomplete_reason": incomplete_reason,
         "periods_ready": periods_ready,
+        "periods_summary": build_periods_summary(all_rows, now, periods_ready),
         "chart_granularity": "month" if use_monthly else "day",
         "range": {"start": range_start.isoformat() if range_start else None, "end": range_end.isoformat()},
-        "balance": {"total": fp_balance, "currency": "RUB"},
+        "balance": {
+            "total": fp_balance,
+            "available": avail_rub,
+            "frozen": frozen_rub,
+            "by_currency": wb,
+            "currency": "RUB",
+        },
+        "withdraw_schedule": get_hold_schedule(),
         "current": cur,
         "previous": prev,
         "deltas": {

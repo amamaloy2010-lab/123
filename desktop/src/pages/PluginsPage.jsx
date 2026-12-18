@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { startPlugin, stopPlugin } from "../api/workerApi";
 import AutoRobuxView from "../components/plugins/AutoRobuxView";
+import AutoRefundView from "../components/plugins/AutoRefundView";
 import AutoResponderView from "../components/plugins/AutoResponderView";
 import AutoTicketView from "../components/plugins/AutoTicketView";
 import RentSteamView from "../components/plugins/RentSteamView";
@@ -42,6 +43,21 @@ const PLUGIN_META = {
     features: [
       { title: "🎮 Диалог в чате", desc: "Запрос ника, плейса и подтверждения + поддержка ссылок на GamePass." },
       { title: "📊 Мульти-мерчанты", desc: "Перебор ключей RBXCRATE от самого дешёвого курса до порога." },
+    ],
+  },
+  AutoRefund: {
+    cat: "chat",
+    icon: "💸",
+    badge: "Отзывы • ЧС • Возвраты",
+    shortDesc: "Авто-возврат средств за отзывы (1★–5★) и покупателям из ЧС",
+    subtitle: "Автоматические возвраты по оценкам в отзывах и чёрному списку",
+    description:
+      "Возвращает деньги при негативных отзывах (отдельные правила, ценовой диапазон, сообщение и добавление в ЧС для каждой оценки 1★–5★) и при новых заказах от покупателей из ЧС с защитой от возврата после автовыдачи.",
+    features: [
+      { title: "⭐ Правила по звёздам (1★–5★)", desc: "Отдельный возврат, текст сообщения, диапазон цен и автодобавление в ЧС для каждой оценки." },
+      { title: "🚫 Чёрный список плагина", desc: "Моментальный возврат и уведомление в чат при новом заказе от покупателя из ЧС." },
+      { title: "🛡️ Защита автовыдачи и дублей", desc: "Не возвращает деньги за заказы с автовыдачей, свои покупки и повторные события." },
+      { title: "🏷️ Исключения по лотам", desc: "Список ключевых слов в названии товара, для которых авто-возврат отключён." },
     ],
   },
   AutoTicket: {
@@ -108,10 +124,37 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
   const [category, setCategory] = useState("all");
   const [query, setQuery] = useState("");
   const [selectedName, setSelectedName] = useState("");
-  const [openedPlugin, setOpenedPlugin] = useState(null);
+  const [openedPluginName, setOpenedPluginName] = useState("");
   const [targetConfigPlugin, setTargetConfigPlugin] = useState(null);
   const [targetSubTab, setTargetSubTab] = useState("overview");
   const [pickedAccount, setPickedAccount] = useState(false);
+
+  const openedPlugin = useMemo(
+    () =>
+      openedPluginName
+        ? plugins.find((item) => item.name === openedPluginName) || { name: openedPluginName }
+        : null,
+    [plugins, openedPluginName]
+  );
+
+  const updatePluginStatusLocal = (name, nextRunning) => {
+    setPlugins((prev) => {
+      const next = prev.map((item) =>
+        item.name === name
+          ? {
+              ...item,
+              running: nextRunning,
+              enabled: nextRunning,
+              status: nextRunning ? "running" : "stopped",
+            }
+          : item
+      );
+      try {
+        localStorage.setItem("cache_fp_plugins", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
 
   const toggle = async (p) => {
     if (busyName === p.name) return;
@@ -120,17 +163,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     try {
       const res = running ? await stopPlugin(p.name) : await startPlugin(p.name);
       const isNowRunning = res?.status ? res.status === "running" : !running;
-      setPlugins((prev) => {
-        const next = prev.map((item) =>
-          item.name === p.name
-            ? { ...item, running: isNowRunning, enabled: isNowRunning, status: isNowRunning ? "running" : "stopped" }
-            : item
-        );
-        try {
-          localStorage.setItem("cache_fp_plugins", JSON.stringify(next));
-        } catch {}
-        return next;
-      });
+      updatePluginStatusLocal(p.name, isNowRunning);
     } finally {
       setBusyName("");
     }
@@ -163,18 +196,12 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         plugin={p}
         onBack={() => {
           setTargetConfigPlugin(null);
-          setOpenedPlugin(null);
+          setOpenedPluginName("");
         }}
         onToggleStart={async () => {
           try {
             await startPlugin("AutoResponder");
-            setPlugins((prev) =>
-              prev.map((item) =>
-                item.name === "AutoResponder"
-                  ? { ...item, running: true, enabled: true, status: "running" }
-                  : item
-              )
-            );
+            updatePluginStatusLocal("AutoResponder", true);
           } catch {
             /* ignore */
           }
@@ -182,13 +209,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         onToggleStop={async () => {
           try {
             await stopPlugin("AutoResponder");
-            setPlugins((prev) =>
-              prev.map((item) =>
-                item.name === "AutoResponder"
-                  ? { ...item, running: false, enabled: false, status: "stopped" }
-                  : item
-              )
-            );
+            updatePluginStatusLocal("AutoResponder", false);
           } catch {
             /* ignore */
           }
@@ -198,31 +219,13 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
   }
 
   if (workspaceMode === "target" && targetConfigPlugin) {
-    const openAccountPlugin = async () => {
+    const openAccountPlugin = () => {
       const p = targetConfigPlugin;
-      const isRun = Boolean(p.running || p.enabled || p.status === "running");
-      if (!isRun) {
-        try {
-          const res = await startPlugin(p.name);
-          const nowRun = res?.status ? res.status === "running" : true;
-          setPlugins((prev) => {
-            const next = prev.map((item) =>
-              item.name === p.name
-                ? { ...item, running: nowRun, enabled: nowRun, status: nowRun ? "running" : "stopped" }
-                : item
-            );
-            try {
-              localStorage.setItem("cache_fp_plugins", JSON.stringify(next));
-            } catch {}
-            return next;
-          });
-        } catch {}
-      }
       setTargetConfigPlugin(null);
       setTargetSubTab("overview");
       setPickedAccount(false);
       onSelectAccountMode?.();
-      setOpenedPlugin(p);
+      setOpenedPluginName(p.name);
     };
 
     return (
@@ -242,7 +245,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-[#18181B] border border-[#27272A] flex items-center justify-center text-lg">
-              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : targetConfigPlugin.name === "AutoTicket" ? "🎫" : targetConfigPlugin.name === "RentSteam" ? "🔑" : "🔌"}
+              {targetConfigPlugin.name === "AutoRobux API" ? "🎮" : targetConfigPlugin.name === "AutoResponder" ? "💬" : targetConfigPlugin.name === "AutoTicket" ? "🎫" : targetConfigPlugin.name === "AutoRefund" ? "💸" : targetConfigPlugin.name === "RentSteam" ? "🔑" : "🔌"}
             </div>
             <div>
               <h1 className="text-lg font-bold text-white">{targetConfigPlugin.name}</h1>
@@ -370,16 +373,8 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     return (
       <RentSteamView
         plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === openedPlugin.name
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
+        onBack={() => setOpenedPluginName("")}
+        onPluginToggled={(nextRunning) => updatePluginStatusLocal(openedPlugin.name, nextRunning)}
       />
     );
   }
@@ -388,16 +383,8 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     return (
       <AutoRobuxView
         plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === openedPlugin.name
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
+        onBack={() => setOpenedPluginName("")}
+        onPluginToggled={(nextRunning) => updatePluginStatusLocal(openedPlugin.name, nextRunning)}
       />
     );
   }
@@ -406,26 +393,12 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     return (
       <AutoResponderView
         plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoResponder"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
+        onBack={() => setOpenedPluginName("")}
+        onPluginToggled={(nextRunning) => updatePluginStatusLocal("AutoResponder", nextRunning)}
         onToggleStart={async () => {
           try {
             await startPlugin("AutoResponder");
-            setPlugins((prev) =>
-              prev.map((item) =>
-                item.name === "AutoResponder"
-                  ? { ...item, running: true, enabled: true, status: "running" }
-                  : item
-              )
-            );
+            updatePluginStatusLocal("AutoResponder", true);
           } catch {
             /* ignore */
           }
@@ -433,13 +406,7 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
         onToggleStop={async () => {
           try {
             await stopPlugin("AutoResponder");
-            setPlugins((prev) =>
-              prev.map((item) =>
-                item.name === "AutoResponder"
-                  ? { ...item, running: false, enabled: false, status: "stopped" }
-                  : item
-              )
-            );
+            updatePluginStatusLocal("AutoResponder", false);
           } catch {
             /* ignore */
           }
@@ -452,16 +419,18 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
     return (
       <AutoTicketView
         plugin={openedPlugin}
-        onBack={() => setOpenedPlugin(null)}
-        onPluginToggled={(nextRunning) =>
-          setPlugins((prev) =>
-            prev.map((item) =>
-              item.name === "AutoTicket"
-                ? { ...item, running: nextRunning, enabled: nextRunning, status: nextRunning ? "running" : "stopped" }
-                : item
-            )
-          )
-        }
+        onBack={() => setOpenedPluginName("")}
+        onPluginToggled={(nextRunning) => updatePluginStatusLocal("AutoTicket", nextRunning)}
+      />
+    );
+  }
+
+  if (openedPlugin && openedPlugin.name === "AutoRefund") {
+    return (
+      <AutoRefundView
+        plugin={openedPlugin}
+        onBack={() => setOpenedPluginName("")}
+        onPluginToggled={(nextRunning) => updatePluginStatusLocal("AutoRefund", nextRunning)}
       />
     );
   }
@@ -628,8 +597,8 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                             setTargetConfigPlugin(p);
                             setTargetSubTab("overview");
                             setPickedAccount(false);
-                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder" || p.name === "AutoTicket" || p.name === "RentSteam" || p.name === "steam_rental") {
-                            setOpenedPlugin(p);
+                          } else if (p.name === "AutoRobux API" || p.name === "AutoResponder" || p.name === "AutoTicket" || p.name === "AutoRefund" || p.name === "RentSteam" || p.name === "steam_rental") {
+                            setOpenedPluginName(p.name);
                           } else {
                             setSelectedName(p.name);
                           }
@@ -726,10 +695,10 @@ export default function PluginsPage({ workspaceMode = "target", onSelectAccountM
                     Выбрать аккаунт ({profile?.funpay_username || "FunPay"}) →
                   </button>
                 </div>
-              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" || selected.name === "AutoTicket" || selected.name === "RentSteam" || selected.name === "steam_rental" ? (
+              ) : selected.name === "AutoRobux API" || selected.name === "AutoResponder" || selected.name === "AutoTicket" || selected.name === "AutoRefund" || selected.name === "RentSteam" || selected.name === "steam_rental" ? (
                 <button
                   type="button"
-                  onClick={() => setOpenedPlugin(selected)}
+                  onClick={() => setOpenedPluginName(selected.name)}
                   className="w-full py-2.5 rounded-xl text-xs font-semibold bg-white text-black hover:bg-zinc-200 transition"
                 >
                   Открыть настройки плагина ↗

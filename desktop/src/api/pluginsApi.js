@@ -384,3 +384,29 @@ export async function clearAutoTicketHistory() {
   const { data } = await getClient().post("/api/autoticket/history/clear");
   return data;
 }
+
+// --- AutoRefund ---
+export async function fetchAutoRefundState() {
+  const { data } = await getClient().get("/api/autorefund/state", { timeout: 20000 });
+  return data;
+}
+
+export async function updateAutoRefundConfig(patch) {
+  const { data } = await getClient().post("/api/autorefund/config", { patch }, { timeout: 20000 });
+  return data;
+}
+
+export async function addAutoRefundBlacklist(username, reason = "Добавлен вручную") {
+  const { data } = await getClient().post("/api/autorefund/blacklist", { username, reason });
+  return data;
+}
+
+export async function removeAutoRefundBlacklist(username) {
+  const { data } = await getClient().delete(`/api/autorefund/blacklist/${encodeURIComponent(username)}`);
+  return data;
+}
+
+export async function clearAutoRefundHistory() {
+  const { data } = await getClient().post("/api/autorefund/history/clear");
+  return data;
+}

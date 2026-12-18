@@ -74,6 +74,7 @@ async def _get_active_acc():
 
 
 async def _build_stats_payload() -> tuple[str, dict]:
+    from app.core.hold_tracker import get_withdraw_balance  # noqa: PLC0415
     from app.main import plugin_manager  # noqa: PLC0415
 
     prof = get_cache("profile", 600.0) or {}
@@ -81,6 +82,11 @@ async def _build_stats_payload() -> tuple[str, dict]:
     acc = await _get_active_acc()
     uname = prof.get("funpay_username") or (acc.funpay_username if acc else "Не привязан")
     bal = float(prof.get("balance", acc.balance if acc else 0.0) or 0.0)
+    wb = prof.get("withdraw_balance") or get_cache("withdraw_balance") or get_withdraw_balance() or {}
+    avail_rub = wb.get("available_rub") if isinstance(wb, dict) else None
+    frozen_rub = wb.get("frozen_rub") if isinstance(wb, dict) else None
+    if frozen_rub is None and avail_rub is not None:
+        frozen_rub = max(0.0, round(bal - float(avail_rub), 2))
     rev = float(prof.get("today_revenue", 0.0) or 0.0)
     ord_today = int(prof.get("today_orders", 0) or 0)
     active_orders = int(prof.get("active_orders_count", 0) or 0)
@@ -91,12 +97,19 @@ async def _build_stats_payload() -> tuple[str, dict]:
     running_plugins = [p for p in plist if p.get("running") or p.get("enabled")]
     plugin_lines = "\n".join(f"• {p.get('name')}" for p in running_plugins[:10]) or "• Нет активных плагинов"
 
+    if avail_rub is not None:
+        withdraw_line = f"💸 Можно вывести: {float(avail_rub):.2f} RUB"
+        if frozen_rub and float(frozen_rub) > 0:
+            withdraw_line += f" (🔒 в холде: {float(frozen_rub):.2f} RUB)"
+    else:
+        withdraw_line = f"💸 Баланс: {bal:.2f} RUB"
+
     text = (
         f"📊 Сводка по магазину\n"
         f"────────────────────\n\n"
         f"🔌 Плагины (включено: {len(running_plugins)}/{len(plist)})\n"
         f"{plugin_lines}\n\n"
-        f"💸 Можно вывести: {bal:.2f} RUB\n\n"
+        f"{withdraw_line}\n\n"
         f"👤 Аккаунты ({'1 из 1 активны' if acc and acc.is_active else '0 активных'})\n"
         f"{'🟢' if acc and acc.is_active else '🔴'} {uname} — {bal:.2f} RUB · сегодня {ord_today} прод. · ⭐ {rating}\n\n"
         f"📈 Общая статистика\n"
@@ -107,8 +120,158 @@ async def _build_stats_payload() -> tuple[str, dict]:
     )
     kb = {
         "inline_keyboard": [
-            [{"text": f"👤 {uname}", "callback_data": "lots:0"}],
+            [{"text": "👤 Подробный профиль (/profile)", "callback_data": "profile:refresh"}],
+            [{"text": f"📦 Лоты {uname}", "callback_data": "lots:0"}],
             [{"text": "🔄 Обновить", "callback_data": "stats:refresh"}],
+        ]
+    }
+    return text, kb
+
+
+def _fmt_bucket_cur(bucket: dict | None) -> str:
+    if not isinstance(bucket, dict):
+        return "0 ₽"
+    parts = []
+    for cur, sign in (("RUB", "₽"), ("USD", "$"), ("EUR", "€")):
+        val = float(bucket.get(cur) or 0.0)
+        if val > 0:
+            parts.append(f"{val:,.2f}".replace(",", " ").rstrip("0").rstrip(".") + f" {sign}")
+    return ", ".join(parts) if parts else "0 ₽"
+
+
+async def _build_profile_payload(refresh_funpay: bool = False) -> tuple[str, dict]:
+    from datetime import datetime, timezone  # noqa: PLC0415
+    from app.core.hold_tracker import get_hold_schedule, get_withdraw_balance  # noqa: PLC0415
+    from app.models import OrderRecord  # noqa: PLC0415
+    from app.routers.stats import build_periods_summary  # noqa: PLC0415
+
+    acc = await _get_active_acc()
+    if refresh_funpay and acc and acc.is_active:
+        try:
+            from app.routers.funpay import fetch_funpay_profile_sync  # noqa: PLC0415
+
+            fresh = await asyncio.to_thread(fetch_funpay_profile_sync, acc.golden_key, acc.user_agent)
+            async with async_session_factory() as db:
+                db_acc = await db.get(FunPayAccount, acc.id)
+                if db_acc:
+                    db_acc.balance = fresh["balance"]
+                    db_acc.active_lots_count = fresh["active_lots_count"]
+                    db_acc.last_sync = datetime.now(timezone.utc)
+                    await db.commit()
+                    acc = db_acc
+            set_cache("funpay_profile", {
+                "total_lots_count": fresh["total_lots_count"],
+                "global_hidden": fresh["global_hidden"],
+                "rating": fresh["rating"],
+                "reviews_count": fresh["reviews_count"],
+                "avatar_url": fresh["avatar_url"],
+                "today_revenue": fresh["today_revenue"],
+                "today_orders": fresh["today_orders"],
+                "active_orders_count": fresh["active_orders_count"],
+                "withdraw_balance": fresh.get("withdraw_balance"),
+            })
+        except Exception:
+            pass
+
+    prof = get_cache("profile", 600.0) or {}
+    fprof = get_cache("funpay_profile", 600.0) or {}
+    wb = (
+        fprof.get("withdraw_balance")
+        or prof.get("withdraw_balance")
+        or get_cache("withdraw_balance")
+        or get_withdraw_balance()
+        or {}
+    )
+    hold = get_hold_schedule()
+
+    async with async_session_factory() as db:
+        all_rows = (await db.execute(select(OrderRecord))).scalars().all()
+        done_keys = {
+            s.key
+            for s in (
+                await db.execute(select(Setting).where(Setting.key.like("finance_full_sync_done_%")))
+            ).scalars().all()
+        }
+
+    now = datetime.now(timezone.utc)
+    full_done = bool(done_keys)
+    periods_ready = {"day": True, "week": True, "month": full_done, "all": full_done}
+    if all_rows:
+        oldest = min(r.updated_at if r.updated_at.tzinfo else r.updated_at.replace(tzinfo=timezone.utc) for r in all_rows)
+        from datetime import timedelta  # noqa: PLC0415
+
+        periods_ready["week"] = full_done or oldest <= (now - timedelta(days=7))
+        periods_ready["month"] = full_done or oldest <= (now - timedelta(days=30))
+    ps = build_periods_summary(all_rows, now, periods_ready)
+
+    uname = prof.get("funpay_username") or (acc.funpay_username if acc else "Не привязан")
+    uid = prof.get("funpay_id") or (acc.funpay_id if acc else "—")
+    tot_rub = float(wb.get("total_rub") if wb.get("total_rub") is not None else (acc.balance if acc else 0.0))
+    tot_usd = float(wb.get("total_usd") or 0.0)
+    tot_eur = float(wb.get("total_eur") or 0.0)
+    avail_rub = wb.get("available_rub")
+    avail_usd = float(wb.get("available_usd") or 0.0)
+    avail_eur = float(wb.get("available_eur") or 0.0)
+    frozen_rub = wb.get("frozen_rub")
+    if frozen_rub is None and avail_rub is not None:
+        frozen_rub = max(0.0, round(tot_rub - float(avail_rub), 2))
+    active_sales = int(prof.get("active_orders_count") or fprof.get("active_orders_count") or ps["all"]["processing_count"] or 0)
+
+    bal_parts = [f"{tot_rub:,.2f} ₽".replace(",", " ")]
+    if tot_usd > 0:
+        bal_parts.append(f"{tot_usd:,.2f} $".replace(",", " "))
+    if tot_eur > 0:
+        bal_parts.append(f"{tot_eur:,.2f} €".replace(",", " "))
+
+    if avail_rub is not None:
+        avail_parts = [f"{float(avail_rub):,.2f} ₽".replace(",", " ")]
+        if avail_usd > 0:
+            avail_parts.append(f"{avail_usd:,.2f} $".replace(",", " "))
+        if avail_eur > 0:
+            avail_parts.append(f"{avail_eur:,.2f} €".replace(",", " "))
+        avail_str = ", ".join(avail_parts)
+    else:
+        avail_str = "обновите профиль (🔄)"
+
+    frozen_str = f"{float(frozen_rub):,.2f} ₽".replace(",", " ") if frozen_rub is not None else "—"
+
+    def _p_line(pkey: str, label: str, kind: str) -> str:
+        item = ps[pkey]
+        suffix = "" if item.get("ready", True) else " ⏳"
+        if kind == "sales":
+            cnt, amt = item["sales_count"], item["sales_amount"]
+        else:
+            cnt, amt = item["refunds_count"], item["refunds_amount"]
+        amt_s = f"{amt:,.2f}".replace(",", " ")
+        return f"• {label}: {cnt} шт. ({amt_s} ₽){suffix}"
+
+    text = (
+        f"🖊 Статистика аккаунта {uname}\n"
+        f"────────────────────\n"
+        f"ID: {uid}\n"
+        f"Баланс: {', '.join(bal_parts)}\n"
+        f"Незавершённых заказов: {active_sales}\n\n"
+        f"💸 Доступно для вывода\n"
+        f"• Сейчас: {avail_str}\n"
+        f"• В холде (48ч): {frozen_str}\n"
+        f"• Через час: +{_fmt_bucket_cur(hold.get('in_1h'))}\n"
+        f"• Через день: +{_fmt_bucket_cur(hold.get('in_1d'))}\n"
+        f"• Через 2 дня: +{_fmt_bucket_cur(hold.get('in_2d'))}\n\n"
+        f"🛒 Товаров продано\n"
+        f"{_p_line('day', 'За день', 'sales')}\n"
+        f"{_p_line('week', 'За неделю', 'sales')}\n"
+        f"{_p_line('month', 'За месяц', 'sales')}\n"
+        f"{_p_line('all', 'За всё время', 'sales')}\n\n"
+        f"↩️ Товаров возвращено\n"
+        f"{_p_line('day', 'За день', 'refunds')}\n"
+        f"{_p_line('week', 'За неделю', 'refunds')}\n"
+        f"{_p_line('month', 'За месяц', 'refunds')}\n"
+        f"{_p_line('all', 'За всё время', 'refunds')}"
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": "🔄 Обновить профиль", "callback_data": "profile:refresh"}],
+            [{"text": "📊 К общей сводке", "callback_data": "stats:refresh"}],
         ]
     }
     return text, kb
@@ -339,6 +502,12 @@ async def _handle_callback(client: httpx.AsyncClient, tok: str, cb: dict, cfg: d
         await ack("Обновлено")
         return
 
+    if data == "profile:refresh":
+        await ack("Обновляю профиль...")
+        txt, kb = await _build_profile_payload(refresh_funpay=True)
+        await _send_or_edit(client, tok, chat_id, txt, kb, message_id)
+        return
+
     if data == "digest:refresh":
         txt, kb = await _build_digest_payload()
         await _send_or_edit(client, tok, chat_id, txt, kb, message_id)
@@ -546,6 +715,7 @@ async def _handle_command(
             chat_id,
             "🎮 Target Manager Bot\n\n"
             "Доступные команды:\n"
+            "• /profile — Подробный профиль: вывод (+1ч/+1д/+2д), продажи и возвраты\n"
             "• /stats — Сводка: плагины и доход, вывод, балансы\n"
             "• /lots — Управление лотами\n"
             "• /digest — Дайджест дня\n"
@@ -565,6 +735,7 @@ async def _handle_command(
             "📖 Команды бота\n"
             "────────────────────\n\n"
             "Аналитика\n"
+            "🖊 /profile — Подробный профиль: доступно к выводу (+1ч/1д/2д), продажи и возвраты\n"
             "📊 /stats — Сводка по всем аккаунтам: включённые плагины и доход, сколько можно вывести, баланс аккаунта\n"
             "📅 /digest — Дайджест дня\n\n"
             "Управление\n"
@@ -580,6 +751,9 @@ async def _handle_command(
         )
     elif cmd == "/stats":
         txt, kb = await _build_stats_payload()
+        await _send_or_edit(client, tok, chat_id, txt, kb)
+    elif cmd == "/profile":
+        txt, kb = await _build_profile_payload(refresh_funpay=False)
         await _send_or_edit(client, tok, chat_id, txt, kb)
     elif cmd == "/digest":
         txt, kb = await _build_digest_payload()

@@ -39,6 +39,7 @@ from app.routers.chats import (
 )
 from app.routers.extras import router as extras_router, send_tg_event
 from app.routers.autorobux import router as autorobux_router
+from app.routers.autorefund import router as autorefund_router
 from app.routers.autoresponder import router as autoresponder_router
 from app.routers.autoticket import router as autoticket_router
 from app.routers.rentsteam import router as rentsteam_router
@@ -58,7 +59,7 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.1.4"
+WORKER_VERSION = "1.1.7"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
 FUNPAY_SYNC_INTERVAL_SECONDS = 30
@@ -425,6 +426,20 @@ async def _process_cardinal_features(
         if oid and oid in confirmed_set:
             return
         await sio.emit("order_confirmed", {"order_id": oid, "buyer": uname, "chat_id": cid})
+        if oid:
+            try:
+                from app.core.hold_tracker import record_order_confirmed  # noqa: PLC0415
+
+                ord_price = 0.0
+                async with async_session_factory() as _hdb:
+                    _rec = (
+                        await _hdb.execute(select(OrderRecord).where(OrderRecord.order_id == oid))
+                    ).scalar_one_or_none()
+                    if _rec is not None:
+                        ord_price = float(_rec.price or 0.0)
+                record_order_confirmed(oid, ord_price, "RUB")
+            except Exception:
+                pass
         try:
             await plugin_manager.dispatch_event({
                 "type": "order_confirmed",
@@ -517,6 +532,7 @@ async def _process_cardinal_features(
         try:
             await plugin_manager.dispatch_event({
                 "type": "new_review",
+                "edited": "изменил отзыв" in low,
                 "cardinal_replied": cardinal_will_reply,
                 "review": {
                     "chat_id": cid,
@@ -1081,6 +1097,21 @@ async def orders_sync_loop() -> None:
                                 rec.status = o["status"]
                                 rec.updated_at = order_dt
                                 await db.commit()
+                                if not is_initial_seed:
+                                    try:
+                                        from app.core.hold_tracker import (  # noqa: PLC0415
+                                            record_order_confirmed,
+                                            remove_hold_order,
+                                        )
+
+                                        if ("REFUND" in new_st and "REFUND" not in old_st) or (
+                                            "PAID" in new_st and "CLOSED" in old_st
+                                        ):
+                                            remove_hold_order(oid)
+                                        elif "CLOSED" in new_st and "CLOSED" not in old_st:
+                                            record_order_confirmed(oid, float(o.get("price") or 0.0), "RUB")
+                                    except Exception:
+                                        pass
                                 if not is_initial_seed and "REFUND" in new_st and "REFUND" not in old_st:
                                     await sio.emit("order_refunded", o)
                                     await plugin_manager.dispatch_event({
@@ -1095,6 +1126,11 @@ async def orders_sync_loop() -> None:
                                     })
 
                         if not is_initial_seed and not rec.delivered and "PAID" in o["status"].upper():
+                            try:
+                                await db.refresh(rec)
+                            except Exception:
+                                pass
+                        if not is_initial_seed and not rec.delivered and "PAID" in (rec.status or o["status"]).upper():
                             desc_lower = o["description"].lower()
                             for rule in rules:
                                 if rule.lot_keyword.lower() in desc_lower:
@@ -1261,6 +1297,7 @@ app.include_router(plugins_router)
 app.include_router(vps_router)
 app.include_router(extras_router)
 app.include_router(autorobux_router)
+app.include_router(autorefund_router)
 app.include_router(autoresponder_router)
 app.include_router(autoticket_router)
 app.include_router(rentsteam_router)
@@ -1321,12 +1358,15 @@ async def system_update() -> dict[str, str]:
                 REQUIRED_FILES = (
                     "app/main.py",
                     "app/routers/autorobux.py",
+                    "app/routers/autorefund.py",
                     "app/routers/autoresponder.py",
                     "app/routers/autoticket.py",
                     "app/routers/rentsteam.py",
                     "app/core/plugin_base.py",
                     "plugins/autorobux_api/plugin.py",
                     "plugins/autorobux_api/manifest.json",
+                    "plugins/auto_refund/plugin.py",
+                    "plugins/auto_refund/manifest.json",
                     "plugins/auto_responder/plugin.py",
                     "plugins/auto_responder/manifest.json",
                     "plugins/auto_ticket/plugin.py",
