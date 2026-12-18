@@ -12,6 +12,7 @@ import NumberInput from "../NumberInput";
 const TABS = [
   { id: "settings", label: "Оценки и ЧС", icon: "⚙️" },
   { id: "history", label: "История и логи", icon: "📜" },
+  { id: "guide", label: "Инструкция", icon: "📖" },
 ];
 
 const STAR_KEYS = ["1", "2", "3", "4", "5"];
@@ -637,7 +638,7 @@ export default function AutoRefundView({ onBack, onPluginToggled } = {}) {
             )}
           </div>
         </div>
-      ) : (
+      ) : tab === "history" ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
           <div className={`${cardCls} space-y-3`}>
             <div className="flex items-center justify-between">
@@ -710,6 +711,103 @@ export default function AutoRefundView({ onBack, onPluginToggled } = {}) {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-white">🚀 Быстрый старт (4 шага)</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 1 · Чёрный список</div>
+                <div className="text-zinc-400">
+                  Во вкладке «Оценки и ЧС» добавьте ники нежелательных покупателей и при необходимости включите{" "}
+                  <span className="text-zinc-200">Авто-возврат по ЧС</span> с диапазоном цены в ₽.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 2 · Правила по оценкам</div>
+                <div className="text-zinc-400">
+                  Выберите оценки (<code className="text-amber-300">1★</code>–<code className="text-amber-300">5★</code>), на которые
+                  нужно реагировать: возврат денег, сообщение в чат и/или автодобавление в ЧС.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 3 · Защита и исключения</div>
+                <div className="text-zinc-400">
+                  Проверьте, что включена <span className="text-zinc-200">Защита автовыдачи</span>, и при необходимости укажите
+                  ключевые слова лотов (например, <code className="text-white">аренда</code>), где возврат запрещён.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 4 · Сохранение и запуск</div>
+                <div className="text-zinc-400">
+                  Нажмите <span className="text-zinc-200">💾 Сохранить настройки</span> и включите тумблер{" "}
+                  <span className="text-zinc-200">Авто-возвраты</span> вверху страницы.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#22C55E]/30 bg-[#111114] p-5 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">⚙️ Логика срабатывания по заказам и отзывам</h3>
+              <span className="px-2 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-[10px]">
+                Приоритет защит
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+                <div className="text-white font-semibold">1. Заказы от покупателей из ЧС</div>
+                <div className="text-zinc-400">
+                  При появлении нового оплаченного заказа плагин проверяет ник покупателя (без учёта регистра). Если сумма попадает в{" "}
+                  <code className="text-emerald-300">Мин.–Макс. ₽</code>, выполняется возврат через FunPay и при включении — отправка сообщения.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+                <div className="text-white font-semibold">2. Реакция на отзывы (1★–5★)</div>
+                <div className="text-zinc-400">
+                  Для каждой оценки действуют свой диапазон цены, свой флаг возврата, своё сообщение в чат и опция{" "}
+                  <span className="text-zinc-200">Добавлять в ЧС</span> — если покупатель оставил негативный отзыв, он больше не сможет закупаться повторно.
+                </div>
+              </div>
+            </div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 text-[11px] text-zinc-400">
+              <span className="text-white font-medium">Пример:</span> для <code className="text-amber-300">1★</code> и{" "}
+              <code className="text-amber-300">2★</code> задан диапазон <b className="text-zinc-200">1–100 ₽</b>, включён авто-возврат и добавление в ЧС. На мелком заказе за 30 ₽ деньги вернутся автоматически, а покупатель попадёт в ЧС; на дорогом заказе (например, 1500 ₽) авто-возврат не сработает.
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+              <h3 className="text-sm font-semibold text-white">🛡️ Встроенные защиты</h3>
+              <ul className="space-y-1.5 text-zinc-400">
+                <li>
+                  • <b className="text-zinc-200">Защита автовыдачи:</b> если по заказу уже выданы секреты FunPay или сработала автовыдача Target, плагин пропускает возврат, чтобы не потерять и товар, и деньги.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Защита от своих покупок:</b> заказы, где вы сами выступаете покупателем, полностью игнорируются.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Антидубль:</b> по каждому <code className="text-cyan-300">#order_id</code> действие выполняется строго один раз; повторные события и уже закрытые/возвращённые сделки пропускаются.
+                </li>
+              </ul>
+            </div>
+
+            <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+              <h3 className="text-sm font-semibold text-white">🏷️ Исключения и контроль</h3>
+              <ul className="space-y-1.5 text-zinc-400">
+                <li>
+                  • <b className="text-zinc-200">Ключевые слова-исключения:</b> заказы, в названии лота которых есть указанные слова (например, <code className="text-white">аренда</code> или <code className="text-white">услуга</code>), никогда не возвращаются автоматически.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Взаимодействие с автовыдачей:</b> при срабатывании авто-возврата по ЧС статус заказа сразу обновляется в БД, чтобы встроенная автовыдача не отправила товар вслед за возвратом.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Прозрачный журнал:</b> во вкладке «История и логи» видно каждый возврат, пропуск по защите и точную причину.
+                </li>
+              </ul>
+            </div>
           </div>
         </div>
       )}

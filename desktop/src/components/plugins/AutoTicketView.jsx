@@ -14,7 +14,8 @@ const TABS = [
   { id: "orders", label: "Просроченные заказы", icon: "📦" },
   { id: "settings", label: "Настройки и шаблон", icon: "⚙️" },
   { id: "history", label: "История тикетов", icon: "🎫" },
-  { id: "logs", label: "Логи и справка", icon: "📜" },
+  { id: "logs", label: "Логи", icon: "📜" },
+  { id: "guide", label: "Инструкция", icon: "📖" },
 ];
 
 const inputCls =
@@ -880,44 +881,125 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
             </div>
           )}
         </div>
+      ) : tab === "logs" ? (
+        <div className={`${cardCls} space-y-2`}>
+          <h3 className="text-sm font-semibold text-white">Журнал работы AutoTicket</h3>
+          {logs.length === 0 ? (
+            <div className="py-8 text-center text-xs text-zinc-500">Записей пока нет</div>
+          ) : (
+            <div className="space-y-1.5 max-h-[420px] overflow-y-auto pr-1 text-[11px]">
+              {logs.map((l, idx) => (
+                <div key={`${l.ts}_${idx}`} className="bg-[#09090B] border border-[#18181F] rounded-lg px-2.5 py-1.5 flex items-start gap-2">
+                  <span className="text-zinc-500 font-mono shrink-0">{l.ts}</span>
+                  <span
+                    className={
+                      l.level === "ERROR"
+                        ? "text-rose-300"
+                        : l.level === "WARN"
+                        ? "text-amber-300"
+                        : "text-zinc-200"
+                    }
+                  >
+                    {l.message}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className={`${cardCls} space-y-2`}>
-            <h3 className="text-sm font-semibold text-white">Журнал работы AutoTicket</h3>
-            {logs.length === 0 ? (
-              <div className="py-8 text-center text-xs text-zinc-500">Записей пока нет</div>
-            ) : (
-              <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-1 text-[11px]">
-                {logs.map((l, idx) => (
-                  <div key={`${l.ts}_${idx}`} className="bg-[#09090B] border border-[#18181F] rounded-lg px-2.5 py-1.5 flex items-start gap-2">
-                    <span className="text-zinc-500 font-mono shrink-0">{l.ts}</span>
-                    <span
-                      className={
-                        l.level === "ERROR"
-                          ? "text-rose-300"
-                          : l.level === "WARN"
-                          ? "text-amber-300"
-                          : "text-zinc-200"
-                      }
-                    >
-                      {l.message}
-                    </span>
-                  </div>
-                ))}
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-white">🚀 Быстрый старт (4 шага)</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 1 · Проверьте поддержку</div>
+                <div className="text-zinc-400">
+                  Нажмите <span className="text-zinc-200">🔗 Проверить поддержку</span> — плагин войдёт в{" "}
+                  <code className="text-white">support.funpay.com</code> через ваш <code className="text-white">golden_key</code>.
+                </div>
               </div>
-            )}
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 2 · Найдите заказы</div>
+                <div className="text-zinc-400">
+                  Нажмите <span className="text-zinc-200">🔍 Проверить заказы</span>, чтобы собрать оплаченные сделки, которые покупатель не подтвердил дольше порога (24+ ч).
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 3 · Настройте шаблон</div>
+                <div className="text-zinc-400">
+                  Во вкладке «Настройки и шаблон» задайте текст обращения с <code className="text-emerald-300">{"{order_ids}"}</code>, лимит на 1 тикет (1–100) и интервал автоотправки.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 4 · Ручная или авто-работа</div>
+                <div className="text-zinc-400">
+                  Кликните по нужным заказам и отправьте пакет вручную, либо включите <span className="text-zinc-200">Авторабота</span> и расписание.
+                </div>
+              </div>
+            </div>
           </div>
-          <div className={`${cardCls} space-y-2.5 text-xs text-zinc-300 leading-relaxed`}>
-            <h3 className="text-sm font-semibold text-white">Как работает AutoTicket</h3>
-            <p>
-              По правилам FunPay продавец может запросить у поддержки принудительное подтверждение оплаченного заказа, если покупатель не подтверждает сделку дольше <b>24 часов</b>.
+
+          <div className="rounded-2xl border border-[#22C55E]/30 bg-[#111114] p-5 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white">🎫 Правила FunPay и переменные шаблона</h3>
+              <span className="px-2 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-[10px]">
+                До 100 заказов в 1 тикете
+              </span>
+            </div>
+            <p className="text-zinc-400">
+              По правилам FunPay продавец может запросить принудительное закрытие оплаченного заказа через поддержку спустя{" "}
+              <b className="text-zinc-200">24 часа</b> после оплаты. Один тикет объединяет сразу пачку заказов, чтобы не создавать десятки обращений.
             </p>
-            <ul className="list-disc pl-4 space-y-1 text-[11px] text-zinc-400">
-              <li>Авторизация в <code>support.funpay.com</code> проходит автоматически через ваш <code>golden_key</code> (SSO + JWT) с учётом прокси приложения.</li>
-              <li>Один тикет объединяет сразу до 100 заказов (по умолчанию 5), чтобы не перегружать поддержку.</li>
-              <li>Встроенный антидубль (кулдаун) не даёт отправлять тикет по одному и тому же заказу каждый час.</li>
-              <li>Вы можете настроить категории/слова-исключения и отправлять тикеты как по расписанию, так и вручную по выбранным заказам.</li>
-            </ul>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+                <div className="text-white font-semibold">Переменные в тексте тикета</div>
+                <div className="text-zinc-400">
+                  <code className="text-emerald-300">{"{order_ids}"}</code> (через запятую с #),{" "}
+                  <code className="text-emerald-300">{"{order_ids_plain}"}</code> (без #),{" "}
+                  <code className="text-emerald-300">{"{count}"}</code> (кол-во заказов),{" "}
+                  <code className="text-emerald-300">{"{username}"}</code> (ник аккаунта).
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
+                <div className="text-white font-semibold">Выбор заказов кликом</div>
+                <div className="text-zinc-400">
+                  Во вкладке «Просроченные заказы» достаточно кликнуть на строку заказа — он выделится для ручной пакетной отправки.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+              <h3 className="text-sm font-semibold text-white">🛡️ Антидубль, прокси и защита от 429</h3>
+              <ul className="space-y-1.5 text-zinc-400">
+                <li>
+                  • <b className="text-zinc-200">Кулдаун на заказы:</b> после отправки тикета заказы попадают в кулдаун (по умолч. 24 ч) и не уйдут повторно.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Изолированная сессия поддержки:</b> вход в <code className="text-cyan-300">support.funpay.com</code> отделён от основного cookie FunPay и корректно работает через выбранный прокси.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Защита от лимитов (429):</b> при ограничении запросов плагин автоматически ставит паузу и не спамит повторными запросами.
+                </li>
+              </ul>
+            </div>
+
+            <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-2.5 text-xs">
+              <h3 className="text-sm font-semibold text-white">⚙️ Дополнительные настройки и Telegram</h3>
+              <ul className="space-y-1.5 text-zinc-400">
+                <li>
+                  • <b className="text-zinc-200">Исключения категорий и слов:</b> спрятаны в сворачиваемом блоке «Дополнительные настройки», чтобы не перегружать основной экран.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">Уведомления в Telegram:</b> можно отдельно включить отчёты об успешной отправке тикета (со ссылкой) и об ошибках.
+                </li>
+                <li>
+                  • <b className="text-zinc-200">История тикетов:</b> все созданные обращения сохраняются со списком заказов и прямой ссылкой на тикет.
+                </li>
+              </ul>
+            </div>
           </div>
         </div>
       )}

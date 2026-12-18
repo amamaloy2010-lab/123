@@ -15,7 +15,7 @@ const TABS = [
   { id: "reviews", label: "Отзывы", icon: "⭐" },
   { id: "test", label: "Симулятор и тест", icon: "🧪" },
   { id: "logs", label: "Логи", icon: "📜" },
-  { id: "docs", label: "Документация", icon: "📖" },
+  { id: "guide", label: "Инструкция", icon: "📖" },
 ];
 
 const MODES = [
@@ -657,15 +657,47 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
       );
     }
 
-    if (tab === "docs") {
+    if (tab === "guide") {
       return (
-        <div className={`${cardCls} space-y-4 text-xs text-zinc-300 leading-relaxed`}>
-          <div>
-            <h3 className="text-sm font-bold text-white">📖 Справка по AutoResponder</h3>
-            <p className="text-[11px] text-zinc-400 mt-0.5">
-              Совместим с форматом правил FunPay Pulse AutoResponder и работает поверх 24/7 воркера.
-            </p>
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-[#1F1F24] bg-[#111114] p-5 space-y-3">
+            <h3 className="text-sm font-semibold text-white">🚀 Быстрый старт (4 шага)</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 1 · Команды</div>
+                <div className="text-zinc-400">
+                  Во вкладке «Команды» добавьте нужные команды (<code className="text-white">!help</code>,{" "}
+                  <code className="text-white">!гарантия</code>) — готовые шаблоны добавляются в 1 клик.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 2 · Ключевые слова</div>
+                <div className="text-zinc-400">
+                  В «Ключевые слова» настройте автоответы на частые вопросы покупателей в 4 режимах поиска с кулдауном.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 3 · Приветствия и отзывы</div>
+                <div className="text-zinc-400">
+                  При необходимости включите приветствие новых чатов и автоответы на отзывы 1★–5★ (можно проверить в «Симуляторе»).
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3.5 space-y-1">
+                <div className="text-[#22C55E] font-semibold">Шаг 4 · Запуск</div>
+                <div className="text-zinc-400">
+                  Нажмите <span className="text-zinc-200">💾 Сохранить</span> и запустите плагин кнопкой в шапке.
+                </div>
+              </div>
+            </div>
           </div>
+
+          <div className={`${cardCls} space-y-4 text-xs text-zinc-300 leading-relaxed`}>
+            <div>
+              <h3 className="text-sm font-bold text-white">📖 Подробная справка по AutoResponder</h3>
+              <p className="text-[11px] text-zinc-400 mt-0.5">
+                Совместим с форматом правил FunPay Pulse AutoResponder и работает поверх 24/7 воркера.
+              </p>
+            </div>
           <div className="grid sm:grid-cols-2 gap-3">
             <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
               <div className="font-semibold text-white">1. Порядок приоритета</div>
@@ -699,12 +731,13 @@ export default function AutoResponderView({ onBack, onPluginToggled } = {}) {
                 </div>
               </div>
             </div>
-            <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
-              <div className="font-semibold text-white">4. Антиспам и совместимость</div>
-              <p className="text-[11px] text-zinc-400">
-                Каждое правило имеет свой кулдаун, чтобы бот не повторялся в одном диалоге. Статистика и список уже
-                поприветствованных чатов сохраняются на диск и не сбрасываются при перезапуске Worker.
-              </p>
+              <div className="bg-[#0C0C0E] border border-[#1F1F24] rounded-xl p-3.5 space-y-1.5">
+                <div className="font-semibold text-white">4. Антиспам и совместимость</div>
+                <p className="text-[11px] text-zinc-400">
+                  Каждое правило имеет свой кулдаун, чтобы бот не повторялся в одном диалоге. Статистика и список уже
+                  поприветствованных чатов сохраняются на диск и не сбрасываются при перезапуске Worker.
+                </p>
+              </div>
             </div>
           </div>
         </div>

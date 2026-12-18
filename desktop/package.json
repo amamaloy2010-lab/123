@@ -1,7 +1,17 @@
 {
   "name": "funpay-target-desktop",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "releases": [
+    {
+      "version": "1.1.8",
+      "channel": "Stable",
+      "date": "2026-12-18T11:05:00Z",
+      "title": "Desktop и Worker 1.1.8",
+      "heading": "Документация: единая вкладка «Инструкция» для всех плагинов",
+      "changelog": [
+        "Во все плагины (AutoRefund, AutoTicket, AutoResponder, а также уже имеющие её RentSteam и AutoRobux API) добавлена подробная вкладка «📖 Инструкция» в едином формате быстрого старта и справочника"
+      ]
+    },
     {
       "version": "1.1.7",
       "channel": "Stable",
