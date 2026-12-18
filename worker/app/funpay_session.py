@@ -20,9 +20,10 @@ _TTL_SECONDS = 600.0
 # циклом (иначе все потоки висят в ConnectTimeout и API воркера перестаёт отвечать).
 _BREAKER_LOCK = threading.Lock()
 _BREAKER_OPEN_UNTIL = 0.0
+_BREAKER_LAST_TRIP_AT = 0.0
 _BREAKER_TRIES = 0
-_BREAKER_BASE_COOLDOWN = 30.0     # первая пауза
-_BREAKER_MAX_COOLDOWN = 300.0     # максимум 5 минут
+_BREAKER_BASE_COOLDOWN = 15.0     # первая пауза при сетевом сбое
+_BREAKER_MAX_COOLDOWN = 120.0     # максимум 2 минуты вместо 5 минут
 
 # Прокси из настроек приложения (БД). Приоритет выше FUNPAY_PROXY из .env.
 _RUNTIME_PROXY = ""
@@ -59,16 +60,22 @@ def is_rate_limit_error(exc: BaseException) -> bool:
 
 
 def _trip_breaker(reason: str = "", base_cooldown: float | None = None) -> int:
-    """Открывает breaker с экспоненциальной паузой."""
-    global _BREAKER_OPEN_UNTIL, _BREAKER_TRIES
+    """Открывает breaker с мягкой защитой от одновременной эскалации из нескольких потоков."""
+    global _BREAKER_OPEN_UNTIL, _BREAKER_LAST_TRIP_AT, _BREAKER_TRIES
+    now_mono = time.monotonic()
     with _BREAKER_LOCK:
+        # Если параллельные циклы упали в одну и ту же волну (или пауза уже активна),
+        # НЕ накручиваем счётчик попыток и НЕ удваиваем задержку до 2-5 минут.
+        if now_mono < _BREAKER_OPEN_UNTIL or (now_mono - _BREAKER_LAST_TRIP_AT) < 12.0:
+            rem = max(1, int(_BREAKER_OPEN_UNTIL - now_mono))
+            return rem
         _BREAKER_TRIES += 1
+        _BREAKER_LAST_TRIP_AT = now_mono
         base = float(base_cooldown) if base_cooldown is not None else _BREAKER_BASE_COOLDOWN
         cooldown = min(
             _BREAKER_MAX_COOLDOWN,
             base * (2 ** (_BREAKER_TRIES - 1)),
         )
-        now_mono = time.monotonic()
         target_until = now_mono + cooldown
         if target_until > _BREAKER_OPEN_UNTIL:
             _BREAKER_OPEN_UNTIL = target_until
@@ -82,14 +89,14 @@ def _trip_breaker(reason: str = "", base_cooldown: float | None = None) -> int:
 
 def trip_funpay_cooldown(reason: str = "", *, rate_limit: bool = False) -> int:
     """Публично активирует защитную паузу FunPay (при 429 или сетевом сбое)."""
-    base = 60.0 if rate_limit else _BREAKER_BASE_COOLDOWN
+    base = 15.0 if rate_limit else _BREAKER_BASE_COOLDOWN
     return _trip_breaker(reason or ("429 Too Many Requests" if rate_limit else "network error"), base_cooldown=base)
 
 
 def report_funpay_error(exc: BaseException, reason: str = "") -> tuple[bool, int]:
     """Регистрирует 429 или сетевой сбой в общем circuit breaker. Возвращает (is_429, cooldown_sec)."""
     if is_rate_limit_error(exc):
-        rem = _trip_breaker(reason or "429 Too Many Requests", base_cooldown=60.0)
+        rem = _trip_breaker(reason or "429 Too Many Requests", base_cooldown=15.0)
         return True, rem
     if is_network_error(exc):
         rem = _trip_breaker(reason or type(exc).__name__, base_cooldown=_BREAKER_BASE_COOLDOWN)
@@ -101,11 +108,12 @@ def report_funpay_error(exc: BaseException, reason: str = "") -> tuple[bool, int
 
 def _reset_breaker() -> None:
     """FunPay снова отвечает — сбрасываем счётчики."""
-    global _BREAKER_OPEN_UNTIL, _BREAKER_TRIES
+    global _BREAKER_OPEN_UNTIL, _BREAKER_LAST_TRIP_AT, _BREAKER_TRIES
     with _BREAKER_LOCK:
         if _BREAKER_TRIES or _BREAKER_OPEN_UNTIL:
             print("[FunPay] соединение восстановлено")
         _BREAKER_OPEN_UNTIL = 0.0
+        _BREAKER_LAST_TRIP_AT = 0.0
         _BREAKER_TRIES = 0
 
 

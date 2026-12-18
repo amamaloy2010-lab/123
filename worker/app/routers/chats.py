@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 import re
+from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel
@@ -75,22 +76,10 @@ async def _get_active_fp_account(db: AsyncSession) -> FunPayAccount:
     return acc
 
 
-def _sync_chats_from_funpay(golden_key: str, user_agent: str) -> list[dict]:
+def _parse_runner_chat_bookmarks(html_str: str) -> list[dict]:
     from bs4 import BeautifulSoup  # noqa: PLC0415
 
-    try:
-        sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
-    except FunPayUnavailable:
-        sess, _ = get_fp_direct_session(golden_key, user_agent)
-    resp = sess.get("https://funpay.com/chat/", timeout=15)
-    if resp.status_code in (401, 403):
-        try:
-            sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
-            resp = sess.get("https://funpay.com/chat/", timeout=15)
-        except Exception:
-            pass
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(html_str or "", "html.parser")
     parsed: list[dict] = []
     for el in soup.find_all("a", {"class": "contact-item"})[:50]:
         raw_id = el.get("data-id")
@@ -111,16 +100,12 @@ def _sync_chats_from_funpay(golden_key: str, user_agent: str) -> list[dict]:
     return parsed
 
 
-def _fetch_chat_history_sync(golden_key: str, user_agent: str, chat_id: int) -> list[dict]:
+def _parse_chat_msg_items(
+    items: list[Any],
+    uid: int | None,
+    uname: str | None,
+) -> list[dict]:
     from bs4 import BeautifulSoup  # noqa: PLC0415
-
-    sess, _csrf, uid, uname = get_fp_http_session(golden_key, user_agent)
-    resp = sess.get(f"https://funpay.com/chat/?node={chat_id}", timeout=15)
-    if resp.status_code in (401, 403):
-        sess, _csrf, uid, uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
-        resp = sess.get(f"https://funpay.com/chat/?node={chat_id}", timeout=15)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
 
     result: list[dict] = []
     last_author = "Собеседник"
@@ -130,8 +115,16 @@ def _fetch_chat_history_sync(golden_key: str, user_agent: str, chat_id: int) -> 
     my_id_str = f"/{uid}/" if uid else ""
     my_name = (uname or "").lower()
 
-    for item in soup.find_all("div", {"class": "chat-msg-item"}):
-        mid = str(item.get("id") or "").replace("message-", "") or str(len(result) + 1)
+    for raw_item in items:
+        item = raw_item
+        if isinstance(raw_item, dict):
+            html_part = str(raw_item.get("html") or "")
+            if not html_part:
+                continue
+            item = BeautifulSoup(html_part, "html.parser").find("div", {"class": "chat-msg-item"}) or BeautifulSoup(html_part, "html.parser")
+            mid = str(raw_item.get("id") or item.get("id") or "").replace("message-", "") or str(len(result) + 1)
+        else:
+            mid = str(item.get("id") or "").replace("message-", "") or str(len(result) + 1)
 
         date_sep = item.find("div", {"class": "chat-message-list-date"})
         if date_sep:
@@ -188,6 +181,102 @@ def _fetch_chat_history_sync(golden_key: str, user_agent: str, chat_id: int) -> 
             }
         )
     return result
+
+
+def _sync_chats_from_funpay(golden_key: str, user_agent: str) -> list[dict]:
+    import json  # noqa: PLC0415
+
+    try:
+        sess, csrf, uid, uname = get_fp_http_session(golden_key, user_agent)
+    except FunPayUnavailable:
+        sess, uid = get_fp_direct_session(golden_key, user_agent)
+        csrf, uname = "", ""
+    # 1. Быстрый AJAX-запрос через /runner/ (без скачивания тяжёлого HTML /chat/)
+    if csrf and uid:
+        headers = {
+            "accept": "*/*",
+            "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "x-requested-with": "XMLHttpRequest",
+            "referer": "https://funpay.com/",
+        }
+        payload = {
+            "objects": json.dumps([{"type": "chat_bookmarks", "id": uid, "tag": "00000000", "data": False}]),
+            "request": False,
+            "csrf_token": csrf,
+        }
+        r = sess.post("https://funpay.com/runner/", headers=headers, data=payload, timeout=15)
+        if r.status_code in (401, 403):
+            sess, csrf, uid, uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+            payload["csrf_token"] = csrf
+            r = sess.post("https://funpay.com/runner/", headers=headers, data=payload, timeout=15)
+        if r.status_code == 200:
+            j = r.json() or {}
+            for obj in j.get("objects") or []:
+                if obj.get("type") == "chat_bookmarks" and isinstance(obj.get("data"), dict):
+                    html_str = str(obj["data"].get("html") or "")
+                    if html_str:
+                        return _parse_runner_chat_bookmarks(html_str)
+        elif r.status_code == 429:
+            r.raise_for_status()
+
+    # 2. Fallback на /chat/, если /runner/ не отдал chat_bookmarks
+    resp = sess.get("https://funpay.com/chat/", timeout=15)
+    if resp.status_code in (401, 403):
+        sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+        resp = sess.get("https://funpay.com/chat/", timeout=15)
+    resp.raise_for_status()
+    return _parse_runner_chat_bookmarks(resp.text)
+
+
+def _fetch_chat_history_sync(golden_key: str, user_agent: str, chat_id: int) -> list[dict]:
+    import json  # noqa: PLC0415
+    from bs4 import BeautifulSoup  # noqa: PLC0415
+
+    sess, csrf, uid, uname = get_fp_http_session(golden_key, user_agent)
+    # 1. Быстрый AJAX-запрос истории через /runner/ (chat_node) вместо полного HTML /chat/?node=...
+    if csrf:
+        headers = {
+            "accept": "*/*",
+            "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "x-requested-with": "XMLHttpRequest",
+            "referer": f"https://funpay.com/chat/?node={chat_id}",
+        }
+        payload = {
+            "objects": json.dumps([
+                {
+                    "type": "chat_node",
+                    "id": chat_id,
+                    "tag": "00000000",
+                    "data": {"node": chat_id, "last_message": -1, "content": ""},
+                }
+            ]),
+            "request": False,
+            "csrf_token": csrf,
+        }
+        r = sess.post("https://funpay.com/runner/", headers=headers, data=payload, timeout=15)
+        if r.status_code in (401, 403):
+            sess, csrf, uid, uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+            payload["csrf_token"] = csrf
+            r = sess.post("https://funpay.com/runner/", headers=headers, data=payload, timeout=15)
+        if r.status_code == 200:
+            j = r.json() or {}
+            objs = j.get("objects") or []
+            if objs and isinstance(objs[0].get("data"), dict):
+                raw_msgs = objs[0]["data"].get("messages") or []
+                if raw_msgs:
+                    return _parse_chat_msg_items(raw_msgs, uid, uname)
+                return []
+        elif r.status_code == 429:
+            r.raise_for_status()
+
+    # 2. Fallback на HTML-страницу /chat/?node={chat_id}
+    resp = sess.get(f"https://funpay.com/chat/?node={chat_id}", timeout=15)
+    if resp.status_code in (401, 403):
+        sess, _csrf, uid, uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+        resp = sess.get(f"https://funpay.com/chat/?node={chat_id}", timeout=15)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    return _parse_chat_msg_items(soup.find_all("div", {"class": "chat-msg-item"}), uid, uname)
 
 
 def _send_chat_message_sync(

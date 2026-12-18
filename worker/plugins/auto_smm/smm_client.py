@@ -98,6 +98,9 @@ def is_noise_message(msg: str, bot_name: str = "") -> bool:
         return True
     if bot_name and low == bot_name.strip().lower():
         return True
+    # Команды покупателя (например "!рефилл заказ #ABC") никогда не считаем шумом
+    if low.startswith(("!", "#")) and any(k in low for k in ("рефилл", "refill", "статус", "инфо", "status", "заказ", "order")):
+        return False
     noise = (
         "оплатил заказ",
         "вернул деньги",
@@ -107,7 +110,11 @@ def is_noise_message(msg: str, bot_name: str = "") -> bool:
         "ссылка получена!",
         "что дальше?",
         "ваш заказ создан и отправлен smm",
-        "заказ #" ,
+        "создан и отправлен в работу!",
+        "спасибо за ваш заказ #",
+        "полностью выполнен!",
+        "отменён smm-панелью.",
+        "запрос на рефилл отправлен!",
         "отправьте ссылку на ваш",
         "пожалуйста, перейдите по ссылке https://funpay.com/orders/",
     )

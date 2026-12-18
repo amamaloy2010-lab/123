@@ -1450,19 +1450,19 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 ))}
               </div>
 
-              <div className="rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5 space-y-2">
+              <div className="rounded-xl bg-[#0C0C0E] border border-[#1F1F24] px-3.5 py-2.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <div className="text-xs font-medium text-white">♻️ Рефилл по команде покупателя в чате</div>
+                    <div className="text-xs font-medium text-white">♻️ Рефилл и статус по команде в чате</div>
                     <div className="text-[10px] text-zinc-500">
-                      Бот сообщает о команде при оплате и запускает рефилл (или предлагает выбор при 2+ заказах)
+                      Бот подсказывает команды с ID заказа (!рефилл ЗАКАЗ / !статус ЗАКАЗ), а при 2+ заказах даёт список выбора
                     </div>
                   </div>
                   <Switch checked={cfg.refill_command_enabled !== false} onChange={(v) => setField("refill_command_enabled", v)} />
                 </div>
                 {cfg.refill_command_enabled !== false && (
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-zinc-400 shrink-0">Команда:</span>
+                    <span className="text-[11px] text-zinc-400 shrink-0">Команда рефилла:</span>
                     <input
                       value={cfg.refill_command ?? "!рефилл"}
                       onChange={(e) => setField("refill_command", e.target.value)}
@@ -1471,6 +1471,15 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                     />
                   </div>
                 )}
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-[#09090B] border border-[#1F1F24] px-3 py-2">
+                  <div>
+                    <div className="text-[11px] font-medium text-zinc-200">Всегда требовать ID заказа в команде</div>
+                    <div className="text-[10px] text-zinc-500">
+                      Вкл = даже при 1 покупке нужно писать «!рефилл ЗАКАЗ»; Выкл = при 1 заказе срабатывает сразу, при 2+ просит выбрать
+                    </div>
+                  </div>
+                  <Switch checked={Boolean(cfg.require_order_id_in_cmd)} onChange={(v) => setField("require_order_id_in_cmd", v)} />
+                </div>
               </div>
 
               <div className="rounded-xl border border-[#1F1F24] bg-[#0C0C0E] overflow-hidden">
@@ -1687,11 +1696,12 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                 </div>
               </div>
               <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] p-3 space-y-1">
-                <div className="text-white font-semibold">Умный рефилл и команды покупателя</div>
+                <div className="text-white font-semibold">Умный рефилл, статус и несколько заказов</div>
                 <div className="text-zinc-400">
-                  Сразу после оплаты бот сообщает клиенту о команде <code className="text-emerald-300">!рефилл</code>. Написав{" "}
-                  <code className="text-emerald-300">!рефилл</code> (или <code className="text-emerald-300">!рефилл [SMM_ID / ID_услуги / ссылка / слово]</code>), покупатель запускает докрутку строго своего заказа на сайте (при 2+ заказах бот предложит список).{" "}
-                  <code className="text-cyan-300">!статус [id]</code> — прогресс и остаток.
+                  В сообщениях покупателю бот сразу даёт готовые команды с номером его заказа:{" "}
+                  <code className="text-emerald-300">!рефилл ЗАКАЗ</code>,{" "}
+                  <code className="text-cyan-300">!статус ЗАКАЗ</code> и <code className="text-amber-300">!заказы</code> (полный список покупок в чате).
+                  Если у клиента 2+ заказов (или включён строгий режим), бот присылает пронумерованный список и понимает ID FunPay (<code className="text-white">#TWYXFXJQ</code>), номер из списка (<code className="text-white">1</code>), SMM ID, услугу или ссылку.
                 </div>
               </div>
             </div>

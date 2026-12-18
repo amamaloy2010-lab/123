@@ -87,6 +87,34 @@ _LEGACY_TEMPLATES_V1: dict[str, str] = {
     ),
 }
 
+_LEGACY_TEMPLATES_V2_WELCOME = (
+    "🎉 Спасибо за ваш заказ #{order_id}!\n\n"
+    "📋 Детали заказа:\n"
+    "🛒 Лот: {order_title}\n"
+    "🔢 Количество: {amount} шт.\n"
+    "💰 Сумма: {price} {currency}\n\n"
+    "🔗 Отправьте одним сообщением ссылку, на которую нужно выполнить накрутку "
+    "(пост, видео, канал или профиль)."
+    "{refill_hint_block}"
+)
+
+_LEGACY_TEMPLATES_V2_CREATED = (
+    "📊 Ваш заказ СОЗДАН и отправлен в работу!\n"
+    "🆔 ID накрутки: {smm_order_id}\n"
+    "🔢 Количество: {amount} шт.\n\n"
+    "📌 Доступные команды в этом чате:\n"
+    "• {refill_cmd} — запросить докрутку (рефилл), если будут списания\n"
+    "• !{status_cmd} {smm_order_id} — проверить прогресс и остаток\n\n"
+    "⌛ Срок выполнения зависит от услуги и обычно занимает от нескольких минут до 48 часов."
+)
+
+_LEGACY_TEMPLATES_V2_COMPLETED = (
+    "✅ Заказ #{order_id} (SMM #{smm_order_id}) полностью выполнен!\n"
+    "Пожалуйста, проверьте результат и подтвердите выполнение заказа:\n"
+    "https://funpay.com/orders/{order_id}/"
+    "{refill_after_block}"
+)
+
 DEFAULT_TEMPLATES: dict[str, str] = {
     "welcome": (
         "🎉 Спасибо за ваш заказ #{order_id}!\n\n"
@@ -94,8 +122,8 @@ DEFAULT_TEMPLATES: dict[str, str] = {
         "🛒 Лот: {order_title}\n"
         "🔢 Количество: {amount} шт.\n"
         "💰 Сумма: {price} {currency}\n\n"
-        "🔗 Отправьте одним сообщением ссылку, на которую нужно выполнить накрутку "
-        "(пост, видео, канал или профиль)."
+        "🔗 Отправьте одним сообщением ссылку в формате http://ссылка или https://ссылка\n"
+        "Пример: https://t.me/channel"
         "{refill_hint_block}"
     ),
     "confirm": (
@@ -111,12 +139,13 @@ DEFAULT_TEMPLATES: dict[str, str] = {
         "{refill_hint_block}"
     ),
     "created": (
-        "📊 Ваш заказ СОЗДАН и отправлен в работу!\n"
+        "📊 Ваш заказ #{order_id} СОЗДАН и отправлен в работу!\n"
         "🆔 ID накрутки: {smm_order_id}\n"
         "🔢 Количество: {amount} шт.\n\n"
         "📌 Доступные команды в этом чате:\n"
-        "• {refill_cmd} — запросить докрутку (рефилл), если будут списания\n"
-        "• !{status_cmd} {smm_order_id} — проверить прогресс и остаток\n\n"
+        "• {refill_cmd} {order_id} — запросить докрутку (рефилл), если будут списания\n"
+        "• !{status_cmd} {order_id} — проверить прогресс и остаток\n"
+        "• !заказы — список всех ваших заказов\n\n"
         "⌛ Срок выполнения зависит от услуги и обычно занимает от нескольких минут до 48 часов."
     ),
     "completed": (
@@ -156,6 +185,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_refill": False,
     "refill_command_enabled": True,
     "refill_command": "!рефилл",
+    "require_order_id_in_cmd": False,
     "poll_interval_sec": 60,
     # Уведомления в Telegram
     "notify_tg": True,
@@ -236,7 +266,8 @@ class AutoSmmPlugin(BasePlugin):
         self._monitor_task: asyncio.Task[None] | None = None
         self._seeded_orders: set[str] = set()
         self._recent_chat_msgs: dict[str, float] = {}
-        self._cmd_cooldowns: dict[int, float] = {}
+        self._cmd_cooldowns: dict[Any, float] = {}
+        self._last_cmd_choices: dict[int, tuple[float, list[str]]] = {}
         self._initial_sync_done: bool = False
         self._last_balances: dict[str, Any] = {}
         self._cached_fx_rate: tuple[float, float] = (0.0, 0.0)
@@ -278,6 +309,21 @@ class AutoSmmPlugin(BasePlugin):
             for tk, old_val in _LEGACY_TEMPLATES_V1.items():
                 if str(cfg["templates"].get(tk) or "").strip() == old_val.strip():
                     cfg["templates"][tk] = DEFAULT_TEMPLATES[tk]
+        if str(cfg["templates"].get("welcome") or "").strip() in (
+            _LEGACY_TEMPLATES_V1["welcome"].strip(),
+            _LEGACY_TEMPLATES_V2_WELCOME.strip(),
+        ):
+            cfg["templates"]["welcome"] = DEFAULT_TEMPLATES["welcome"]
+        if str(cfg["templates"].get("created") or "").strip() in (
+            _LEGACY_TEMPLATES_V1["created"].strip(),
+            _LEGACY_TEMPLATES_V2_CREATED.strip(),
+        ):
+            cfg["templates"]["created"] = DEFAULT_TEMPLATES["created"]
+        if str(cfg["templates"].get("completed") or "").strip() in (
+            _LEGACY_TEMPLATES_V1["completed"].strip(),
+            _LEGACY_TEMPLATES_V2_COMPLETED.strip(),
+        ):
+            cfg["templates"]["completed"] = DEFAULT_TEMPLATES["completed"]
         cfg["_refill_v2_migrated"] = True
         cfg["lot_ids"] = _normalize_lot_ids(cfg.get("lot_ids"))
         cfg["processed_orders"] = [
@@ -438,6 +484,7 @@ class AutoSmmPlugin(BasePlugin):
             "auto_recreate_partial",
             "auto_refill",
             "refill_command_enabled",
+            "require_order_id_in_cmd",
             "notify_tg",
             "notify_new_order",
             "notify_error_order",
@@ -721,15 +768,19 @@ class AutoSmmPlugin(BasePlugin):
         status_cmd = "статус" if slot == "api1" else "инфо"
         refill_cmd = str(self.config.get("refill_command") or "!рефилл").strip() or "!рефилл"
         refill_enabled = bool(self.config.get("refill_command_enabled", True))
+        oid_disp = str(rec.get("order_id") or "").lstrip("#").strip()
+        oid_suffix = f" {oid_disp}" if oid_disp else ""
         refill_hint_block = (
             f"\n\n📌 Команды в этом чате (после запуска):\n"
-            f"• {refill_cmd} — запросить докрутку (рефилл), если будут списания\n"
-            f"• !{status_cmd} — проверить статус и остаток"
+            f"• {refill_cmd}{oid_suffix} — запросить докрутку (рефилл), если будут списания\n"
+            f"• !{status_cmd}{oid_suffix} — проверить статус и остаток"
             if refill_enabled
-            else f"\n\n📌 Статус выполнения: !{status_cmd}"
+            else f"\n\n📌 Статус выполнения: !{status_cmd}{oid_suffix}"
         )
         refill_after_block = (
-            f"\n\n♻️ Если появятся списания и по услуге действует гарантия — напишите в этот чат: {refill_cmd}"
+            f"\n\n♻️ Если появятся списания и по услуге действует гарантия — напишите в этот чат:\n"
+            f"• {refill_cmd}{oid_suffix} — запросить докрутку (рефилл)\n"
+            f"• !{status_cmd}{oid_suffix} — проверить статус"
             if refill_enabled
             else ""
         )
@@ -985,12 +1036,17 @@ class AutoSmmPlugin(BasePlugin):
                 self._add_log(f"Заказ #{oid}: ошибка — {rec['error']}", "ERROR")
                 return rec
 
-            if self.config.get("notify_balance_before"):
-                try:
-                    b = await cli.get_balance()
-                    await self._notify_tg(f"💰 <b>AutoSMM ({slot.upper()})</b> баланс до заказа #{html.escape(oid)}: <code>{b['balance']} {html.escape(b['currency'])}</code>")
-                except Exception:
-                    pass
+            notify_bal_before = bool(self.config.get("notify_balance_before"))
+            bal_before_task: asyncio.Task | None = None
+            if notify_bal_before:
+                async def _notify_bal_before_bg() -> None:
+                    try:
+                        b = await cli.get_balance()
+                        await self._notify_tg(f"💰 <b>AutoSMM ({slot.upper()})</b> баланс до заказа #{html.escape(oid)}: <code>{b['balance']} {html.escape(b['currency'])}</code>")
+                    except Exception:
+                        pass
+
+                bal_before_task = asyncio.create_task(_notify_bal_before_bg())
 
             rec["status"] = "processing"
             rec["error"] = ""
@@ -1010,10 +1066,12 @@ class AutoSmmPlugin(BasePlugin):
                 if cid and not oid.startswith("MANUAL"):
                     await self._send_fp_chat(cid, f"❌ Ошибка при создании заказа накрутки: {err_str}", account)
                 if self.config.get("notify_error_order", True):
-                    await self._notify_tg(
-                        f"❌ <b>AutoSMM: ошибка создания #{html.escape(oid)}</b>\n"
-                        f"Сервис: <code>{slot.upper()} / {service_id}</code>\n"
-                        f"Причина: <code>{html.escape(err_str)}</code>"
+                    asyncio.create_task(
+                        self._notify_tg(
+                            f"❌ <b>AutoSMM: ошибка создания #{html.escape(oid)}</b>\n"
+                            f"Сервис: <code>{slot.upper()} / {service_id}</code>\n"
+                            f"Причина: <code>{html.escape(err_str)}</code>"
+                        )
                     )
                 if self.config.get("auto_refund_on_error") and not oid.startswith("MANUAL"):
                     if await self._refund_fp_order(oid, account):
@@ -1022,30 +1080,11 @@ class AutoSmmPlugin(BasePlugin):
                         self._add_log(f"Заказ #{oid}: выполнен автовозврат средств")
                 return rec
 
-            # Успешное создание заказа на SMM-панели
+            # Успешное создание заказа на SMM-панели — сразу отвечаем покупателю, не задерживаясь на статистике и Telegram
             rec["smm_order_id"] = smm_id
             rec["status"] = "in_progress"
             rec["remains"] = amount
             rec["updated_at"] = int(time.time())
-
-            # Пробуем сразу получить цену с панели и баланс
-            try:
-                st = await cli.get_order_status(smm_id)
-                rec["charge"] = float(st.get("charge") or 0.0)
-                rec["start_count"] = int(st.get("start_count") or 0)
-                rec["remains"] = int(st.get("remains") or amount)
-                rec["smm_status"] = str(st.get("status") or "Pending")
-                bal = await cli.get_balance()
-                self._last_balances[slot] = bal
-                rec["smm_currency"] = bal.get("currency") or st.get("currency") or "USD"
-                rec["profit_rub"] = await self._calc_profit_rub(
-                    float(rec.get("price") or 0.0),
-                    float(rec["charge"]),
-                    str(rec["smm_currency"]),
-                )
-            except Exception:
-                pass
-
             self._persist_all()
             self._add_log(f"Заказ #{oid}: запущена накрутка SMM #{smm_id} (сервис {service_id}, кол-во {amount})")
 
@@ -1054,13 +1093,41 @@ class AutoSmmPlugin(BasePlugin):
                     rec["created_sent"] = True
                     self._persist_all()
 
+            async def _fetch_bal_and_status() -> None:
+                if bal_before_task is not None:
+                    try:
+                        await bal_before_task
+                    except Exception:
+                        pass
+                try:
+                    st, bal = await asyncio.gather(
+                        cli.get_order_status(smm_id),
+                        cli.get_balance(),
+                    )
+                    rec["charge"] = float(st.get("charge") or 0.0)
+                    rec["start_count"] = int(st.get("start_count") or 0)
+                    rec["remains"] = int(st.get("remains") or amount)
+                    rec["smm_status"] = str(st.get("status") or "Pending")
+                    self._last_balances[slot] = bal
+                    rec["smm_currency"] = bal.get("currency") or st.get("currency") or "USD"
+                    rec["profit_rub"] = await self._calc_profit_rub(
+                        float(rec.get("price") or 0.0),
+                        float(rec["charge"]),
+                        str(rec["smm_currency"]),
+                    )
+                    self._persist_all()
+                except Exception:
+                    pass
+
+            await _fetch_bal_and_status()
+
             if self.config.get("notify_new_order", True):
                 bal_txt = ""
                 if self.config.get("notify_balance_after", True) and isinstance(self._last_balances.get(slot), dict):
                     b_info = self._last_balances[slot]
                     if "balance" in b_info:
                         bal_txt = f"\n💰 Остаток {slot.upper()}: <code>{b_info['balance']} {html.escape(str(b_info.get('currency') or ''))}</code>"
-                await self._notify_tg(
+                tg_coro = self._notify_tg(
                     f"✅ <b>AutoSMM: создан заказ</b>\n\n"
                     f"🆔 FunPay: <code>#{html.escape(oid)}</code> | SMM: <code>{html.escape(smm_id)}</code>\n"
                     f"👤 Покупатель: <code>{html.escape(str(rec.get('buyer_username') or '—'))}</code>\n"
@@ -1068,6 +1135,13 @@ class AutoSmmPlugin(BasePlugin):
                     f"💵 Сумма: <code>{rec.get('price') or 0} ₽</code> | Прибыль: <code>{rec.get('profit_rub') or 0} ₽</code>\n"
                     f"🔗 Ссылка: <code>{html.escape(link)}</code>{bal_txt}"
                 )
+                bg_set = getattr(self, "_bg_tasks", None)
+                if bg_set is None:
+                    bg_set = set()
+                    self._bg_tasks = bg_set
+                t_bg = asyncio.create_task(tg_coro)
+                bg_set.add(t_bg)
+                t_bg.add_done_callback(bg_set.discard)
             return rec
 
     async def manual_create_order(self, service_id: int, link: str, quantity: int, api_slot: str = "api1") -> dict[str, Any]:
@@ -1511,43 +1585,93 @@ class AutoSmmPlugin(BasePlugin):
                 self._add_log(f"Заказ #{oid}: чат покупателя {buyer} пока не найден/ошибка отправки (cid={cid}), повторим автоматически", "WARN")
 
     @staticmethod
-    def _resolve_buyer_order(my_orders: list[dict[str, Any]], raw_arg: str) -> tuple[dict[str, Any] | None, str]:
-        """Подбирает конкретный заказ покупателя по SMM ID, FunPay ID, ID услуги, ссылке или названию."""
-        if not my_orders:
-            return None, "none"
-        arg = str(raw_arg or "").strip()
-        if not arg:
-            return (my_orders[0], "exact") if len(my_orders) == 1 else (None, "ambiguous")
+    def _cmd_status_label(rec: dict[str, Any]) -> str:
+        st = str(rec.get("status") or "").lower()
+        mapping = {
+            "await_link": "Ждёт ссылку",
+            "await_confirm": "Ждёт +",
+            "pending": "В очереди",
+            "processing": "Запускается",
+            "in_progress": "В работе",
+            "completed": "Выполнен",
+            "partial": "Частично",
+            "canceled": "Отменён",
+            "refunded": "Возврат",
+            "failed": "Ошибка",
+        }
+        return mapping.get(st, st or "—")
 
-        clean = arg.lstrip("#").strip()
+    @staticmethod
+    def _format_cmd_order_line(idx: int, rec: dict[str, Any], cmd_prefix: str) -> str:
+        oid = str(rec.get("order_id") or "").lstrip("#").strip()
+        title = str(rec.get("service_name") or rec.get("description") or "Услуга").strip()[:36]
+        amt = rec.get("amount") or 0
+        link_short = str(rec.get("link") or "").replace("https://", "").replace("http://", "").strip()
+        if len(link_short) > 32:
+            link_short = link_short[:30] + "…"
+        link_part = f" · {link_short}" if link_short else ""
+        smm_part = f" (SMM #{rec['smm_order_id']})" if rec.get("smm_order_id") else ""
+        st_ru = AutoSmmPlugin._cmd_status_label(rec)
+        return f"{idx}) {cmd_prefix} {oid} — {title} · {amt} шт.{link_part} · {st_ru}{smm_part}"
+
+    @staticmethod
+    def _resolve_buyer_order(
+        my_orders: list[dict[str, Any]],
+        raw_arg: str,
+        *,
+        require_order_id: bool = False,
+        last_choices: list[str] | None = None,
+    ) -> tuple[dict[str, Any] | None, str, list[dict[str, Any]]]:
+        """Подбирает конкретный заказ покупателя по FunPay ID, SMM ID, индексу, услуге, ссылке или названию."""
+        if not my_orders:
+            return None, "none", []
+        arg = str(raw_arg or "").strip()
+        # Снимаем лишние слова "заказ #..." / "order ..." в начале аргумента
+        arg = re.sub(r"^(?:заказ|order|id|№)\s*[:#-]?\s*", "", arg, flags=re.IGNORECASE).strip()
+        if not arg:
+            if require_order_id:
+                return None, "need_order_id", my_orders
+            return (my_orders[0], "exact", [my_orders[0]]) if len(my_orders) == 1 else (None, "ambiguous", my_orders)
+
+        clean = arg.lstrip("#№").strip()
         low = clean.lower()
 
-        # 1. Точное совпадение по SMM ID
-        for r in my_orders:
-            if str(r.get("smm_order_id") or "").lstrip("#").strip() == clean:
-                return r, "exact"
-        # 2. Точное совпадение по FunPay Order ID
+        # 1. Точное совпадение по FunPay Order ID (#TWYXFXJQ / TWYXFXJQ)
         for r in my_orders:
             if str(r.get("order_id") or "").lstrip("#").strip().lower() == low:
-                return r, "exact"
+                return r, "exact", [r]
+        # 2. Точное совпадение по SMM ID
+        for r in my_orders:
+            if str(r.get("smm_order_id") or "").lstrip("#").strip() == clean:
+                return r, "exact", [r]
         # 3. Совпадение по ID услуги (Service ID на сайте)
         if clean.isdigit():
             by_svc = [r for r in my_orders if int(r.get("service_id") or 0) == int(clean)]
             if len(by_svc) == 1:
-                return by_svc[0], "exact"
+                return by_svc[0], "exact", by_svc
             if len(by_svc) > 1:
-                return by_svc[0], "exact"
+                return None, "ambiguous", by_svc
+            # 3б. Если передан номер из последнего списка (1..len(last_choices))
+            num = int(clean)
+            if last_choices and 1 <= num <= len(last_choices):
+                picked_oid = str(last_choices[num - 1]).lstrip("#").strip().lower()
+                for r in my_orders:
+                    if str(r.get("order_id") or "").lstrip("#").strip().lower() == picked_oid:
+                        return r, "exact", [r]
         # 4. Совпадение по ссылке или названию услуги / лота
         matched = [
             r for r in my_orders
             if low in f"{r.get('link') or ''} {r.get('service_name') or ''} {r.get('description') or ''}".lower()
         ]
-        if matched:
-            return matched[0], "exact"
-        return None, "not_found"
+        if len(matched) == 1:
+            return matched[0], "exact", matched
+        if len(matched) > 1:
+            return None, "ambiguous", matched
+        return None, "not_found", []
 
     async def _handle_buyer_command(self, cid: int, author: str, text: str, acc: dict[str, Any]) -> bool:
-        parts = text.split(maxsplit=1)
+        norm_text = re.sub(r"^\s*([!/#]+)\s+", r"\1", str(text or "").strip())
+        parts = norm_text.split(maxsplit=1)
         if not parts:
             return False
         cmd = parts[0].lower()
@@ -1556,51 +1680,137 @@ class AutoSmmPlugin(BasePlugin):
         custom_refill = str(self.config.get("refill_command") or "!рефилл").strip().lower()
         refill_cmds = {"!рефилл", "#рефилл", "!refill", "#refill", custom_refill}
         status_cmds = {"!статус", "#статус", "!инфо", "#инфо", "!status", "#status"}
+        list_cmds = {"!заказы", "#заказы", "!моизаказы", "#моизаказы", "!orders", "#orders"}
         is_refill = cmd in refill_cmds
         is_status = cmd in status_cmds
-        if not is_refill and not is_status:
+        is_list = cmd in list_cmds
+        if not is_refill and not is_status and not is_list:
             return False
         if is_refill and not self.config.get("refill_command_enabled", True):
             return False
 
         now_ts = time.time()
-        if now_ts - self._cmd_cooldowns.get(cid, 0.0) < 10.0:
+        cmd_kind = "refill" if is_refill else ("list" if is_list else "status")
+        cd_key = (cid, cmd_kind)
+        if not is_refill and now_ts - self._cmd_cooldowns.get(cd_key, 0.0) < 2.0:
             return True
-        self._cmd_cooldowns[cid] = now_ts
+        if is_refill and not arg and now_ts - self._cmd_cooldowns.get((cid, "refill_empty"), 0.0) < 2.0:
+            return True
 
-        # Ищем заказы строго ЭТОГО чата/покупателя (защита от просмотра и рефилла чужих заказов!)
-        my_orders = sorted(
+        # Ищем все заказы строго ЭТОГО чата/покупателя (защита от просмотра и рефилла чужих заказов!)
+        my_all_orders = sorted(
             [
                 r for r in self.orders.values()
-                if r.get("smm_order_id")
-                and (
+                if (
                     (r.get("buyer_chat_id") and int(r["buyer_chat_id"]) == cid)
                     or (author and str(r.get("buyer_username") or "").lower() == author.lower())
                 )
             ],
-            key=lambda x: int(x.get("created_at") or 0),
+            key=lambda x: (int(x.get("created_at") or 0), int(x.get("updated_at") or 0)),
             reverse=True,
         )
-        target, reason = self._resolve_buyer_order(my_orders, arg)
-        if reason == "ambiguous":
-            cmd_ex = str(self.config.get("refill_command") or "!рефилл") if is_refill else "!статус"
-            lines = [
-                f"• {cmd_ex} {r['smm_order_id']} — "
-                f"{(r.get('service_name') or r.get('description') or 'Услуга')[:40]} "
-                f"(услуга #{r.get('service_id')}, заказ #{r.get('order_id')})"
-                for r in my_orders[:8]
-            ]
+
+        refill_cmd_disp = str(self.config.get("refill_command") or "!рефилл").strip() or "!рефилл"
+
+        if is_list:
+            self._cmd_cooldowns[cd_key] = now_ts
+            if not my_all_orders:
+                await self._send_fp_chat(cid, "⚠️ В этом чате пока нет ваших заказов накрутки.", acc)
+                return True
+            shown = my_all_orders[:8]
+            self._last_cmd_choices[cid] = (now_ts, [str(r.get("order_id") or "") for r in shown])
+            lines = [self._format_cmd_order_line(idx, r, "!статус") for idx, r in enumerate(shown, 1)]
+            extra_note = f"\nПоказаны последние {len(shown)} из {len(my_all_orders)} заказов." if len(my_all_orders) > len(shown) else ""
+            first_oid = str(shown[0].get("order_id") or "").lstrip("#").strip()
             await self._send_fp_chat(
                 cid,
-                "📋 У вас несколько заказов — уточните, какой именно (укажите ID накрутки, ID услуги или название):\n" + "\n".join(lines),
+                f"📋 Ваши заказы ({len(my_all_orders)} шт.):\n\n"
+                + "\n".join(lines)
+                + extra_note
+                + f"\n\n💡 Проверка статуса: !статус {first_oid}"
+                + (f"\n♻️ Рефилл (если есть списания): {refill_cmd_disp} {first_oid}" if self.config.get("refill_command_enabled", True) else ""),
+                acc,
+            )
+            return True
+
+        # Без аргумента для !рефилл сначала рассматриваем заказы, уже запущенные в SMM
+        smm_orders = [r for r in my_all_orders if r.get("smm_order_id")]
+        search_pool = my_all_orders if arg else (smm_orders if (is_refill and smm_orders) else my_all_orders)
+
+        saved_ts, saved_list = self._last_cmd_choices.get(cid, (0.0, []))
+        active_choices = saved_list if (now_ts - saved_ts) < 600.0 else []
+        strict_order_id = bool(self.config.get("require_order_id_in_cmd", False))
+
+        target, reason, candidates = self._resolve_buyer_order(
+            search_pool,
+            arg,
+            require_order_id=strict_order_id,
+            last_choices=active_choices,
+        )
+        if is_refill and reason == "ambiguous" and candidates:
+            refillable = [r for r in candidates if r.get("smm_order_id")]
+            if len(refillable) == 1 and not strict_order_id:
+                target, reason, candidates = refillable[0], "exact", refillable
+            elif refillable:
+                candidates = refillable
+        if reason in ("ambiguous", "need_order_id"):
+            if is_refill and not arg:
+                self._cmd_cooldowns[(cid, "refill_empty")] = now_ts
+            cmd_ex = refill_cmd_disp if is_refill else "!статус"
+            shown = (candidates or search_pool)[:8]
+            self._last_cmd_choices[cid] = (now_ts, [str(r.get("order_id") or "") for r in shown])
+            lines = [self._format_cmd_order_line(idx, r, cmd_ex) for idx, r in enumerate(shown, 1)]
+            first_oid = str(shown[0].get("order_id") or "").lstrip("#").strip()
+            first_smm = str(shown[0].get("smm_order_id") or "").strip()
+            smm_hint = f" или SMM ID ({cmd_ex} {first_smm})" if first_smm else ""
+            header = (
+                "📌 Укажите номер заказа после команды:"
+                if reason == "need_order_id" and len(shown) == 1
+                else f"📋 Найдено заказов: {len(candidates or search_pool)} — уточните, какой именно:"
+            )
+            await self._send_fp_chat(
+                cid,
+                f"{header}\n\n"
+                + "\n".join(lines)
+                + f"\n\n💡 Напишите: {cmd_ex} {first_oid}, номер из списка ({cmd_ex} 1){smm_hint}.",
                 acc,
             )
             return True
         if not target:
-            await self._send_fp_chat(cid, "⚠️ Не найден ваш заказ накрутки по указанным данным.", acc)
+            if not my_all_orders:
+                await self._send_fp_chat(cid, "⚠️ В этом чате пока нет ваших заказов накрутки.", acc)
+            else:
+                cmd_ex = refill_cmd_disp if is_refill else "!статус"
+                sample_oid = str(my_all_orders[0].get("order_id") or "").lstrip("#").strip()
+                await self._send_fp_chat(
+                    cid,
+                    f"⚠️ Заказ по «{arg}» не найден среди ваших покупок в этом чате.\n"
+                    f"Проверьте список ваших заказов командой !заказы или укажите номер заказа (напр. {cmd_ex} {sample_oid}).",
+                    acc,
+                )
             return True
 
-        smm_id = str(target["smm_order_id"])
+        fp_oid = str(target.get("order_id") or "").lstrip("#").strip()
+        smm_id = str(target.get("smm_order_id") or "").strip()
+
+        # Если заказ есть на FunPay, но ещё не запущен на SMM-панели — даём точный ответ именно по этому заказу!
+        if not smm_id:
+            st_cur = str(target.get("status") or "").lower()
+            if st_cur == "await_link":
+                await self._send_fp_chat(cid, f"⏳ Заказ #{fp_oid} оплачен и ждёт вашу ссылку — отправьте её одним сообщением.", acc)
+            elif st_cur == "await_confirm":
+                await self._send_fp_chat(cid, f"⏳ Заказ #{fp_oid}: ссылка получена ({target.get('link') or ''}) — отправьте + для старта или - для отмены.", acc)
+            elif st_cur == "refunded":
+                await self._send_fp_chat(cid, f"↩️ По заказу #{fp_oid} уже выполнен возврат средств.", acc)
+            elif st_cur == "canceled":
+                await self._send_fp_chat(cid, f"❌ Заказ #{fp_oid} отменён.", acc)
+            elif st_cur == "failed":
+                err_note = str(target.get("error") or "ошибка запуска на панели")
+                await self._send_fp_chat(cid, f"❌ Заказ #{fp_oid} не удалось запустить: {err_note}", acc)
+            else:
+                await self._send_fp_chat(cid, f"🔄 Заказ #{fp_oid} сейчас передаётся в работу, повторите через пару секунд.", acc)
+            return True
+
         slot = self._resolve_active_slot(target.get("api_slot"))
         cli = self._client(slot)
         svc_id = target.get("service_id")
@@ -1608,44 +1818,55 @@ class AutoSmmPlugin(BasePlugin):
         svc_label = f"#{svc_id} ({svc_name})" if svc_name else f"#{svc_id}"
 
         if is_refill:
+            order_cd_key = (cid, "refill_order", fp_oid)
+            if now_ts - self._cmd_cooldowns.get(order_cd_key, 0.0) < 10.0:
+                await self._send_fp_chat(cid, f"⏳ Рефилл по заказу #{fp_oid} уже только что запрошен — подождите несколько секунд.", acc)
+                return True
+            self._cmd_cooldowns[order_cd_key] = now_ts
             if target.get("refill_supported") is False:
-                await self._send_fp_chat(cid, f"⚠️ Для услуги {svc_label} рефилл (гарантия докрутки) не поддерживается SMM-панелью.", acc)
+                await self._send_fp_chat(cid, f"⚠️ Для заказа #{fp_oid} (услуга {svc_label}) рефилл не поддерживается SMM-панелью.", acc)
                 return True
             try:
                 await cli.refill_order(smm_id)
                 target["refill_requested_at"] = int(now_ts)
                 self._persist_all()
-                self._add_log(f"Покупатель {author} запросил рефилл заказа #{target.get('order_id')} (SMM #{smm_id}, услуга {svc_label})")
+                self._add_log(f"Покупатель {author} запросил рефилл заказа #{fp_oid} (SMM #{smm_id}, услуга {svc_label})")
                 await self._send_fp_chat(
                     cid,
                     f"✅ Запрос на рефилл отправлен!\n"
-                    f"📦 Заказ #{target.get('order_id')} · SMM #{smm_id}\n"
+                    f"📦 Заказ #{fp_oid} · SMM #{smm_id}\n"
                     f"🎯 Услуга: {svc_label}\n"
                     f"🔗 {target.get('link') or ''}",
                     acc,
                 )
-                await self._notify_tg(
-                    f"♻️ <b>AutoSMM: запрос рефилла от покупателя</b>\n"
-                    f"Заказ: <code>#{html.escape(str(target.get('order_id') or ''))}</code> | SMM: <code>{html.escape(smm_id)}</code>\n"
-                    f"Услуга: <code>{html.escape(svc_label)}</code> ({html.escape(slot.upper())})\n"
-                    f"Покупатель: <code>{html.escape(author or '—')}</code>"
+                asyncio.create_task(
+                    self._notify_tg(
+                        f"♻️ <b>AutoSMM: запрос рефилла от покупателя</b>\n"
+                        f"Заказ: <code>#{html.escape(fp_oid)}</code> | SMM: <code>{html.escape(smm_id)}</code>\n"
+                        f"Услуга: <code>{html.escape(svc_label)}</code> ({html.escape(slot.upper())})\n"
+                        f"Покупатель: <code>{html.escape(author or '—')}</code>"
+                    )
                 )
             except Exception as exc:
-                await self._send_fp_chat(cid, f"🔴 Не удалось выполнить рефилл для услуги {svc_label} (SMM #{smm_id}): {exc}", acc)
+                await self._send_fp_chat(cid, f"🔴 Не удалось выполнить рефилл для заказа #{fp_oid} (SMM #{smm_id}): {exc}", acc)
             return True
 
         try:
+            self._cmd_cooldowns[cd_key] = now_ts
             st = await cli.get_order_status(smm_id)
             start_disp = "*" if int(st.get("start_count") or 0) == 0 else str(st["start_count"])
+            link_line = f"🔗 {target['link']}\n" if target.get("link") else ""
             msg = (
-                f"📈 Статус накрутки #{smm_id} (услуга {svc_label})\n"
+                f"📈 Статус заказа #{fp_oid} (SMM #{smm_id})\n"
+                f"🎯 Услуга: {svc_label}\n"
+                f"{link_line}"
                 f"• Статус: {st['status']}\n"
                 f"• Было: {start_disp}\n"
                 f"• Осталось выполнить: {st['remains']}"
             )
             await self._send_fp_chat(cid, msg, acc)
         except Exception:
-            await self._send_fp_chat(cid, f"🔴 Не удалось получить статус заказа #{smm_id}.", acc)
+            await self._send_fp_chat(cid, f"🔴 Не удалось получить статус заказа #{fp_oid} (SMM #{smm_id}).", acc)
         return True
 
     async def _handle_chat_message(self, data: dict[str, Any], acc: dict[str, Any]) -> None:

@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import inspect
 import json
@@ -174,9 +175,13 @@ class PluginManager:
     async def dispatch_event(self, data: dict[str, Any]) -> None:
         if not self.is_licensed:
             return
-        for plugin in self.plugins:
-            if plugin.name in self.running_plugins:
-                await self._safe_call(plugin, "on_event", data)
+        tasks = [
+            self._safe_call(plugin, "on_event", data)
+            for plugin in self.plugins
+            if plugin.name in self.running_plugins
+        ]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def on_event(self, data: dict[str, Any]) -> None:
         await self.dispatch_event(data)

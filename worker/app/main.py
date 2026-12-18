@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import tarfile
 import time
+from typing import Any
 
 import httpx
 import socketio
@@ -61,13 +62,58 @@ from app.sockets import emit_log, sio
 from app.tg_notify_bot import forward_chat_to_sync_topic, tg_notify_bot_loop
 
 logger = logging.getLogger(__name__)
-WORKER_VERSION = "1.1.22"
+WORKER_VERSION = "1.1.26"
 plugin_manager = PluginManager(plugins_dir=settings.plugins_dir)
 LICENSE_CHECK_INTERVAL_SECONDS = 600
-FUNPAY_SYNC_INTERVAL_SECONDS = 30
+FUNPAY_SYNC_INTERVAL_SECONDS = 45
+
+_FUNPAY_RUNNER_CHAT_WAKE = asyncio.Event()
+_FUNPAY_RUNNER_ORDER_WAKE = asyncio.Event()
+_RUNNER_LAST_OK_AT: float = 0.0
+_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_bg(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+def _runner_idle_sec(fast_runner_sec: float = 30.0, fallback_sec: float = 8.0) -> float:
+    """Если быстрый поллер /runner/ активен, реже делаем тяжёлые HTML-сверки; иначе 8с."""
+    if _RUNNER_LAST_OK_AT > 0 and (time.monotonic() - _RUNNER_LAST_OK_AT) < 35.0:
+        return float(fast_runner_sec)
+    return float(fallback_sec)
+
+
+async def _wait_funpay_wake(event: asyncio.Event, base_sec: float) -> None:
+    """Спит до следующего события /runner/ или истечения base_sec (учитывая 429-бэкофф)."""
+    if _should_skip_funpay_cycle():
+        await _sleep_funpay_loop(base_sec)
+        event.clear()
+        return
+    if event.is_set():
+        event.clear()
+        await asyncio.sleep(0.05)
+        return
+    try:
+        await asyncio.wait_for(event.wait(), timeout=float(base_sec))
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        event.clear()
+
+
+async def _emit_stats_update_bg() -> None:
+    try:
+        async with async_session_factory() as sdb:
+            await sio.emit("stats_update", await compute_stats_summary(sdb, "week"))
+    except Exception:
+        pass
 
 _FUNPAY_BACKOFF_UNTIL = 0.0
 _FUNPAY_BACKOFF_STREAK = 0
+_FUNPAY_LAST_BACKOFF_AT = 0.0
 _SEEN_PROXY_EPOCH = 0
 
 
@@ -92,36 +138,42 @@ def _is_funpay_throttle_or_conn_error(exc: Exception) -> tuple[bool, bool]:
 
 
 def _register_funpay_backoff(exc: Exception) -> tuple[bool, float]:
-    """Ставит общую защитную паузу для всех циклов синхронизации FunPay и circuit breaker."""
-    global _FUNPAY_BACKOFF_UNTIL, _FUNPAY_BACKOFF_STREAK
+    """Ставит общую защитную паузу для всех циклов синхронизации FunPay без каскадного умножения от параллельных потоков."""
+    global _FUNPAY_BACKOFF_UNTIL, _FUNPAY_BACKOFF_STREAK, _FUNPAY_LAST_BACKOFF_AT
     from app.funpay_session import funpay_cooldown_left, report_funpay_error  # noqa: PLC0415
 
     is_429, is_conn = _is_funpay_throttle_or_conn_error(exc)
     if not (is_429 or is_conn):
         return False, 0.0
+    now_mono = time.monotonic()
+    # Если пауза уже активна или недавно выставлена другой корутиной (в ту же волну <= 12с),
+    # не увеличиваем _FUNPAY_BACKOFF_STREAK повторно.
+    if now_mono < _FUNPAY_BACKOFF_UNTIL or (now_mono - _FUNPAY_LAST_BACKOFF_AT) < 12.0:
+        return is_429, max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono)
     rep_429, rep_cd = report_funpay_error(exc)
     is_429 = is_429 or rep_429
+    _FUNPAY_LAST_BACKOFF_AT = now_mono
     _FUNPAY_BACKOFF_STREAK = min(_FUNPAY_BACKOFF_STREAK + 1, 5)
     if is_429:
-        steps = (60.0, 90.0, 150.0, 210.0, 300.0)
-    else:
         steps = (15.0, 30.0, 60.0, 90.0, 120.0)
+    else:
+        steps = (10.0, 20.0, 30.0, 60.0, 90.0)
     delay = max(steps[min(_FUNPAY_BACKOFF_STREAK - 1, len(steps) - 1)], float(rep_cd or funpay_cooldown_left()))
-    now_mono = time.monotonic()
     _FUNPAY_BACKOFF_UNTIL = max(_FUNPAY_BACKOFF_UNTIL, now_mono + delay)
     return is_429, max(0.0, _FUNPAY_BACKOFF_UNTIL - now_mono)
 
 
 def _clear_funpay_backoff() -> None:
-    global _FUNPAY_BACKOFF_STREAK
+    global _FUNPAY_BACKOFF_STREAK, _FUNPAY_LAST_BACKOFF_AT
     from app.funpay_session import reset_funpay_breaker  # noqa: PLC0415
 
     _FUNPAY_BACKOFF_STREAK = 0
+    _FUNPAY_LAST_BACKOFF_AT = 0.0
     reset_funpay_breaker()
 
 
 def _sync_backoff_with_proxy_epoch() -> None:
-    global _FUNPAY_BACKOFF_UNTIL, _FUNPAY_BACKOFF_STREAK, _SEEN_PROXY_EPOCH
+    global _FUNPAY_BACKOFF_UNTIL, _FUNPAY_BACKOFF_STREAK, _FUNPAY_LAST_BACKOFF_AT, _SEEN_PROXY_EPOCH
     from app.funpay_session import get_proxy_epoch  # noqa: PLC0415
 
     ep = get_proxy_epoch()
@@ -129,6 +181,7 @@ def _sync_backoff_with_proxy_epoch() -> None:
         _SEEN_PROXY_EPOCH = ep
         _FUNPAY_BACKOFF_UNTIL = 0.0
         _FUNPAY_BACKOFF_STREAK = 0
+        _FUNPAY_LAST_BACKOFF_AT = 0.0
 
 
 def _should_skip_funpay_cycle() -> bool:
@@ -656,7 +709,7 @@ async def chats_sync_loop() -> None:
     while True:
         try:
             if _should_skip_funpay_cycle():
-                await _sleep_funpay_loop(10)
+                await _sleep_funpay_loop(2)
                 continue
             async with async_session_factory() as db:
                 acc_res = await db.execute(
@@ -802,53 +855,22 @@ async def chats_sync_loop() -> None:
                                     )
 
                                 if is_sys_msg:
+                                    low_sys = (m_text or "").lower()
+                                    if any(
+                                        kw in low_sys
+                                        for kw in ("оплатил заказ", "подтвердил", "вернул деньги", "отзыв")
+                                    ):
+                                        _FUNPAY_RUNNER_ORDER_WAKE.set()
                                     continue
 
-                                ch_evt = {
-                                    **ch,
-                                    "last_message": m_text,
-                                    "msg_id": str(m.get("id") or ""),
-                                    "author": m_author,
-                                }
-                                await sio.emit("chat_message", ch_evt)
-                                await forward_chat_to_sync_topic(cid, m_author, m_text)
-                                acc_name = getattr(acc, "username", None) or f"#{acc.id}"
-                                msg_kb = {
-                                    "inline_keyboard": [
-                                        [
-                                            {"text": "💬 Ответить", "callback_data": f"fp_reply:{acc.id}:{cid}"},
-                                            {"text": "📋 Шаблоны", "callback_data": f"fp_tpl:{acc.id}:{cid}"},
-                                        ],
-                                        [{"text": "📜 История", "callback_data": f"fp_hist:{acc.id}:{cid}"}],
-                                    ]
-                                }
-                                lower_msg = m_text.lower()
-                                norm_msg = _normalize_bang_commands(m_text)
-                                if "!позвать" in norm_msg or "!зов" in norm_msg:
-                                    await send_tg_event(
-                                        "call_seller",
-                                        f"📣 Вызов продавца\n"
-                                        f"────────────────────\n"
-                                        f"✉️ От: {m_author}\n"
-                                        f"👤 Аккаунт: {acc_name}\n"
-                                        f"💬 Чат: #{cid}\n\n"
-                                        f"💬 Текст: {m_text}",
-                                        reply_markup=msg_kb,
-                                    )
-                                else:
-                                    await send_tg_event(
-                                        "message",
-                                        f"📥 Новое сообщение\n"
-                                        f"────────────────────\n"
-                                        f"✉️ От: {m_author}\n"
-                                        f"👤 Аккаунт: {acc_name}\n"
-                                        f"💬 Чат: #{cid}\n\n"
-                                        f"💬 Текст: {m_text}",
-                                        reply_markup=msg_kb,
-                                    )
                                 await plugin_manager.dispatch_event({
                                     "type": "new_message",
-                                    "chat": ch_evt,
+                                    "chat": {
+                                        **ch,
+                                        "last_message": m_text,
+                                        "msg_id": str(m.get("id") or ""),
+                                        "author": m_author,
+                                    },
                                     "is_my_purchase_chat": is_purchase_chat,
                                     # Если Cardinal уже приветствует в этом аккаунте — плагин
                                     # не должен приветствовать повторно (иначе два сообщения).
@@ -860,6 +882,51 @@ async def chats_sync_loop() -> None:
                                         "user_agent": acc.user_agent,
                                     },
                                 })
+                                ch_evt = {
+                                    **ch,
+                                    "last_message": m_text,
+                                    "msg_id": str(m.get("id") or ""),
+                                    "author": m_author,
+                                }
+                                await sio.emit("chat_message", ch_evt)
+                                _spawn_bg(forward_chat_to_sync_topic(cid, m_author, m_text))
+                                acc_name = getattr(acc, "funpay_username", None) or f"#{acc.id}"
+                                msg_kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {"text": "💬 Ответить", "callback_data": f"fp_reply:{acc.id}:{cid}"},
+                                            {"text": "📋 Шаблоны", "callback_data": f"fp_tpl:{acc.id}:{cid}"},
+                                        ],
+                                        [{"text": "📜 История", "callback_data": f"fp_hist:{acc.id}:{cid}"}],
+                                    ]
+                                }
+                                norm_msg = _normalize_bang_commands(m_text)
+                                if "!позвать" in norm_msg or "!зов" in norm_msg:
+                                    _spawn_bg(
+                                        send_tg_event(
+                                            "call_seller",
+                                            f"📣 Вызов продавца\n"
+                                            f"────────────────────\n"
+                                            f"✉️ От: {m_author}\n"
+                                            f"👤 Аккаунт: {acc_name}\n"
+                                            f"💬 Чат: #{cid}\n\n"
+                                            f"💬 Текст: {m_text}",
+                                            reply_markup=msg_kb,
+                                        )
+                                    )
+                                else:
+                                    _spawn_bg(
+                                        send_tg_event(
+                                            "message",
+                                            f"📥 Новое сообщение\n"
+                                            f"────────────────────\n"
+                                            f"✉️ От: {m_author}\n"
+                                            f"👤 Аккаунт: {acc_name}\n"
+                                            f"💬 Чат: #{cid}\n\n"
+                                            f"💬 Текст: {m_text}",
+                                            reply_markup=msg_kb,
+                                        )
+                                    )
                                 # Legacy-автоответы по ключевым словам отключены:
                                 # их заменяет плагин AutoResponder (гибче: режимы, кулдауны, команды).
                                 # Правила в БД остаются, но больше не дублируют ответы.
@@ -895,7 +962,7 @@ async def chats_sync_loop() -> None:
                 )
             else:
                 await emit_log("error", f"Ошибка синхронизации чатов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await _sleep_funpay_loop(10)
+        await _wait_funpay_wake(_FUNPAY_RUNNER_CHAT_WAKE, _runner_idle_sec(30.0, 8.0))
 
 
 async def lots_sync_loop() -> None:
@@ -993,7 +1060,7 @@ async def orders_sync_loop() -> None:
     while True:
         try:
             if _should_skip_funpay_cycle():
-                await _sleep_funpay_loop(10)
+                await _sleep_funpay_loop(2)
                 continue
             async with async_session_factory() as db:
                 accounts = (
@@ -1051,35 +1118,6 @@ async def orders_sync_loop() -> None:
                             db.add(rec)
                             await db.commit()
                             if not is_initial_seed:
-                                await sio.emit("new_order", o)
-                                await sio.emit("stats_update", await compute_stats_summary(db, "week"))
-                                acc_name = getattr(acc, "username", None) or f"#{acc.id}"
-                                order_kb = {
-                                    "inline_keyboard": [
-                                        [
-                                            {"text": "✅ OK", "callback_data": f"fp_order_ok:{acc.id}:{oid}"},
-                                            {"text": "↩️ Возврат", "callback_data": f"fp_order_refund:{acc.id}:{oid}"},
-                                        ]
-                                    ]
-                                }
-                                await send_tg_event(
-                                    "order",
-                                    f"🎢 Новый заказ #{oid}\n"
-                                    f"────────────────────\n"
-                                    f"👤 Аккаунт: {acc_name}\n"
-                                    f"🛒 Покупатель: {o.get('buyer', '—')}\n"
-                                    f"📦 Товар: {o.get('description', '')}\n"
-                                    f"💰 Сумма: {o.get('price', 0)}",
-                                    reply_markup=order_kb,
-                                )
-                                await emit_log(
-                                    "info",
-                                    f"Новый заказ #{oid}: {o.get('description', '')} ({o.get('price', 0)} ₽)",
-                                    plugin="FunPay",
-                                    category="services",
-                                    account=acc.funpay_username,
-                                    dedupe_sec=0.0,
-                                )
                                 await plugin_manager.dispatch_event({
                                     "type": "new_order",
                                     "order": o,
@@ -1090,6 +1128,37 @@ async def orders_sync_loop() -> None:
                                         "user_agent": acc.user_agent,
                                     },
                                 })
+                                await sio.emit("new_order", o)
+                                _spawn_bg(_emit_stats_update_bg())
+                                acc_name = getattr(acc, "funpay_username", None) or f"#{acc.id}"
+                                order_kb = {
+                                    "inline_keyboard": [
+                                        [
+                                            {"text": "✅ OK", "callback_data": f"fp_order_ok:{acc.id}:{oid}"},
+                                            {"text": "↩️ Возврат", "callback_data": f"fp_order_refund:{acc.id}:{oid}"},
+                                        ]
+                                    ]
+                                }
+                                _spawn_bg(
+                                    send_tg_event(
+                                        "order",
+                                        f"🎢 Новый заказ #{oid}\n"
+                                        f"────────────────────\n"
+                                        f"👤 Аккаунт: {acc_name}\n"
+                                        f"🛒 Покупатель: {o.get('buyer', '—')}\n"
+                                        f"📦 Товар: {o.get('description', '')}\n"
+                                        f"💰 Сумма: {o.get('price', 0)}",
+                                        reply_markup=order_kb,
+                                    )
+                                )
+                                await emit_log(
+                                    "info",
+                                    f"Новый заказ #{oid}: {o.get('description', '')} ({o.get('price', 0)} ₽)",
+                                    plugin="FunPay",
+                                    category="services",
+                                    account=acc.funpay_username,
+                                    dedupe_sec=0.0,
+                                )
                         else:
                             old_st = (rec.status or "").upper()
                             new_st = (o["status"] or "").upper()
@@ -1191,7 +1260,183 @@ async def orders_sync_loop() -> None:
                 )
             else:
                 await emit_log("error", f"Ошибка синхронизации заказов FunPay: {exc}", plugin="FunPay", category="services", dedupe_sec=120.0)
-        await _sleep_funpay_loop(10)
+        await _wait_funpay_wake(_FUNPAY_RUNNER_ORDER_WAKE, _runner_idle_sec(30.0, 8.0))
+
+
+class _RunnerRateLimitError(RuntimeError):
+    def __init__(self, status_code: int = 429) -> None:
+        self.status_code = status_code
+        super().__init__(f"FunPay runner HTTP {status_code}")
+
+
+def _poll_funpay_runner_sync(
+    golden_key: str,
+    user_agent: str,
+    chat_tag: str,
+    order_tag: str,
+) -> dict[str, Any]:
+    """Лёгкий AJAX-опрос POST /runner/ (без скачивания HTML заказов/чатов)."""
+    from bs4 import BeautifulSoup  # noqa: PLC0415
+    from app.funpay_session import get_fp_http_session, invalidate_fp_account  # noqa: PLC0415
+
+    sess, csrf, uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=False)
+    if not csrf or not uid:
+        return {"ok": False}
+
+    objects = [
+        {"type": "orders_counters", "id": uid, "tag": order_tag or "00000000", "data": False},
+        {"type": "chat_bookmarks", "id": uid, "tag": chat_tag or "00000000", "data": False},
+    ]
+    headers = {
+        "accept": "*/*",
+        "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "x-requested-with": "XMLHttpRequest",
+        "referer": "https://funpay.com/",
+    }
+    payload = {
+        "objects": json.dumps(objects),
+        "request": False,
+        "csrf_token": csrf,
+    }
+    resp = sess.post("https://funpay.com/runner/", headers=headers, data=payload, timeout=10)
+    if resp.status_code == 429:
+        raise _RunnerRateLimitError(429)
+    if resp.status_code == 403:
+        invalidate_fp_account(golden_key, user_agent)
+        return {"ok": False, "reset": True}
+    if resp.status_code != 200:
+        return {"ok": False}
+
+    data = resp.json() or {}
+    out: dict[str, Any] = {
+        "ok": True,
+        "order_tag": order_tag,
+        "chat_tag": chat_tag,
+        "seller_count": None,
+        "buyer_count": None,
+        "previews": None,
+    }
+    for obj in data.get("objects") or []:
+        otype = obj.get("type")
+        if otype == "orders_counters":
+            if obj.get("tag"):
+                out["order_tag"] = str(obj["tag"])
+            odata = obj.get("data")
+            if isinstance(odata, dict):
+                out["seller_count"] = int(odata.get("seller") or 0)
+                out["buyer_count"] = int(odata.get("buyer") or 0)
+        elif otype == "chat_bookmarks":
+            if obj.get("tag"):
+                out["chat_tag"] = str(obj["tag"])
+            cdata = obj.get("data")
+            if isinstance(cdata, dict) and cdata.get("html"):
+                previews: dict[str, tuple[str, str]] = {}
+                soup = BeautifulSoup(str(cdata["html"]), "html.parser")
+                for item in soup.find_all("a", class_="contact-item"):
+                    cid_str = str(item.get("data-id") or "").strip()
+                    if not cid_str:
+                        continue
+                    msg_el = item.find("div", class_="contact-item-message")
+                    time_el = item.find("div", class_="contact-item-time")
+                    previews[cid_str] = (
+                        msg_el.get_text(" ", strip=True) if msg_el else "",
+                        time_el.get_text(" ", strip=True) if time_el else "",
+                    )
+                out["previews"] = previews
+    return out
+
+
+async def funpay_runner_wake_loop() -> None:
+    """Мгновенно обнаруживает новые заказы и сообщения через /runner/ раз в ~2.5 сек."""
+    global _RUNNER_LAST_OK_AT
+    runner_state: dict[int, dict[str, Any]] = {}
+    await asyncio.sleep(4.5)
+    while True:
+        try:
+            if _should_skip_funpay_cycle():
+                await _sleep_funpay_loop(3.0)
+                continue
+            async with async_session_factory() as db:
+                res = await db.execute(
+                    select(FunPayAccount).where(FunPayAccount.is_active.is_(True))
+                )
+                accounts = res.scalars().all()
+            for acc in accounts:
+                st = runner_state.get(acc.id) or {}
+                try:
+                    poll = await asyncio.to_thread(
+                        _poll_funpay_runner_sync,
+                        acc.golden_key,
+                        acc.user_agent,
+                        str(st.get("chat_tag") or ""),
+                        str(st.get("order_tag") or ""),
+                    )
+                except _RunnerRateLimitError as r_exc:
+                    _register_funpay_backoff(r_exc)
+                    break
+                except Exception as exc:
+                    if "429" in str(exc) or "Too Many Requests" in str(exc):
+                        _register_funpay_backoff(exc)
+                        break
+                    continue
+
+                if poll.get("reset"):
+                    runner_state.pop(acc.id, None)
+                    continue
+                if not poll.get("ok"):
+                    continue
+
+                _RUNNER_LAST_OK_AT = time.monotonic()
+                new_otag = str(poll.get("order_tag") or "")
+                new_ctag = str(poll.get("chat_tag") or "")
+                new_scnt = poll.get("seller_count")
+                new_bcnt = poll.get("buyer_count")
+                new_prev = poll.get("previews")
+
+                if acc.id not in runner_state:
+                    runner_state[acc.id] = {
+                        "order_tag": new_otag,
+                        "chat_tag": new_ctag,
+                        "seller_count": new_scnt,
+                        "buyer_count": new_bcnt,
+                        "previews": new_prev or {},
+                    }
+                    continue
+
+                prev_prev: dict[str, tuple[str, str]] = st.get("previews") or {}
+                order_changed = bool(
+                    (new_otag and st.get("order_tag") and new_otag != st["order_tag"])
+                    or (new_scnt is not None and st.get("seller_count") is not None and new_scnt != st["seller_count"])
+                )
+                chat_changed = bool(
+                    (new_ctag and st.get("chat_tag") and new_ctag != st["chat_tag"])
+                    or (isinstance(new_prev, dict) and new_prev != prev_prev)
+                )
+
+                if isinstance(new_prev, dict):
+                    for cid_k, val_t in new_prev.items():
+                        if val_t != prev_prev.get(cid_k):
+                            low_txt = str(val_t[0] or "").lower()
+                            if any(kw in low_txt for kw in ("оплатил заказ", "подтвердил", "вернул деньги", "отзыв")):
+                                order_changed = True
+                                break
+
+                runner_state[acc.id] = {
+                    "order_tag": new_otag or st.get("order_tag") or "",
+                    "chat_tag": new_ctag or st.get("chat_tag") or "",
+                    "seller_count": new_scnt if new_scnt is not None else st.get("seller_count"),
+                    "buyer_count": new_bcnt if new_bcnt is not None else st.get("buyer_count"),
+                    "previews": new_prev if isinstance(new_prev, dict) else prev_prev,
+                }
+                if order_changed:
+                    _FUNPAY_RUNNER_ORDER_WAKE.set()
+                if chat_changed:
+                    _FUNPAY_RUNNER_CHAT_WAKE.set()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.debug("Runner wake loop error: %s", exc)
+        await asyncio.sleep(2.5)
 
 
 @asynccontextmanager
@@ -1254,6 +1499,7 @@ async def lifespan(fastapi_app: FastAPI):
 
     license_task = asyncio.create_task(license_check_loop(fastapi_app))
     funpay_task = asyncio.create_task(funpay_sync_loop())
+    runner_wake_task = asyncio.create_task(funpay_runner_wake_loop())
     chats_task = asyncio.create_task(chats_sync_loop())
     lots_task = asyncio.create_task(lots_sync_loop())
     orders_task = asyncio.create_task(orders_sync_loop())
@@ -1261,7 +1507,7 @@ async def lifespan(fastapi_app: FastAPI):
     try:
         yield
     finally:
-        bg_tasks = (license_task, funpay_task, chats_task, lots_task, orders_task, tg_notify_task)
+        bg_tasks = (license_task, funpay_task, runner_wake_task, chats_task, lots_task, orders_task, tg_notify_task)
         for task in bg_tasks:
             task.cancel()
         try:
