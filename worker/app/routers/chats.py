@@ -10,7 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cache import get_cache, set_cache
 from app.config import settings
 from app.database import get_db
-from app.funpay_session import get_fp_account, get_fp_http_session, invalidate_fp_account
+from app.funpay_session import (
+    FunPayUnavailable,
+    get_fp_account,
+    get_fp_direct_session,
+    get_fp_http_session,
+    invalidate_fp_account,
+)
 from app.models import AutoReplyRule, ChatCache, FunPayAccount
 from app.security import require_worker_auth
 from app.sockets import sio
@@ -72,11 +78,17 @@ async def _get_active_fp_account(db: AsyncSession) -> FunPayAccount:
 def _sync_chats_from_funpay(golden_key: str, user_agent: str) -> list[dict]:
     from bs4 import BeautifulSoup  # noqa: PLC0415
 
-    sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    try:
+        sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    except FunPayUnavailable:
+        sess, _ = get_fp_direct_session(golden_key, user_agent)
     resp = sess.get("https://funpay.com/chat/", timeout=15)
     if resp.status_code in (401, 403):
-        sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
-        resp = sess.get("https://funpay.com/chat/", timeout=15)
+        try:
+            sess, _csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent, force_refresh=True)
+            resp = sess.get("https://funpay.com/chat/", timeout=15)
+        except Exception:
+            pass
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     parsed: list[dict] = []
@@ -187,7 +199,18 @@ def _send_chat_message_sync(
 ) -> None:
     import json  # noqa: PLC0415
 
-    sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    try:
+        sess, csrf, _uid, _uname = get_fp_http_session(golden_key, user_agent)
+    except FunPayUnavailable:
+        sess, _ = get_fp_direct_session(golden_key, user_agent)
+        csrf = ""
+        try:
+            r_chat = sess.get(f"https://funpay.com/chat/?node={chat_id}", timeout=15)
+            m_csrf = re.search(r'"csrf-token"\s*:\s*"([^"]+)"', r_chat.text)
+            if m_csrf:
+                csrf = m_csrf.group(1)
+        except Exception:
+            pass
     chat_url = f"https://funpay.com/chat/?node={chat_id}"
     data_payload: dict[str, object] = {
         "node": chat_id,
@@ -278,14 +301,26 @@ def _upload_chat_image_sync(
 
 
 def _find_chat_by_username_sync(golden_key: str, user_agent: str, username: str) -> int | None:
-    chats = _sync_chats_from_funpay(golden_key, user_agent)
     target = username.strip().lower()
-    for c in chats:
-        if c["name"].strip().lower() == target:
-            return c["chat_id"]
-    account = get_fp_account(golden_key, user_agent)
-    chat = account.get_chat_by_name(username, make_request=True)
-    return int(getattr(chat, "id", 0)) or None
+    if not target:
+        return None
+    cached = get_cache("chats") or []
+    for c in cached:
+        if isinstance(c, dict) and str(c.get("name") or "").strip().lower() == target and c.get("chat_id"):
+            return int(c["chat_id"])
+    try:
+        chats = _sync_chats_from_funpay(golden_key, user_agent)
+        for c in chats:
+            if c["name"].strip().lower() == target:
+                return c["chat_id"]
+    except Exception:
+        pass
+    try:
+        account = get_fp_account(golden_key, user_agent)
+        chat = account.get_chat_by_name(username, make_request=True)
+        return int(getattr(chat, "id", 0)) or None
+    except Exception:
+        return None
 
 
 @router.get("", response_model=list[ChatItem])

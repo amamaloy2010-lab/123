@@ -74,10 +74,11 @@ def parse_smm_description_tags(text: str) -> tuple[str | None, int | None, int]:
 def clean_order_desc(desc: str) -> tuple[str, int]:
     raw = str(desc or "").strip()
     amount = 1
-    m = re.search(r",\s*(\d+)\s*шт\.?\s*$", raw, re.IGNORECASE)
+    m = re.search(r",\s*(\d+)\s*шт\.?(?=\s*(?:,|$))", raw, re.IGNORECASE)
     if m:
         amount = max(1, int(m.group(1)))
-        raw = raw[: m.start()].strip()
+        raw = (raw[: m.start()] + raw[m.end() :]).strip()
+        raw = re.sub(r"\s*,\s*,+", ",", raw).strip(" ,")
     return raw, amount
 
 

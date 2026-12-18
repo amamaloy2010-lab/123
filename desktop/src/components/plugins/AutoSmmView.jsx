@@ -444,8 +444,8 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
       return;
     }
 
-    // Быстрая локальная проверка: если это конкретный лот #ID и он уже в загруженных 452 лотах — ноль лишних запросов к FunPay
-    const mOffer = rawUrl.match(/(?:offerEdit\?offer=|offer\?id=)(\d+)|^#?(\d{6,})$/i);
+    // Быстрая локальная проверка: если это конкретный лот #ID и он уже в загруженных лотах — ноль запросов к FunPay
+    const mOffer = rawUrl.match(/(?:[?&](?:offer|id)=|offerEdit\?.*?offer=|offer\?.*?id=)(\d+)|^#?(\d{6,})$/i);
     const localOfferId = mOffer ? (mOffer[1] || mOffer[2]) : null;
     if (localOfferId) {
       const cachedHit = availableLots.find((l) => String(l.id) === String(localOfferId));
@@ -2007,11 +2007,33 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                   </div>
                 )}
 
-                {lotModal.linkError && (
-                  <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
-                    {lotModal.linkError}
-                  </div>
-                )}
+                {lotModal.linkError && (() => {
+                  const rawUrl = String(lotModal.linkInput || "").trim();
+                  const mErrOffer = rawUrl.match(/(?:[?&](?:offer|id)=|offerEdit\?.*?offer=|offer\?.*?id=)(\d+)|^#?(\d{6,})$/i);
+                  const fallbackOfferId = mErrOffer ? (mErrOffer[1] || mErrOffer[2]) : null;
+                  return (
+                    <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                      <span>{lotModal.linkError}</span>
+                      {fallbackOfferId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLotModal((m) => ({
+                              ...m,
+                              step: 2,
+                              linkError: "",
+                              linkLots: [{ id: String(fallbackOfferId), title: `Лот #${fallbackOfferId}` }],
+                              selectedLots: [{ id: String(fallbackOfferId), title: `Лот #${fallbackOfferId}` }],
+                            }))
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-cyan-500/40 text-[10px] font-medium text-cyan-300 hover:bg-cyan-500/15 shrink-0"
+                        >
+                          ⚡ Привязать #{fallbackOfferId} без запроса к FunPay →
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="flex items-center justify-between gap-2 pt-1">
                   <span className="text-[11px] text-zinc-400">

@@ -754,12 +754,41 @@ class AutoSmmPlugin(BasePlugin):
         return tpl
 
     # --------------------------------------------------------------- Matching & Delivery
-    def _match_bound_lot(self, order: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
-        desc_raw = str(order.get("description") or "")
-        clean_desc, parsed_amt = clean_order_desc(desc_raw)
+    @staticmethod
+    def _is_placeholder_lot_title(title: str) -> bool:
+        t = str(title or "").strip()
+        return not t or bool(re.fullmatch(r"лот\s*#?\d+", t, re.IGNORECASE))
+
+    @staticmethod
+    def _norm_lot_text(text: str) -> str:
+        s, _ = clean_order_desc(str(text or ""))
+        return re.sub(r"\s+", " ", s.replace("\xa0", " ")).strip().lower()
+
+    def _match_bound_lot(
+        self,
+        order: dict[str, Any],
+        extra_descriptions: list[str] | None = None,
+        extra_lot_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, int]:
+        desc_candidates = [str(order.get("description") or "").strip()]
+        for extra in extra_descriptions or []:
+            ex_s = str(extra or "").strip()
+            if ex_s and ex_s not in desc_candidates:
+                desc_candidates.append(ex_s)
+
+        _, parsed_amt = clean_order_desc(desc_candidates[0])
         count = max(1, int(order.get("amount") or parsed_amt or 1))
-        low_desc = clean_desc.lower()
-        order_lot_id = str(order.get("lot_id") or "").strip()
+        order_lot_id = str(extra_lot_id or order.get("lot_id") or "").strip()
+
+        cached_titles: dict[str, str] = {}
+        try:
+            cached_titles = {
+                str(x.get("id")): str(x.get("title") or x.get("description") or "")
+                for x in self._load_cached_lots()
+                if x.get("id")
+            }
+        except Exception:
+            cached_titles = {}
 
         best_score = 0
         best_lot: dict[str, Any] | None = None
@@ -767,20 +796,156 @@ class AutoSmmPlugin(BasePlugin):
             if not isinstance(item, dict):
                 continue
             lid = str(item.get("id") or "").strip()
-            ltitle = str(item.get("title") or "").strip().lower()
+            candidate_titles: list[str] = []
+            raw_t = str(item.get("title") or "").strip()
+            if raw_t and not self._is_placeholder_lot_title(raw_t):
+                candidate_titles.append(raw_t)
+            cached_t = str(cached_titles.get(lid) or "").strip()
+            if cached_t and not self._is_placeholder_lot_title(cached_t) and cached_t not in candidate_titles:
+                candidate_titles.append(cached_t)
+
             score = 0
             if order_lot_id and lid and order_lot_id == lid:
                 score = 1000
-            elif ltitle:
-                cl, _ = clean_order_desc(ltitle)
-                if cl and cl == low_desc:
-                    score = 500 + len(cl)
-                elif cl and len(cl) >= 3 and (cl in low_desc or low_desc in cl):
-                    score = 200 + min(len(cl), len(low_desc))
+            else:
+                for ltitle in candidate_titles:
+                    cl = self._norm_lot_text(ltitle)
+                    if not cl:
+                        continue
+                    cl_main = cl.split(",")[0].strip()
+                    cl_clean_dots = re.sub(r"[.…]+$", "", cl).strip()
+                    for od in desc_candidates:
+                        low_desc = self._norm_lot_text(od)
+                        if not low_desc:
+                            continue
+                        od_main = low_desc.split(",")[0].strip()
+                        od_clean_dots = re.sub(r"[.…]+$", "", low_desc).strip()
+                        if cl == low_desc:
+                            score = max(score, 500 + len(cl))
+                        elif len(cl_main) >= 6 and cl_main == od_main:
+                            score = max(score, 400 + len(cl_main))
+                        elif len(cl_main) >= 6 and (cl_main in od_main or od_main in cl_main):
+                            score = max(score, 320 + min(len(cl_main), len(od_main)))
+                        elif len(od_clean_dots) >= 8 and cl.startswith(od_clean_dots):
+                            score = max(score, 280 + len(od_clean_dots))
+                        elif len(cl_clean_dots) >= 8 and low_desc.startswith(cl_clean_dots):
+                            score = max(score, 280 + len(cl_clean_dots))
+                        elif len(cl) >= 3 and (cl in low_desc or low_desc in cl):
+                            score = max(score, 200 + min(len(cl), len(low_desc)))
             if score > best_score:
                 best_score = score
                 best_lot = item
         return best_lot, count
+
+    async def _resolve_placeholder_lot_titles(self, gk: str, ua: str) -> bool:
+        """Подтягивает настоящие названия привязанных лотов, если в конфиге временно сохранено 'Лот #ID'."""
+        lots = self.config.get("lot_ids") or []
+        need = [x for x in lots if isinstance(x, dict) and x.get("id") and self._is_placeholder_lot_title(x.get("title") or "")]
+        if not need:
+            return False
+        changed = False
+        try:
+            snap = {str(x["id"]): str(x.get("title") or x.get("description") or "") for x in self._load_cached_lots()}
+        except Exception:
+            snap = {}
+        for item in need:
+            lid = str(item["id"]).strip()
+            t_snap = str(snap.get(lid) or "").strip()
+            if t_snap and not self._is_placeholder_lot_title(t_snap):
+                item["title"] = t_snap
+                changed = True
+                continue
+            if not gk or not lid.isdigit():
+                continue
+            try:
+                from bs4 import BeautifulSoup  # noqa: PLC0415
+                from app.funpay_session import get_fp_direct_session  # noqa: PLC0415
+
+                def _fetch_title() -> str:
+                    sess, _ = get_fp_direct_session(gk, ua)
+                    r = sess.get(f"https://funpay.com/lots/offerEdit?offer={int(lid)}", timeout=15)
+                    if r.status_code == 200 and r.text:
+                        sp = BeautifulSoup(r.text, "html.parser")
+                        inp = sp.find("input", {"name": "fields[summary][ru]"}) or sp.find("input", {"name": "fields[summary]"})
+                        if inp and inp.get("value"):
+                            return str(inp["value"]).strip()
+                    r2 = sess.get(f"https://funpay.com/lots/offer?id={int(lid)}", timeout=15)
+                    if r2.status_code == 200 and r2.text:
+                        sp2 = BeautifulSoup(r2.text, "html.parser")
+                        h1 = sp2.find("h1")
+                        if h1:
+                            return h1.get_text(" ", strip=True)
+                    return ""
+
+                resolved = await asyncio.to_thread(_fetch_title)
+                if resolved and not self._is_placeholder_lot_title(resolved):
+                    item["title"] = resolved
+                    changed = True
+            except Exception:
+                pass
+        if changed:
+            self._persist_all()
+        return changed
+
+    async def _fetch_order_details_safe(self, oid: str, gk: str, ua: str) -> dict[str, Any]:
+        """Получает полную страницу заказа через Account.get_order или прямую сессию (даже при паузе funpay.com/)."""
+        if not gk or not oid:
+            return {}
+        from app.core.template_vars import parse_order_html_details  # noqa: PLC0415
+        from app.funpay_session import get_cached_fp_account, get_fp_account, get_fp_direct_session  # noqa: PLC0415
+
+        order_html = ""
+        short_desc = ""
+        full_desc = ""
+        amount_val = None
+        fp_acc = get_cached_fp_account(gk, ua)
+
+        try:
+            if fp_acc is None:
+                fp_acc = await asyncio.to_thread(get_fp_account, gk, ua)
+            full = await asyncio.to_thread(fp_acc.get_order, oid)
+            order_html = getattr(full, "html", "") or ""
+            short_desc = str(getattr(full, "short_description", "") or "")
+            full_desc = str(getattr(full, "full_description", "") or "")
+            amount_val = getattr(full, "amount", None)
+        except Exception:
+            try:
+                def _direct_get() -> str:
+                    sess, _ = get_fp_direct_session(gk, ua)
+                    r = sess.get(f"https://funpay.com/orders/{oid}/", timeout=15)
+                    return r.text if r.status_code == 200 else ""
+
+                order_html = await asyncio.to_thread(_direct_get)
+            except Exception:
+                order_html = ""
+
+        parsed = parse_order_html_details(order_html, account_obj=fp_acc) if order_html else {}
+        short_final = short_desc or str(parsed.get("order_title") or "")
+        full_final = full_desc or str(parsed.get("order_full_desc") or "")
+        extra_txt = "\n".join(filter(None, [short_final, full_final, parsed.get("order_params")]))
+
+        page_chat_id = 0
+        m_chat = re.search(r'(?:data-node|chat/\?node|name=["\']node["\'][^>]*value)=["\']?(\d+)', order_html)
+        if m_chat:
+            try:
+                page_chat_id = int(m_chat.group(1))
+            except ValueError:
+                page_chat_id = 0
+
+        page_lot_id = ""
+        m_lot = re.search(r"/lots/(?:offer\?id=|offerEdit\?[^\"'>]*offer=)(\d+)", order_html)
+        if m_lot:
+            page_lot_id = str(m_lot.group(1))
+
+        return {
+            "short_description": short_final,
+            "full_description": full_final,
+            "order_title": str(parsed.get("order_title") or ""),
+            "extra_txt": extra_txt,
+            "amount": amount_val,
+            "chat_id": page_chat_id,
+            "lot_id": page_lot_id,
+        }
 
     def _is_order_processed(self, oid: str) -> bool:
         return oid in self.orders or oid in set(self.config.get("processed_orders") or [])
@@ -1080,6 +1245,36 @@ class AutoSmmPlugin(BasePlugin):
 
     async def poll_active_orders(self) -> None:
         now = int(time.time())
+        gk, ua = await self._get_fp_auth()
+        acc_stub = {"golden_key": gk, "user_agent": ua}
+
+        # Повторная отправка welcome / confirm для заказов, у которых чат ещё не был доставлен (например при 429 или поиске chat_id)
+        for rec in list(self.orders.values()):
+            age = now - int(rec.get("created_at") or 0)
+            if age > 86400:
+                continue
+            st = rec.get("status")
+            need_welcome = st == "await_link" and not rec.get("welcome_sent")
+            need_confirm = st == "await_confirm" and not rec.get("confirm_sent")
+            if not need_welcome and not need_confirm:
+                continue
+            cid = int(rec.get("buyer_chat_id") or 0)
+            if not cid and rec.get("buyer_username"):
+                cid = await self._resolve_chat_id(str(rec["buyer_username"]), acc_stub)
+                if cid:
+                    rec["buyer_chat_id"] = cid
+                    self._persist_all()
+            if cid:
+                tpl_key = "welcome" if need_welcome else "confirm"
+                if await self._send_fp_chat(cid, self._render_tpl(tpl_key, rec), acc_stub):
+                    if need_welcome:
+                        rec["welcome_sent"] = True
+                    else:
+                        rec["confirm_sent"] = True
+                    rec["updated_at"] = now
+                    self._persist_all()
+                    self._add_log(f"Заказ #{rec.get('order_id')}: повторная отправка {tpl_key} покупателю {rec.get('buyer_username')} выполнена")
+
         active = [rec for rec in list(self.orders.values()) if rec.get("status") == "in_progress" and rec.get("smm_order_id")]
         for rec in active:
             try:
@@ -1121,10 +1316,25 @@ class AutoSmmPlugin(BasePlugin):
             orders = data.get("orders") or []
             if not self._initial_sync_done:
                 self._initial_sync_done = True
+                now_utc_ts = time.time()
+                processed_set = set(self.config.get("processed_orders") or [])
                 for o in orders:
                     oid = str(o.get("order_id") or "").lstrip("#").strip()
-                    if oid:
-                        self._seeded_orders.add(oid)
+                    if not oid:
+                        continue
+                    self._seeded_orders.add(oid)
+                    st_up = str(o.get("status") or "").upper()
+                    # Если заказ оплачен в последние 15 минут (например, во время обновления/перезапуска) и не обработан — подхватываем (как RentSteam)
+                    if "PAID" in st_up and oid not in processed_set and oid not in self.orders:
+                        is_fresh = False
+                        if o.get("date_iso"):
+                            try:
+                                odt = datetime.fromisoformat(str(o["date_iso"]))
+                                is_fresh = (now_utc_ts - odt.timestamp()) <= 900
+                            except Exception:
+                                is_fresh = False
+                        if is_fresh:
+                            await self._handle_order_event(o, acc, notify_buyer=True)
                 return
             for o in orders:
                 oid = str(o.get("order_id") or "").lstrip("#").strip()
@@ -1178,40 +1388,58 @@ class AutoSmmPlugin(BasePlugin):
             if not service_id and t_sid:
                 api_slot, service_id, multiplier = t_slot or "api1", t_sid, t_mult
 
-        # Добираем подробности заказа с FunPay (ID:/ID2:/#Quan: из описания лота + ссылка из формы заказа)
-        if (not service_id or (not found_links and matched_lot is not None)) and acc.get("golden_key"):
-            try:
-                from app.core.template_vars import parse_order_html_details  # noqa: PLC0415
-                from app.funpay_session import get_fp_account  # noqa: PLC0415
+        gk_ord = str(acc.get("golden_key") or "").strip()
+        ua_ord = str(acc.get("user_agent") or "").strip()
+        if not gk_ord:
+            gk_ord, ua_ord = await self._get_fp_auth()
 
-                fp_acc = await asyncio.to_thread(get_fp_account, str(acc["golden_key"]), str(acc.get("user_agent") or ""))
-                full = await asyncio.to_thread(fp_acc.get_order, oid)
-                order_html = getattr(full, "html", "") or ""
-                parsed = parse_order_html_details(order_html, account_obj=fp_acc) if order_html else {}
-                extra_txt = "\n".join(filter(None, [
-                    getattr(full, "short_description", None),
-                    getattr(full, "full_description", None),
-                    parsed.get("order_full_desc"),
-                    parsed.get("order_params"),
-                ]))
-                if getattr(full, "amount", None):
-                    count = max(1, int(full.amount))
+        # Если лоты были привязаны только по ID ("Лот #56436116") — сначала догружаем их настоящие названия
+        if not service_id and (self.config.get("lot_ids") or []) and gk_ord:
+            if await self._resolve_placeholder_lot_titles(gk_ord, ua_ord):
+                matched_lot, count = self._match_bound_lot(o)
+                if matched_lot and matched_lot.get("service_id"):
+                    api_slot = matched_lot.get("api_slot")
+                    service_id = matched_lot.get("service_id")
+                    multiplier = max(1, int(matched_lot.get("multiplier") or 1))
+
+        details: dict[str, Any] = {}
+        # Добираем подробности заказа с FunPay (ID:/ID2:/#Quan:, несокращённое название лота, chat_id, ссылка из формы заказа)
+        if (not service_id or (not found_links and matched_lot is not None) or not o.get("buyer_chat_id")) and gk_ord:
+            details = await self._fetch_order_details_safe(oid, gk_ord, ua_ord)
+            if details:
+                if details.get("amount"):
+                    count = max(1, int(details["amount"]))
                 if not service_id:
-                    t_slot, t_sid, t_mult = parse_smm_description_tags(extra_txt)
+                    re_lot, re_cnt = self._match_bound_lot(
+                        o,
+                        extra_descriptions=[details.get("short_description") or "", details.get("order_title") or ""],
+                        extra_lot_id=details.get("lot_id") or None,
+                    )
+                    if re_lot and re_lot.get("service_id"):
+                        matched_lot = re_lot
+                        count = max(count, re_cnt)
+                        api_slot = matched_lot.get("api_slot")
+                        service_id = matched_lot.get("service_id")
+                        multiplier = max(1, int(matched_lot.get("multiplier") or 1))
+                if not service_id and details.get("extra_txt"):
+                    t_slot, t_sid, t_mult = parse_smm_description_tags(details["extra_txt"])
                     if t_sid:
                         api_slot, service_id, multiplier = t_slot or "api1", t_sid, t_mult
-                if not found_links:
-                    found_links = [u for u in extract_links(extra_txt) if not is_funpay_link(u)]
-            except Exception:
-                pass
+                if not found_links and details.get("extra_txt"):
+                    found_links = [u for u in extract_links(details["extra_txt"]) if not is_funpay_link(u)]
 
-        # Если лот не привязан и нигде не найдены теги ID:/ID2: -> молча игнорируем посторонний заказ!
+        # Если лот не привязан и нигде не найдены теги ID:/ID2: -> молча игнорируем посторонний заказ (с логом при наличии привязок)
         if not service_id:
+            if self.config.get("lot_ids"):
+                self._add_log(
+                    f"Заказ #{oid} («{desc[:65]}»): пропущен — не совпал с привязанными лотами ({len(self.config['lot_ids'])} шт.) и без тега ID:",
+                    "INFO",
+                )
             return
 
         total_amount = max(1, int(count)) * max(1, int(multiplier))
         buyer = str(o.get("buyer") or "").strip()
-        cid = int(o.get("buyer_chat_id") or 0)
+        cid = int(o.get("buyer_chat_id") or details.get("chat_id") or 0)
         if not cid and buyer:
             cid = await self._resolve_chat_id(buyer, acc)
 
@@ -1252,6 +1480,7 @@ class AutoSmmPlugin(BasePlugin):
             "recreate_count": 0,
             "error": "",
             "welcome_sent": False,
+            "confirm_sent": False,
             "created_sent": False,
             "completion_sent": False,
             "cancel_sent": False,
@@ -1264,16 +1493,22 @@ class AutoSmmPlugin(BasePlugin):
             await self._submit_to_smm(oid, acc)
             return
 
-        if status_init == "await_confirm" and cid and notify_buyer:
-            await self._send_fp_chat(cid, self._render_tpl("confirm", self.orders[oid]), acc)
-            self._add_log(f"Заказ #{oid}: ссылка найдена, запрошено подтверждение (+/-)")
+        if status_init == "await_confirm":
+            if cid and notify_buyer and await self._send_fp_chat(cid, self._render_tpl("confirm", self.orders[oid]), acc):
+                self.orders[oid]["confirm_sent"] = True
+                self._persist_all()
+                self._add_log(f"Заказ #{oid}: ссылка найдена, запрошено подтверждение (+/-)")
+            else:
+                self._add_log(f"Заказ #{oid}: не удалось сразу отправить запрос подтверждения (cid={cid}), повторим автоматически", "WARN")
             return
 
-        if status_init == "await_link" and cid and notify_buyer:
-            if await self._send_fp_chat(cid, self._render_tpl("welcome", self.orders[oid]), acc):
+        if status_init == "await_link":
+            if cid and notify_buyer and await self._send_fp_chat(cid, self._render_tpl("welcome", self.orders[oid]), acc):
                 self.orders[oid]["welcome_sent"] = True
                 self._persist_all()
-            self._add_log(f"Заказ #{oid} ({total_amount} шт., {api_slot or 'api1'} #{service_id}): запрошена ссылка у {buyer}")
+                self._add_log(f"Заказ #{oid} ({total_amount} шт., {api_slot or 'api1'} #{service_id}): запрошена ссылка у {buyer}")
+            else:
+                self._add_log(f"Заказ #{oid}: чат покупателя {buyer} пока не найден/ошибка отправки (cid={cid}), повторим автоматически", "WARN")
 
     @staticmethod
     def _resolve_buyer_order(my_orders: list[dict[str, Any]], raw_arg: str) -> tuple[dict[str, Any] | None, str]:
@@ -1482,7 +1717,9 @@ class AutoSmmPlugin(BasePlugin):
                     rec["link"] = cand
                     rec["updated_at"] = int(now_ts)
                     self._persist_all()
-                    await self._send_fp_chat(cid, self._render_tpl("confirm", rec), acc)
+                    if await self._send_fp_chat(cid, self._render_tpl("confirm", rec), acc):
+                        rec["confirm_sent"] = True
+                        self._persist_all()
                     return
                 else:
                     # Не отвечаем на случайный текст чаще раза в 45 секунд
@@ -1496,11 +1733,14 @@ class AutoSmmPlugin(BasePlugin):
                     return
                 cand = links[0]
                 rec["link"] = cand
+                rec["welcome_sent"] = True
                 rec["updated_at"] = int(now_ts)
                 if self.config.get("require_confirmation", True):
                     rec["status"] = "await_confirm"
                     self._persist_all()
-                    await self._send_fp_chat(cid, self._render_tpl("confirm", rec), acc)
+                    if await self._send_fp_chat(cid, self._render_tpl("confirm", rec), acc):
+                        rec["confirm_sent"] = True
+                        self._persist_all()
                     return
                 rec["status"] = "pending"
                 self._persist_all()

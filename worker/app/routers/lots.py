@@ -667,8 +667,9 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
         raise ValueError("Укажите ссылку FunPay, ID категории/лота или название (например: Telegram)")
 
     m_url_cat = re.search(r"/(lots|chips)/(\d+)(?:/trade)?", raw)
-    m_url_offer = re.search(r"(?:offerEdit\?offer=|offer\?id=)(\d+)", raw)
-    is_direct_target = bool(m_url_cat or m_url_offer or raw.lstrip("#").isdigit())
+    m_url_offer = re.search(r"(?:[?&](?:offer|id)=|offerEdit\?.*?offer=|offer\?.*?id=)(\d+)", raw, re.IGNORECASE)
+    m_url_node = re.search(r"[?&]node=(\d+)", raw, re.IGNORECASE)
+    is_direct_target = bool(m_url_cat or m_url_offer or m_url_node or raw.lstrip("#").isdigit())
 
     if is_direct_target:
         sess, direct_uid = get_fp_direct_session(golden_key, user_agent)
@@ -686,7 +687,12 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
 
     targets: list[tuple[str, int, str]] = []
     direct_offers: list[dict] = []
-    requested_offer_id: str | None = None
+    requested_offer_id: str | None = m_url_offer.group(1) if m_url_offer else None
+
+    if m_url_node and requested_offer_id:
+        # URL формата offerEdit?node=703&offer=56436116 сразу даёт ID категории
+        nid = int(m_url_node.group(1))
+        targets.append(("lots", nid, by_key_label.get(subcat_store_key(nid, "lots"), "FunPay")))
 
     def _probe_offer_page(oid: str) -> None:
         nonlocal requested_offer_id
@@ -780,7 +786,11 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
         sid = int(m_url_cat.group(2))
         targets.append((knd, sid, by_key_label.get(subcat_store_key(sid, knd), "FunPay")))
     elif m_url_offer:
-        _probe_offer_page(m_url_offer.group(1))
+        if not targets:
+            _probe_offer_page(m_url_offer.group(1))
+    elif m_url_node:
+        nid = int(m_url_node.group(1))
+        targets.append(("lots", nid, by_key_label.get(subcat_store_key(nid, "lots"), "FunPay")))
     elif raw.lstrip("#").isdigit():
         num_id = int(raw.lstrip("#"))
         matched_chips = subcat_store_key(num_id, "chips") in by_key_label

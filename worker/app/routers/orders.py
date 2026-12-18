@@ -79,6 +79,13 @@ def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
         invalidate_fp_account(golden_key, user_agent)
         account = get_fp_account(golden_key, user_agent, force_refresh=True)
         _, sells = account.get_sells()
+    from app.cache import get_cache  # noqa: PLC0415
+
+    chats_by_name = {
+        str(c.get("name") or "").strip().lower(): int(c["chat_id"])
+        for c in (get_cache("chats") or [])
+        if isinstance(c, dict) and c.get("chat_id") and c.get("name")
+    }
     items = []
     for s in (sells or []):
         dt = getattr(s, "date", None)
@@ -88,6 +95,8 @@ def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
             if hasattr(dt, "isoformat")
             else None
         )
+        buyer_name = str(getattr(s, "buyer_username", "") or "")
+        chat_id_val = getattr(s, "chat_id", None) or chats_by_name.get(buyer_name.strip().lower())
         items.append(
             {
                 "order_id": str(getattr(s, "id", "")),
@@ -95,9 +104,9 @@ def _fetch_orders_sync(golden_key: str, user_agent: str) -> list[dict]:
                 "subcategory": str(getattr(s, "subcategory_name", "") or ""),
                 "price": float(getattr(s, "price", 0.0) or 0.0),
                 "amount": int(getattr(s, "amount", 1) or 1),
-                "buyer": str(getattr(s, "buyer_username", "") or ""),
+                "buyer": buyer_name,
                 "buyer_id": getattr(s, "buyer_id", None),
-                "buyer_chat_id": getattr(s, "chat_id", None),
+                "buyer_chat_id": chat_id_val,
                 "status": str(
                     getattr(getattr(s, "status", ""), "name", getattr(s, "status", "PAID"))
                 ),
