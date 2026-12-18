@@ -603,9 +603,13 @@ class AutoSmmPlugin(BasePlugin):
         if not gk:
             raise ValueError("Нет подключённого аккаунта FunPay для загрузки лотов")
         from app.cache import set_cache  # noqa: PLC0415
+        from app.funpay_session import format_fp_error_msg  # noqa: PLC0415
         from app.routers.funpay import fetch_funpay_profile_sync  # noqa: PLC0415
 
-        profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua, True, True, True)
+        try:
+            profile = await asyncio.to_thread(fetch_funpay_profile_sync, gk, ua, False, True, True)
+        except Exception as exc:
+            raise ValueError(format_fp_error_msg(exc)) from exc
         set_cache("lots", {
             "total_lots_count": profile.get("total_lots_count", 0),
             "active_lots_count": profile.get("active_lots_count", 0),

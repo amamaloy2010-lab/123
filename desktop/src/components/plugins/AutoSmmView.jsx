@@ -16,7 +16,7 @@ import {
   submitAutoSmmOrderLink,
   updateAutoSmmConfig,
 } from "../../api/pluginsApi";
-import { formatWorkerError } from "../../api/workerApi";
+import { formatWorkerError, importLotSource } from "../../api/workerApi";
 import { usePulse } from "../../context/PulseContext";
 import NumberInput from "../NumberInput";
 import FunPayLotDiscoveryBar, { mergeAvailableLots } from "./FunPayLotDiscoveryBar";
@@ -122,6 +122,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
   const [bindModalMult, setBindModalMult] = useState(1);
   const [lotModal, setLotModal] = useState(null);
   const [lotModalSvcSearch, setLotModalSvcSearch] = useState("");
+  const [lotModalFilter, setLotModalFilter] = useState("all"); // all | active | inactive
 
   // Manual order & filters
   const [manualSlot, setManualSlot] = useState("api1");
@@ -182,7 +183,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
     return () => clearInterval(t);
   }, [load]);
 
-  const { lotsData } = usePulse();
+  const { setLotsData, lotsData } = usePulse();
   const cfg = draft || state?.config || {};
   const enabled = Boolean(state?.config?.enabled ?? cfg.enabled);
   const stats = state?.stats || {};
@@ -370,9 +371,16 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
     const slot = defaultSlot;
     setLotSearch("");
     setLotModalSvcSearch("");
+    setLotModalFilter("all");
     setLotModal({
       mode: "create",
+      step: 1,
+      sourceMode: "list", // list | link
       selectedLots: [],
+      linkInput: "",
+      linkLots: [],
+      linkLoading: false,
+      linkError: "",
       api_slot: slot,
       service_id: "",
       service_name: "",
@@ -393,9 +401,15 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
     setLotModalSvcSearch("");
     setLotModal({
       mode: "edit",
+      step: 2,
+      sourceMode: "list",
       lotId: String(bound.id),
       lotTitle: String(bound.title || `Лот #${bound.id}`),
       selectedLots: [{ id: String(bound.id), title: String(bound.title || "") }],
+      linkInput: "",
+      linkLots: [],
+      linkLoading: false,
+      linkError: "",
       api_slot: slot,
       service_id: bound.service_id ? Number(bound.service_id) : "",
       service_name: bound.service_name || findServiceName(slot, bound.service_id),
@@ -404,6 +418,96 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
     });
     if ((hasApi1 || hasApi2) && (servicesBySlot[slot] || []).length === 0) {
       handleLoadServices(slot, false);
+    }
+  };
+
+  const handleLotModalNext = async () => {
+    if (!lotModal) return;
+    if (lotModal.sourceMode === "list") {
+      if ((lotModal.selectedLots || []).length === 0) {
+        setLotModal((m) => ({ ...m, linkError: "Выберите хотя бы один лот из списка" }));
+        return;
+      }
+      setLotModal((m) => ({ ...m, step: 2, linkError: "" }));
+      return;
+    }
+
+    // Режим «По ссылке FunPay»
+    if ((lotModal.linkLots || []).length > 0 && (lotModal.selectedLots || []).length > 0) {
+      setLotModal((m) => ({ ...m, step: 2, linkError: "" }));
+      return;
+    }
+
+    const rawUrl = String(lotModal.linkInput || "").trim();
+    if (!rawUrl) {
+      setLotModal((m) => ({ ...m, linkError: "Вставьте ссылку на лот или раздел FunPay (напр. funpay.com/lots/offer?id=...)" }));
+      return;
+    }
+
+    // Быстрая локальная проверка: если это конкретный лот #ID и он уже в загруженных 452 лотах — ноль лишних запросов к FunPay
+    const mOffer = rawUrl.match(/(?:offerEdit\?offer=|offer\?id=)(\d+)|^#?(\d{6,})$/i);
+    const localOfferId = mOffer ? (mOffer[1] || mOffer[2]) : null;
+    if (localOfferId) {
+      const cachedHit = availableLots.find((l) => String(l.id) === String(localOfferId));
+      if (cachedHit) {
+        setLotModal((m) => ({
+          ...m,
+          step: 2,
+          linkError: "",
+          linkLots: [cachedHit],
+          selectedLots: [{ id: String(cachedHit.id), title: String(cachedHit.title || "") }],
+          service_id: !m.service_id && cachedHit.detected_service_id ? Number(cachedHit.detected_service_id) : m.service_id,
+          multiplier: m.multiplier === 1 && cachedHit.detected_multiplier > 1 ? cachedHit.detected_multiplier : m.multiplier,
+        }));
+        return;
+      }
+    }
+
+    setLotModal((m) => ({ ...m, linkLoading: true, linkError: "" }));
+    try {
+      const res = await importLotSource(rawUrl);
+      if (Array.isArray(res?.lots)) {
+        setLotsData?.((prev) => ({
+          ...(prev || {}),
+          total_lots_count: res.total_lots_count ?? res.lots.length,
+          active_lots_count: res.lots.filter((l) => l.active).length,
+          lots: res.lots,
+        }));
+      }
+      const matched = Array.isArray(res?.matched_lots) ? res.matched_lots : [];
+      if (matched.length === 0) {
+        setLotModal((m) => ({
+          ...m,
+          linkLoading: false,
+          linkError: res?.message || "По этой ссылке не найдено лотов на вашем аккаунте.",
+        }));
+        return;
+      }
+      if (matched.length === 1) {
+        const one = matched[0];
+        setLotModal((m) => ({
+          ...m,
+          linkLoading: false,
+          linkError: "",
+          linkLots: matched,
+          selectedLots: [{ id: String(one.id), title: String(one.title || one.description || "") }],
+          step: 2,
+        }));
+      } else {
+        setLotModal((m) => ({
+          ...m,
+          linkLoading: false,
+          linkError: "",
+          linkLots: matched,
+          selectedLots: [],
+        }));
+      }
+    } catch (e) {
+      setLotModal((m) => ({
+        ...m,
+        linkLoading: false,
+        linkError: formatWorkerError(e, "Не удалось загрузить лоты по ссылке"),
+      }));
     }
   };
 
@@ -1627,7 +1731,7 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
         </div>
       )}
 
-      {/* Centered Lot Bind / Edit Modal (RentSteam style portal with blurred backdrop) */}
+      {/* Centered 2-Step Lot Bind / Edit Modal (RentSteam style portal with blurred backdrop) */}
       {lotModal && (() => {
         const activeSlot = hasBothApis ? (lotModal.api_slot === "api2" ? "api2" : "api1") : defaultSlot;
         const slotServices = servicesBySlot[activeSlot] || [];
@@ -1639,6 +1743,31 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
           : slotServices
         ).slice(0, 80);
 
+        const filteredModalLots = availableLots.filter((l) => {
+          if (lotModalFilter === "active" && !l.active) return false;
+          if (lotModalFilter === "inactive" && l.active) return false;
+          if (lotSearch.trim()) {
+            return `${l.title} ${l.subcategory || ""} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase());
+          }
+          return true;
+        });
+
+        const selectedList = lotModal.selectedLots || [];
+        const togglePick = (l) => {
+          const id = String(l.id);
+          const exists = selectedList.some((x) => String(x.id) === id);
+          const next = exists
+            ? selectedList.filter((x) => String(x.id) !== id)
+            : [...selectedList, { id, title: String(l.title || l.description || "") }];
+          setLotModal((m) => ({
+            ...m,
+            linkError: "",
+            selectedLots: next,
+            service_id: !m.service_id && l.detected_service_id ? Number(l.detected_service_id) : m.service_id,
+            multiplier: m.multiplier === 1 && l.detected_multiplier > 1 ? l.detected_multiplier : m.multiplier,
+          }));
+        };
+
         return (
           <Modal onClose={() => setLotModal(null)} maxWidth="max-w-2xl">
             <div className="flex items-center justify-between gap-3">
@@ -1647,13 +1776,22 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
                   🔗
                 </div>
                 <div className="min-w-0">
-                  <h3 className="text-sm font-bold text-white truncate">
-                    {lotModal.mode === "edit" ? `Настройка лота #${lotModal.lotId}` : "Привязать лот FunPay к SMM-услуге"}
-                  </h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-bold text-white truncate">
+                      {lotModal.mode === "edit" ? `Настройка лота #${lotModal.lotId}` : "Привязать лот FunPay"}
+                    </h3>
+                    {lotModal.mode === "create" && (
+                      <span className="px-2 py-0.5 rounded-full bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300 shrink-0">
+                        Шаг {lotModal.step} из 2
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[11px] text-zinc-400 truncate">
                     {lotModal.mode === "edit"
                       ? lotModal.lotTitle
-                      : "Выберите один или несколько лотов FunPay и укажите услугу накрутки"}
+                      : lotModal.step === 1
+                      ? "Выберите лот(ы) из списка или вставьте ссылку на FunPay"
+                      : `Выбрано лотов: ${selectedList.length} · укажите услугу и множитель`}
                   </div>
                 </div>
               </div>
@@ -1666,272 +1804,465 @@ export default function AutoSmmView({ onBack, onPluginToggled } = {}) {
               </button>
             </div>
 
-            {lotModal.mode === "create" ? (
-              <div className="space-y-2 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-zinc-300">
-                    1. Лоты FunPay (выбрано: {(lotModal.selectedLots || []).length})
-                  </span>
+            {lotModal.step === 1 ? (
+              <div className="space-y-3">
+                {/* Переключатель 2 способов выбора лота */}
+                <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#09090B] border border-[#23232A] p-1">
                   <button
                     type="button"
-                    disabled={loadingLots}
-                    onClick={handleRefreshLots}
-                    className="text-[11px] text-cyan-300 hover:underline disabled:opacity-50"
+                    onClick={() => setLotModal((m) => ({ ...m, sourceMode: "list", linkError: "" }))}
+                    className={`py-2 px-3 rounded-lg text-xs font-medium transition ${
+                      lotModal.sourceMode === "list"
+                        ? "bg-[#18181B] border border-[#27272A] text-white shadow"
+                        : "text-zinc-400 hover:text-white"
+                    }`}
                   >
-                    {loadingLots ? "Загрузка..." : "🔄 Загрузить лоты"}
+                    📋 Из всех лотов ({availableLots.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLotModal((m) => ({ ...m, sourceMode: "link", linkError: "" }))}
+                    className={`py-2 px-3 rounded-lg text-xs font-medium transition ${
+                      lotModal.sourceMode === "link"
+                        ? "bg-[#13251B] border border-[#22C55E]/40 text-[#22C55E] shadow"
+                        : "text-zinc-400 hover:text-white"
+                    }`}
+                  >
+                    🔗 По ссылке FunPay
                   </button>
                 </div>
 
-                <FunPayLotDiscoveryBar
-                  compact
-                  onLotsUpdated={() => load(true)}
-                  onNotify={(m, k) => setBanner(m, k)}
-                />
-
-                <input
-                  value={lotSearch}
-                  onChange={(e) => setLotSearch(e.target.value)}
-                  placeholder="🔍 Поиск по лотам и категориям FunPay (напр. Telegram)..."
-                  className={inputCls}
-                />
-
-                <div className="max-h-44 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
-                  {availableLots.length === 0 ? (
-                    <div className="text-[11px] text-zinc-500 py-4 text-center">
-                      {loadingLots
-                        ? "Загружаем лоты FunPay..."
-                        : "Нажмите «🔄 Загрузить лоты» или «🔍 Найти скрытые лоты» выше"}
-                    </div>
-                  ) : (
-                    availableLots
-                      .filter((l) => !lotSearch.trim() || `${l.title} ${l.subcategory || ""} ${l.id}`.toLowerCase().includes(lotSearch.toLowerCase()))
-                      .map((l) => {
-                        const selected = (lotModal.selectedLots || []).some((x) => String(x.id) === String(l.id));
-                        const existingBind = boundLots.find((x) => String(x.id) === String(l.id));
-                        return (
+                {lotModal.sourceMode === "list" ? (
+                  <div className="space-y-2 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1">
+                        {[
+                          ["all", `Все (${availableLots.length})`],
+                          ["active", "В продаже"],
+                          ["inactive", "Выкл"],
+                        ].map(([id, lbl]) => (
                           <button
-                            key={l.id}
+                            key={id}
                             type="button"
-                            onClick={() => {
-                              const prev = lotModal.selectedLots || [];
-                              const next = selected
-                                ? prev.filter((x) => String(x.id) !== String(l.id))
-                                : [...prev, { id: String(l.id), title: String(l.title || "") }];
+                            onClick={() => setLotModalFilter(id)}
+                            className={`px-2 py-1 rounded-lg text-[10px] border transition ${
+                              lotModalFilter === id
+                                ? "bg-[#13251B] border-[#22C55E]/50 text-[#22C55E] font-medium"
+                                : "bg-[#09090B] border-[#23232A] text-zinc-400 hover:text-white"
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={loadingLots}
+                        onClick={handleRefreshLots}
+                        className="text-[11px] text-cyan-300 hover:underline disabled:opacity-50"
+                      >
+                        {loadingLots ? "Загрузка..." : "🔄 Обновить с FunPay"}
+                      </button>
+                    </div>
+
+                    <FunPayLotDiscoveryBar
+                      compact
+                      onLotsUpdated={() => load(true)}
+                      onNotify={(m, k) => setBanner(m, k)}
+                    />
+
+                    <input
+                      value={lotSearch}
+                      onChange={(e) => setLotSearch(e.target.value)}
+                      placeholder="🔍 Поиск по названию, категории (Telegram) или #ID..."
+                      className={inputCls}
+                    />
+
+                    <div className="max-h-56 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+                      {filteredModalLots.length === 0 ? (
+                        <div className="text-[11px] text-zinc-500 py-5 text-center">
+                          {loadingLots
+                            ? "Загружаем лоты FunPay..."
+                            : "Лоты не найдены. Нажмите «🔍 Найти скрытые лоты» или перейдите во вкладку «🔗 По ссылке FunPay»."}
+                        </div>
+                      ) : (
+                        filteredModalLots.map((l) => {
+                          const selected = selectedList.some((x) => String(x.id) === String(l.id));
+                          const existingBind = boundLots.find((x) => String(x.id) === String(l.id));
+                          return (
+                            <button
+                              key={l.id}
+                              type="button"
+                              onClick={() => togglePick(l)}
+                              className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition ${
+                                selected
+                                  ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                                  : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium">{l.title}</div>
+                                {l.subcategory && <div className="text-[10px] text-zinc-500 truncate">{l.subcategory}</div>}
+                              </div>
+                              {!l.active && (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
+                              )}
+                              {existingBind?.service_id && (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] bg-amber-500/15 text-amber-300 shrink-0">
+                                  усл. #{existingBind.service_id}
+                                </span>
+                              )}
+                              {selected && (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">✓ Выбран</span>
+                              )}
+                              <span className="text-zinc-500 shrink-0">#{l.id}</span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] p-3.5">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-white block">Ссылка на лот или категорию FunPay</label>
+                      <input
+                        value={lotModal.linkInput}
+                        onChange={(e) =>
+                          setLotModal((m) => ({
+                            ...m,
+                            linkInput: e.target.value,
+                            linkLots: [],
+                            linkError: "",
+                          }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            handleLotModalNext();
+                          }
+                        }}
+                        placeholder="https://funpay.com/lots/offer?id=123456 или https://funpay.com/lots/2216/trade"
+                        className={inputCls}
+                      />
+                      <div className="text-[11px] text-zinc-400 space-y-0.5 pt-0.5">
+                        <div>• Ссылка на <b className="text-zinc-200">один лот</b> (<code className="text-cyan-300">offer?id=...</code> / <code className="text-cyan-300">offerEdit?offer=...</code>) — сразу выберет его и перейдёт дальше.</div>
+                        <div>• Ссылка на <b className="text-zinc-200">раздел</b> (<code className="text-cyan-300">/lots/2216/trade</code>) — загрузит все лоты этого раздела (включая выключенные) для выбора.</div>
+                      </div>
+                    </div>
+
+                    {(lotModal.linkLots || []).length > 1 && (
+                      <div className="space-y-1.5 pt-1 border-t border-[#1F1F24]">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-emerald-300 font-medium">
+                            Найдено в разделе: {lotModal.linkLots.length} (отметьте нужные)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
                               setLotModal((m) => ({
                                 ...m,
-                                selectedLots: next,
-                                service_id: !m.service_id && l.detected_service_id ? Number(l.detected_service_id) : m.service_id,
-                                multiplier: m.multiplier === 1 && l.detected_multiplier > 1 ? l.detected_multiplier : m.multiplier,
-                              }));
-                            }}
-                            className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition ${
-                              selected
+                                selectedLots:
+                                  (m.selectedLots || []).length === (m.linkLots || []).length
+                                    ? []
+                                    : (m.linkLots || []).map((x) => ({
+                                        id: String(x.id),
+                                        title: String(x.title || x.description || ""),
+                                      })),
+                              }))
+                            }
+                            className="text-cyan-300 hover:underline"
+                          >
+                            {selectedList.length === lotModal.linkLots.length ? "Снять все" : "Выбрать все"}
+                          </button>
+                        </div>
+                        <div className="max-h-48 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-2 space-y-1">
+                          {lotModal.linkLots.map((l) => {
+                            const selected = selectedList.some((x) => String(x.id) === String(l.id));
+                            return (
+                              <button
+                                key={`link-lot-${l.id}`}
+                                type="button"
+                                onClick={() => togglePick(l)}
+                                className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition ${
+                                  selected
+                                    ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                                    : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
+                                }`}
+                              >
+                                <span className="truncate flex-1">{l.title || l.description}</span>
+                                {!l.active && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
+                                )}
+                                {selected && (
+                                  <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">✓ Выбран</span>
+                                )}
+                                <span className="text-zinc-500 shrink-0">#{l.id}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {lotModal.linkError && (
+                  <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+                    {lotModal.linkError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-zinc-400">
+                    {selectedList.length > 0 ? (
+                      <>Выбрано лотов: <b className="text-[#22C55E]">{selectedList.length}</b></>
+                    ) : lotModal.sourceMode === "link" ? (
+                      "Вставьте ссылку и нажмите «Далее»"
+                    ) : (
+                      "Выберите один или несколько лотов"
+                    )}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLotModal(null)}
+                      className="px-4 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white transition"
+                    >
+                      Отмена
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        lotModal.linkLoading ||
+                        (lotModal.sourceMode === "list"
+                          ? selectedList.length === 0
+                          : (lotModal.linkLots || []).length > 1
+                          ? selectedList.length === 0
+                          : !String(lotModal.linkInput || "").trim())
+                      }
+                      onClick={handleLotModalNext}
+                      className="px-4 py-2 rounded-xl bg-white text-[#09090B] text-xs font-semibold hover:bg-zinc-200 transition disabled:opacity-45"
+                    >
+                      {lotModal.linkLoading
+                        ? "Загрузка..."
+                        : selectedList.length > 0
+                        ? `Далее (${selectedList.length}) →`
+                        : "Далее →"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="rounded-xl bg-[#0C0C0E] border border-[#22C55E]/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] text-[#22C55E] font-medium">
+                      {selectedList.length === 1 ? "Выбранный лот FunPay" : `Выбрано лотов: ${selectedList.length}`}
+                    </div>
+                    <div className="text-xs text-zinc-200 font-medium truncate">
+                      {selectedList.length === 1
+                        ? `#${selectedList[0].id} · ${selectedList[0].title || lotModal.lotTitle}`
+                        : selectedList.map((x) => `#${x.id}`).join(", ")}
+                    </div>
+                  </div>
+                  {lotModal.mode === "create" && (
+                    <button
+                      type="button"
+                      onClick={() => setLotModal((m) => ({ ...m, step: 1, linkError: "" }))}
+                      className="px-2.5 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-[11px] text-zinc-300 hover:text-white shrink-0"
+                    >
+                      ← Изменить лоты
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-2.5 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-zinc-300">Услуга SMM-панели и множитель</span>
+                    <div className="flex items-center gap-2">
+                      {hasBothApis && (
+                        <div className="inline-flex rounded-lg bg-[#09090B] border border-[#23232A] p-0.5">
+                          {["api1", "api2"].map((sl) => (
+                            <button
+                              key={sl}
+                              type="button"
+                              onClick={async () => {
+                                setLotModal((m) => ({ ...m, api_slot: sl }));
+                                if ((servicesBySlot[sl] || []).length === 0) {
+                                  await handleLoadServices(sl, false);
+                                }
+                              }}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition ${
+                                activeSlot === sl ? "bg-cyan-500/20 text-cyan-300" : "text-zinc-400 hover:text-white"
+                              }`}
+                            >
+                              {sl === "api2" ? "API 2" : "API 1"}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {(hasApi1 || hasApi2) && (
+                        <button
+                          type="button"
+                          disabled={loadingServices}
+                          onClick={() => handleLoadServices(activeSlot, false)}
+                          className="text-[11px] text-emerald-300 hover:underline disabled:opacity-50"
+                        >
+                          {loadingServices ? "Загрузка..." : `🔄 Каталог (${slotServices.length})`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="sm:col-span-2">
+                      <div
+                        className={`rounded-xl border px-3 py-2 text-xs truncate ${
+                          lotModal.service_id
+                            ? "bg-[#121C15] border-[#22C55E]/40 text-emerald-200"
+                            : "bg-[#09090B] border-amber-500/35 text-amber-300"
+                        }`}
+                        title={pickedSvcName}
+                      >
+                        {lotModal.service_id
+                          ? `🎯 #${lotModal.service_id}${pickedSvcName ? ` · ${pickedSvcName}` : ""}`
+                          : "Выберите услугу из каталога ниже или введите ID →"}
+                      </div>
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      value={lotModal.service_id ?? ""}
+                      onChange={(e) => {
+                        const val = e.target.value ? Number(e.target.value) : "";
+                        setLotModal((m) => ({
+                          ...m,
+                          service_id: val,
+                          service_name: val ? findServiceName(activeSlot, val) : "",
+                        }));
+                      }}
+                      placeholder="Service ID (напр. 365)"
+                      className={inputCls}
+                    />
+                  </div>
+
+                  <input
+                    value={lotModalSvcSearch}
+                    onChange={(e) => setLotModalSvcSearch(e.target.value)}
+                    placeholder={`🔍 Поиск услуги в ${activeSlot === "api2" ? "API 2" : "API 1"} по названию, категории или #ID...`}
+                    className={inputCls}
+                  />
+
+                  <div className="max-h-52 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-1.5 space-y-1">
+                    {loadingServices && slotServices.length === 0 ? (
+                      <div className="py-5 text-center text-[11px] text-zinc-400">Загружаем каталог услуг панели...</div>
+                    ) : filteredSvc.length === 0 ? (
+                      <div className="py-5 text-center text-[11px] text-zinc-500">
+                        {slotServices.length === 0
+                          ? "Нажмите «🔄 Каталог» выше (или проверьте API URL / KEY в «API и услуги»)."
+                          : "Ничего не найдено по фильтру."}
+                      </div>
+                    ) : (
+                      filteredSvc.map((s) => {
+                        const chosen = Number(lotModal.service_id) === Number(s.service);
+                        return (
+                          <button
+                            key={`lm-${activeSlot}-${s.service}`}
+                            type="button"
+                            onClick={() =>
+                              setLotModal((m) => ({
+                                ...m,
+                                service_id: Number(s.service),
+                                service_name: String(s.name || ""),
+                                refill_supported: Boolean(s.refill),
+                              }))
+                            }
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 transition ${
+                              chosen
                                 ? "border-[#22C55E]/60 bg-[#121C15] text-white"
                                 : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
                             }`}
                           >
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium">{l.title}</div>
-                              {l.subcategory && <div className="text-[10px] text-zinc-500 truncate">{l.subcategory}</div>}
+                            <span className="truncate flex-1">
+                              <span className="text-cyan-300 font-mono mr-1.5">#{s.service}</span>
+                              {s.name}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {s.refill && <span className="text-[10px] text-emerald-300">♻️</span>}
+                              <span className="text-[10px] text-zinc-500">{s.rate}/1k</span>
                             </div>
-                            {!l.active && (
-                              <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-400 shrink-0">Выкл</span>
-                            )}
-                            {existingBind?.service_id && (
-                              <span className="px-1.5 py-0.5 rounded text-[9px] bg-amber-500/15 text-amber-300 shrink-0">
-                                сейчас #{existingBind.service_id}
-                              </span>
-                            )}
-                            {selected && (
-                              <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">✓ Выбран</span>
-                            )}
-                            <span className="text-zinc-500 shrink-0">#{l.id}</span>
                           </button>
                         );
                       })
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="rounded-xl bg-[#0C0C0E] border border-[#22C55E]/30 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                <span className="text-xs text-zinc-200 font-medium truncate">{lotModal.lotTitle}</span>
-                <span className="text-[11px] font-mono text-zinc-400 shrink-0">#{lotModal.lotId}</span>
-              </div>
-            )}
+                    )}
+                  </div>
 
-            <div className="space-y-2.5 rounded-xl bg-[#0C0C0E] border border-[#1F1F24] p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-zinc-300">
-                  {lotModal.mode === "create" ? "2. Услуга SMM-панели и множитель" : "Услуга SMM-панели и множитель"}
-                </span>
-                <div className="flex items-center gap-2">
-                  {hasBothApis && (
-                    <div className="inline-flex rounded-lg bg-[#09090B] border border-[#23232A] p-0.5">
-                      {["api1", "api2"].map((sl) => (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[11px] text-zinc-400 mr-1">Множитель (`#Quan`):</span>
+                      {[1, 10, 50, 100, 500, 1000].map((m) => (
                         <button
-                          key={sl}
+                          key={m}
                           type="button"
-                          onClick={async () => {
-                            setLotModal((m) => ({ ...m, api_slot: sl }));
-                            if ((servicesBySlot[sl] || []).length === 0) {
-                              await handleLoadServices(sl, false);
-                            }
-                          }}
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition ${
-                            activeSlot === sl ? "bg-cyan-500/20 text-cyan-300" : "text-zinc-400 hover:text-white"
+                          onClick={() => setLotModal((prev) => ({ ...prev, multiplier: m }))}
+                          className={`px-2 py-0.5 rounded-lg text-[11px] border transition ${
+                            Number(lotModal.multiplier || 1) === m
+                              ? "bg-[#22C55E]/20 border-[#22C55E]/50 text-[#22C55E] font-semibold"
+                              : "bg-[#09090B] border-[#23232A] text-zinc-400 hover:text-white"
                           }`}
                         >
-                          {sl === "api2" ? "API 2" : "API 1"}
+                          ×{m}
                         </button>
                       ))}
+                      <NumberInput
+                        value={lotModal.multiplier ?? 1}
+                        min={1}
+                        fallback={1}
+                        onChange={(v) => setLotModal((prev) => ({ ...prev, multiplier: Math.max(1, Number(v || 1)) }))}
+                        className="w-20 bg-[#09090B] border border-[#23232A] rounded-lg px-2 py-0.5 text-[11px] text-white text-center"
+                      />
                     </div>
-                  )}
-                  {(hasApi1 || hasApi2) && (
-                    <button
-                      type="button"
-                      disabled={loadingServices}
-                      onClick={() => handleLoadServices(activeSlot, false)}
-                      className="text-[11px] text-emerald-300 hover:underline disabled:opacity-50"
-                    >
-                      {loadingServices ? "Загрузка..." : `🔄 Каталог (${slotServices.length})`}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div className="sm:col-span-2">
-                  <div
-                    className={`rounded-xl border px-3 py-2 text-xs truncate ${
-                      lotModal.service_id
-                        ? "bg-[#121C15] border-[#22C55E]/40 text-emerald-200"
-                        : "bg-[#09090B] border-amber-500/35 text-amber-300"
-                    }`}
-                    title={pickedSvcName}
-                  >
-                    {lotModal.service_id
-                      ? `🎯 #${lotModal.service_id}${pickedSvcName ? ` · ${pickedSvcName}` : ""}`
-                      : "Выберите услугу из каталога ниже или введите ID →"}
+                    <span className="text-[11px] text-zinc-400">
+                      1 шт. → <b className="text-amber-300">{Math.max(1, Number(lotModal.multiplier || 1))}</b> ед.
+                    </span>
                   </div>
                 </div>
-                <input
-                  type="number"
-                  min={1}
-                  value={lotModal.service_id ?? ""}
-                  onChange={(e) => {
-                    const val = e.target.value ? Number(e.target.value) : "";
-                    setLotModal((m) => ({
-                      ...m,
-                      service_id: val,
-                      service_name: val ? findServiceName(activeSlot, val) : "",
-                    }));
-                  }}
-                  placeholder="Service ID (напр. 365)"
-                  className={inputCls}
-                />
-              </div>
 
-              <input
-                value={lotModalSvcSearch}
-                onChange={(e) => setLotModalSvcSearch(e.target.value)}
-                placeholder={`🔍 Поиск услуги в ${activeSlot === "api2" ? "API 2" : "API 1"} по названию, категории или #ID...`}
-                className={inputCls}
-              />
-
-              <div className="max-h-40 overflow-y-auto bg-[#09090B] border border-[#23232A] rounded-xl p-1.5 space-y-1">
-                {loadingServices && slotServices.length === 0 ? (
-                  <div className="py-4 text-center text-[11px] text-zinc-400">Загружаем каталог услуг панели...</div>
-                ) : filteredSvc.length === 0 ? (
-                  <div className="py-4 text-center text-[11px] text-zinc-500">
-                    {slotServices.length === 0
-                      ? "Нажмите «🔄 Каталог» выше (или проверьте API URL / KEY в «API и услуги»)."
-                      : "Ничего не найдено по фильтру."}
-                  </div>
-                ) : (
-                  filteredSvc.map((s) => {
-                    const chosen = Number(lotModal.service_id) === Number(s.service);
-                    return (
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <div>
+                    {lotModal.mode === "create" && (
                       <button
-                        key={`lm-${activeSlot}-${s.service}`}
                         type="button"
-                        onClick={() =>
-                          setLotModal((m) => ({
-                            ...m,
-                            service_id: Number(s.service),
-                            service_name: String(s.name || ""),
-                            refill_supported: Boolean(s.refill),
-                          }))
-                        }
-                        className={`w-full text-left px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 transition ${
-                          chosen
-                            ? "border-[#22C55E]/60 bg-[#121C15] text-white"
-                            : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
-                        }`}
+                        onClick={() => setLotModal((m) => ({ ...m, step: 1, linkError: "" }))}
+                        className="px-3.5 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white transition"
                       >
-                        <span className="truncate flex-1">
-                          <span className="text-cyan-300 font-mono mr-1.5">#{s.service}</span>
-                          {s.name}
-                        </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {s.refill && <span className="text-[10px] text-emerald-300">♻️</span>}
-                          <span className="text-[10px] text-zinc-500">{s.rate}/1k</span>
-                        </div>
+                        ← Назад
                       </button>
-                    );
-                  })
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-[11px] text-zinc-400 mr-1">Множитель (`#Quan`):</span>
-                  {[1, 10, 50, 100, 500, 1000].map((m) => (
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
                     <button
-                      key={m}
                       type="button"
-                      onClick={() => setLotModal((prev) => ({ ...prev, multiplier: m }))}
-                      className={`px-2 py-0.5 rounded-lg text-[11px] border transition ${
-                        Number(lotModal.multiplier || 1) === m
-                          ? "bg-[#22C55E]/20 border-[#22C55E]/50 text-[#22C55E] font-semibold"
-                          : "bg-[#09090B] border-[#23232A] text-zinc-400 hover:text-white"
-                      }`}
+                      onClick={() => setLotModal(null)}
+                      className="px-4 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white transition"
                     >
-                      ×{m}
+                      Отмена
                     </button>
-                  ))}
-                  <NumberInput
-                    value={lotModal.multiplier ?? 1}
-                    min={1}
-                    fallback={1}
-                    onChange={(v) => setLotModal((prev) => ({ ...prev, multiplier: Math.max(1, Number(v || 1)) }))}
-                    className="w-20 bg-[#09090B] border border-[#23232A] rounded-lg px-2 py-0.5 text-[11px] text-white text-center"
-                  />
+                    <button
+                      type="button"
+                      disabled={busy || selectedList.length === 0}
+                      onClick={saveLotModal}
+                      className="px-4 py-2 rounded-xl bg-[#22C55E] text-[#09090B] text-xs font-semibold hover:bg-[#16A34A] transition disabled:opacity-45"
+                    >
+                      {lotModal.mode === "edit"
+                        ? "💾 Сохранить изменения"
+                        : `✓ Привязать (${selectedList.length}) и сохранить`}
+                    </button>
+                  </div>
                 </div>
-                <span className="text-[11px] text-zinc-400">
-                  1 шт. → <b className="text-amber-300">{Math.max(1, Number(lotModal.multiplier || 1))}</b> ед.
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setLotModal(null)}
-                className="px-4 py-2 rounded-xl bg-[#18181B] border border-[#27272A] text-xs text-zinc-300 hover:text-white transition"
-              >
-                Отмена
-              </button>
-              <button
-                type="button"
-                disabled={busy || (lotModal.selectedLots || []).length === 0}
-                onClick={saveLotModal}
-                className="px-4 py-2 rounded-xl bg-[#22C55E] text-[#09090B] text-xs font-semibold hover:bg-[#16A34A] transition disabled:opacity-45"
-              >
-                {lotModal.mode === "edit"
-                  ? "💾 Сохранить изменения"
-                  : `✓ Привязать (${(lotModal.selectedLots || []).length}) и сохранить`}
-              </button>
-            </div>
+              </>
+            )}
           </Modal>
         );
       })()}

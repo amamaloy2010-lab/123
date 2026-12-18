@@ -9,7 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.cache import clear_cache, get_cache, set_cache
 from app.config import settings
 from app.database import get_db
-from app.funpay_session import get_fp_account, get_fp_http_session
+from app.funpay_session import (
+    format_fp_error_msg,
+    get_cached_fp_account,
+    get_fp_account,
+    get_fp_direct_session,
+    get_fp_http_session,
+)
 from app.models import FunPayAccount
 from app.routers.funpay import (
     FunPayRateLimitedError,
@@ -475,14 +481,20 @@ async def list_lots(
             return cached
 
     acc = await _get_active_fp_account(db)
-    profile = await asyncio.to_thread(
-        fetch_funpay_profile_sync,
-        acc.golden_key,
-        acc.user_agent,
-        bool(refresh),
-        True,
-        bool(refresh),
-    )
+    try:
+        profile = await asyncio.to_thread(
+            fetch_funpay_profile_sync,
+            acc.golden_key,
+            acc.user_agent,
+            False,
+            True,
+            bool(refresh),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS if "429" in str(exc) else status.HTTP_502_BAD_GATEWAY,
+            detail=format_fp_error_msg(exc),
+        ) from exc
     data = {
         "total_lots_count": profile["total_lots_count"],
         "active_lots_count": profile["active_lots_count"],
@@ -654,21 +666,36 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
     if not raw:
         raise ValueError("Укажите ссылку FunPay, ID категории/лота или название (например: Telegram)")
 
-    account = get_fp_account(golden_key, user_agent)
-    sess, _csrf, uid, _uname = get_fp_http_session(golden_key, user_agent)
+    m_url_cat = re.search(r"/(lots|chips)/(\d+)(?:/trade)?", raw)
+    m_url_offer = re.search(r"(?:offerEdit\?offer=|offer\?id=)(\d+)", raw)
+    is_direct_target = bool(m_url_cat or m_url_offer or raw.lstrip("#").isdigit())
+
+    if is_direct_target:
+        sess, direct_uid = get_fp_direct_session(golden_key, user_agent)
+        account = get_cached_fp_account(golden_key, user_agent)
+        uid = direct_uid
+    else:
+        account = get_fp_account(golden_key, user_agent)
+        sess, direct_uid = get_fp_direct_session(golden_key, user_agent)
+        uid = direct_uid or getattr(account, "id", None)
+
     acct_key = str(uid or funpay_id or getattr(account, "id", None) or "default")
     store_data, store_file = _load_store_json(acct_key)
-    all_subcats, full_map, short_map = build_account_subcat_index(account)
+    all_subcats, full_map, short_map = build_account_subcat_index(account) if account else ([], {}, {})
     by_key_label = {subcat_store_key(sid, k): lbl for k, sid, lbl, _cn, _sn in all_subcats}
 
     targets: list[tuple[str, int, str]] = []
     direct_offers: list[dict] = []
-
-    m_url_cat = re.search(r"/(lots|chips)/(\d+)(?:/trade)?", raw)
-    m_url_offer = re.search(r"(?:offerEdit\?offer=|offer\?id=)(\d+)", raw)
+    requested_offer_id: str | None = None
 
     def _probe_offer_page(oid: str) -> None:
+        nonlocal requested_offer_id
+        requested_offer_id = str(oid)
+        found_sub = False
+        # 1. Пробуем страницу редактирования (доступна и для выключенных лотов, без запроса к главной funpay.com/)
         resp = _get_with_retry(sess, f"https://funpay.com/lots/offerEdit?offer={oid}", timeout=15)
+        if resp.status_code == 429:
+            raise FunPayRateLimitedError(f"429 Too Many Requests (offerEdit {oid})")
         if resp.status_code == 200 and resp.text:
             soup = BeautifulSoup(resp.text, "html.parser")
             back = soup.find("a", {"class": "js-back-link"})
@@ -678,8 +705,9 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
                     knd = "chips" if mb.group(1) == "chips" else "lots"
                     sid = int(mb.group(2))
                     targets.append((knd, sid, by_key_label.get(subcat_store_key(sid, knd), back.get_text(" ", strip=True) or "FunPay")))
+                    found_sub = True
             node_inp = soup.find("input", {"name": "node_id"})
-            if node_inp and str(node_inp.get("value") or "").isdigit():
+            if not found_sub and node_inp and str(node_inp.get("value") or "").isdigit():
                 sid = int(node_inp["value"])
                 targets.append(("lots", sid, by_key_label.get(subcat_store_key(sid, "lots"), "FunPay")))
 
@@ -704,8 +732,42 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
                     {
                         "id": str(oid),
                         "description": str(title_txt).strip(),
+                        "title": str(title_txt).strip(),
                         "price": pval,
                         "active": bool(act_cb and act_cb.has_attr("checked")),
+                        "auto_delivery": False,
+                        "subcategory": sub_title,
+                        "subcategory_id": sub_id_str,
+                        "subcategory_kind": "lots",
+                    }
+                )
+                return
+
+        # 2. Фоллбэк: публичная страница лота funpay.com/lots/offer?id={oid}
+        pub_resp = _get_with_retry(sess, f"https://funpay.com/lots/offer?id={oid}", timeout=15)
+        if pub_resp.status_code == 429:
+            raise FunPayRateLimitedError(f"429 Too Many Requests (offer {oid})")
+        if pub_resp.status_code == 200 and pub_resp.text:
+            psoup = BeautifulSoup(pub_resp.text, "html.parser")
+            back = psoup.find("a", {"class": "js-back-link"}) or psoup.find("a", href=re.compile(r"/(lots|chips)/\d+"))
+            if back and back.get("href"):
+                mb = re.search(r"/(lots|chips)/(\d+)", str(back["href"]))
+                if mb:
+                    knd = "chips" if mb.group(1) == "chips" else "lots"
+                    sid = int(mb.group(2))
+                    targets.append((knd, sid, by_key_label.get(subcat_store_key(sid, knd), back.get_text(" ", strip=True) or "FunPay")))
+            h1 = psoup.find("h1", {"class": re.compile(r"page-header")}) or psoup.find("h1")
+            title_txt = h1.get_text(" ", strip=True) if h1 else ""
+            if title_txt and "не найден" not in title_txt.lower():
+                sub_title = back.get_text(" ", strip=True) if back else (targets[0][2] if targets else "FunPay")
+                sub_id_str = subcat_store_key(targets[0][1], targets[0][0]) if targets else "custom"
+                direct_offers.append(
+                    {
+                        "id": str(oid),
+                        "description": title_txt,
+                        "title": title_txt,
+                        "price": 0.0,
+                        "active": True,
                         "auto_delivery": False,
                         "subcategory": sub_title,
                         "subcategory_id": sub_id_str,
@@ -728,16 +790,19 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
         if matched_chips:
             targets.append(("chips", num_id, by_key_label[subcat_store_key(num_id, "chips")]))
         if not targets:
-            # Может быть либо категория /lots/{id}, либо ID конкретного лота
-            ok_l, _, _, chunk_l = fetch_subcat_lots_sync(sess, num_id, "FunPay", kind="lots", delay_sec=0.05)
-            if ok_l:
-                targets.append(("lots", num_id, "FunPay"))
-            else:
-                ok_c, _, _, _ = fetch_subcat_lots_sync(sess, num_id, "FunPay", kind="chips", delay_sec=0.05)
-                if ok_c:
-                    targets.append(("chips", num_id, "FunPay"))
+            # Для длинных ID (offer ID >= 100000) сначала проверяем как конкретный лот
+            if num_id >= 100000:
+                _probe_offer_page(str(num_id))
+            if not targets and not direct_offers:
+                ok_l, _, _, _ = fetch_subcat_lots_sync(sess, num_id, "FunPay", kind="lots", delay_sec=0.05, raise_on_429=True)
+                if ok_l:
+                    targets.append(("lots", num_id, "FunPay"))
                 else:
-                    _probe_offer_page(str(num_id))
+                    ok_c, _, _, _ = fetch_subcat_lots_sync(sess, num_id, "FunPay", kind="chips", delay_sec=0.05, raise_on_429=True)
+                    if ok_c:
+                        targets.append(("chips", num_id, "FunPay"))
+                    elif num_id < 100000:
+                        _probe_offer_page(str(num_id))
     else:
         norm = _normalize_cat_text(raw)
         exact = full_map.get(norm) or short_map.get(norm) or []
@@ -751,15 +816,16 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
         targets = targets[:25]
 
     if not targets and not direct_offers:
-        raise ValueError(f"Не удалось найти категорию или лот по «{raw}». Вставьте ссылку вида https://funpay.com/lots/ID/trade или название категории (например Telegram).")
+        raise ValueError(f"Не удалось найти категорию или лот по «{raw}». Вставьте ссылку вида https://funpay.com/lots/offer?id=ID или /lots/ID/trade.")
 
     dedup_targets = list(dict.fromkeys(targets))
     imported_subcats: list[str] = []
     imported_lots_count = 0
+    matched_lots: list[dict] = []
 
     for knd, sid, lbl in dedup_targets:
         skey = subcat_store_key(sid, knd)
-        ok, resolved_kind, resolved_sub, chunk = fetch_subcat_lots_sync(sess, sid, lbl, kind=knd, delay_sec=0.12)
+        ok, resolved_kind, resolved_sub, chunk = fetch_subcat_lots_sync(sess, sid, lbl, kind=knd, delay_sec=0.1, raise_on_429=True)
         if not ok:
             continue
         final_sub = resolved_sub if resolved_sub not in ("FunPay", "Ваши предложения", "Мои предложения", "") else lbl
@@ -768,17 +834,30 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
         store_data.get("probed_empty", {}).pop(skey, None)
         imported_subcats.append(final_sub)
         imported_lots_count += len(chunk)
+        matched_lots.extend(chunk)
 
-    if direct_offers and not imported_lots_count:
+    if direct_offers:
         for item in direct_offers:
             skey = str(item.get("subcategory_id") or "custom")
             store_data["subcats"].setdefault(skey, item.get("subcategory") or "FunPay")
             existing = list(store_data["lots_by_subcat"].get(skey) or [])
             if not any(str(x.get("id")) == str(item["id"]) for x in existing):
                 existing.append(item)
-            store_data["lots_by_subcat"][skey] = existing
-            imported_lots_count += 1
+                store_data["lots_by_subcat"][skey] = existing
+                imported_lots_count += 1
             imported_subcats.append(str(item.get("subcategory") or "FunPay"))
+
+    if requested_offer_id:
+        exact_hit = [
+            x for x in (matched_lots + direct_offers) if str(x.get("id")) == str(requested_offer_id)
+        ]
+        if exact_hit:
+            matched_lots = [{**exact_hit[0], "title": str(exact_hit[0].get("description") or exact_hit[0].get("title") or f"Лот #{requested_offer_id}")}]
+    else:
+        matched_lots = [
+            {**x, "title": str(x.get("description") or x.get("title") or f"Лот #{x.get('id')}")}
+            for x in matched_lots
+        ]
 
     unique_subcats = list(dict.fromkeys(imported_subcats))
     merged = _save_and_publish_store(store_file, store_data, funpay_id=funpay_id)
@@ -787,10 +866,12 @@ def _import_source_sync(golden_key: str, user_agent: str, funpay_id: int | None,
         "imported_subcats": unique_subcats,
         "added_lots_count": imported_lots_count,
         "total_lots_count": len(merged),
+        "is_single_offer": bool(requested_offer_id and len(matched_lots) == 1),
+        "matched_lots": matched_lots,
         "lots": merged,
         "message": (
-            f"Найдено лотов: {imported_lots_count} ({', '.join(unique_subcats[:4])})"
-            if imported_lots_count
+            f"Найдено лотов: {len(matched_lots) or imported_lots_count} ({', '.join(unique_subcats[:4])})"
+            if (matched_lots or imported_lots_count)
             else f"Категории проверены ({', '.join(unique_subcats[:4]) or 'нет лотов'}), но на аккаунте там 0 лотов."
         ),
     }
@@ -806,10 +887,15 @@ async def import_lot_source(
         res = await asyncio.to_thread(
             _import_source_sync, acc.golden_key, acc.user_agent, acc.funpay_id, body.source
         )
+    except FunPayRateLimitedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=format_fp_error_msg(exc),
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Ошибка импорта с FunPay: {exc}") from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=format_fp_error_msg(exc, "Ошибка импорта с FunPay")) from exc
 
     await sio.emit("lots_update", {"action": "import", "total_lots_count": res["total_lots_count"]})
     return res

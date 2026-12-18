@@ -113,6 +113,55 @@ def reset_funpay_breaker() -> None:
     _reset_breaker()
 
 
+def format_fp_error_msg(exc: BaseException, prefix: str = "") -> str:
+    """Превращает сырые исключения FunPayAPI/requests (с 429 и заголовками) в понятное сообщение."""
+    import re  # noqa: PLC0415
+
+    if is_rate_limit_error(exc):
+        msg = "⏳ FunPay временно ограничил запросы (429 Too Many Requests). Подождите 30–60 сек. или включите прокси — кэш лотов уже доступен."
+    elif isinstance(exc, FunPayUnavailable):
+        rem = funpay_cooldown_left()
+        msg = f"⏳ Запросы к FunPay на паузе (~{rem} сек.). Используется кэш."
+    elif is_network_error(exc):
+        msg = f"🔴 Не удалось связаться с FunPay ({type(exc).__name__}). Проверьте сеть или прокси."
+    else:
+        raw = re.sub(r"\.\s*Заголовки запроса:.*$", "", str(exc), flags=re.S).strip()
+        msg = raw or type(exc).__name__
+    return f"{prefix}: {msg}" if prefix else msg
+
+
+def get_cached_fp_account(golden_key: str, user_agent: str) -> Any | None:
+    key = (golden_key, user_agent)
+    now = time.monotonic()
+    with _LOCK:
+        entry = _SESSIONS.get(key)
+        if entry is not None:
+            ts, acc = entry
+            if (now - ts) < _TTL_SECONDS and getattr(acc, "csrf_token", None):
+                return acc
+    return None
+
+
+def get_fp_direct_session(golden_key: str, user_agent: str) -> tuple[requests.Session, int | None]:
+    """Возвращает тёплую Session или создаёт прямую Session с golden_key без лишнего GET https://funpay.com/."""
+    key = (golden_key, user_agent)
+    now = time.monotonic()
+    with _LOCK:
+        cached = _HTTP_SESSIONS.get(key)
+        if cached is not None and (now - cached["ts"]) < _TTL_SECONDS:
+            return cached["sess"], cached.get("uid")
+        cached_acc = _SESSIONS.get(key)
+        acc_uid = getattr(cached_acc[1], "id", None) if cached_acc is not None else None
+
+    sess = requests.Session()
+    sess.headers.update({"user-agent": user_agent})
+    sess.cookies.set("golden_key", golden_key, domain="funpay.com")
+    proxies = get_funpay_proxies()
+    if proxies:
+        sess.proxies.update(proxies)
+    return sess, int(acc_uid) if acc_uid else None
+
+
 def is_network_error(exc: BaseException) -> bool:
     """Сетевые ошибки (funpay.com недоступен) — не повод ретраить авторизацию."""
     return isinstance(
