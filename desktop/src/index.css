@@ -31,6 +31,7 @@
     height: 100%;
     background-color: var(--bg-0);
     color: #eef0ff;
+    color-scheme: dark;
     font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
     -webkit-font-smoothing: antialiased;
     user-select: none;

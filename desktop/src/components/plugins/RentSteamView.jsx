@@ -1360,14 +1360,13 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                         <div className="bg-[#09090B] border border-[#23232A] rounded-xl p-3 space-y-2.5 text-xs">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-semibold text-white">⏱ Управление временем аренды ({r.login})</span>
-                            <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={timeNotify}
-                                onChange={(e) => setTimeNotify(e.target.checked)}
-                              />
-                              Уведомить в чат
-                            </label>
+                            <div
+                              onClick={() => setTimeNotify(!timeNotify)}
+                              className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none"
+                            >
+                              <span>Уведомить в чат</span>
+                              <Switch checked={timeNotify} onChange={setTimeNotify} />
+                            </div>
                           </div>
 
                           <div className="space-y-1">
@@ -2975,31 +2974,36 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 .map((a) => {
                   const checked = (linkAccModal.account_ids || []).includes(a.id);
                   const otherGrp = a.group_id && a.group_id !== linkAccModal.group.id ? groupMap[a.group_id]?.name : null;
+                  const disabled = a.status === "rented" && a.group_id !== linkAccModal.group.id;
                   return (
-                    <label
+                    <button
                       key={a.id}
-                      className="flex items-center gap-2.5 text-xs text-zinc-200 py-1.5 px-2 rounded-lg hover:bg-[#18181B] cursor-pointer"
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => {
+                        const prev = linkAccModal.account_ids || [];
+                        const next = checked ? prev.filter((id) => id !== a.id) : [...new Set([...prev, a.id])];
+                        setLinkAccModal({ ...linkAccModal, account_ids: next });
+                      }}
+                      className={`w-full flex items-center gap-2.5 text-xs py-2 px-2.5 rounded-xl border text-left transition disabled:opacity-45 ${
+                        checked
+                          ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                          : "border-[#1F1F24] bg-[#0C0C0E] text-zinc-200 hover:border-zinc-700"
+                      }`}
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={a.status === "rented" && a.group_id !== linkAccModal.group.id}
-                        onChange={(e) => {
-                          const prev = linkAccModal.account_ids || [];
-                          const next = e.target.checked
-                            ? [...new Set([...prev, a.id])]
-                            : prev.filter((id) => id !== a.id);
-                          setLinkAccModal({ ...linkAccModal, account_ids: next });
-                        }}
-                      />
                       <span className="flex-1 truncate font-medium">
                         {a.login}
                         {a.label && a.label !== a.login ? ` (${a.label})` : ""}
                       </span>
+                      {checked && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#22C55E]/20 text-[#22C55E] border border-[#22C55E]/40 shrink-0">
+                          ✓ Выбран
+                        </span>
+                      )}
                       <span className="text-[10px] text-zinc-500 shrink-0">
                         {otherGrp ? `сейчас в «${otherGrp}»` : a.group_id === linkAccModal.group.id ? "привязан" : "без группы"}
                       </span>
-                    </label>
+                    </button>
                   );
                 })
             )}
@@ -3131,21 +3135,30 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     .map((l) => {
                       const checked = (grpModal.lot_ids || []).some((x) => String(x.id) === String(l.id));
                       return (
-                        <label key={l.id} className="flex items-center gap-2 text-[11px] text-zinc-200 py-1 px-1.5 rounded hover:bg-[#18181B] cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              const prev = grpModal.lot_ids || [];
-                              const next = e.target.checked
-                                ? [...prev, { id: String(l.id), title: l.title }]
-                                : prev.filter((x) => String(x.id) !== String(l.id));
-                              setGrpModal({ ...grpModal, lot_ids: next });
-                            }}
-                          />
+                        <button
+                          key={l.id}
+                          type="button"
+                          onClick={() => {
+                            const prev = grpModal.lot_ids || [];
+                            const next = checked
+                              ? prev.filter((x) => String(x.id) !== String(l.id))
+                              : [...prev, { id: String(l.id), title: l.title }];
+                            setGrpModal({ ...grpModal, lot_ids: next });
+                          }}
+                          className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition ${
+                            checked
+                              ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                              : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
+                          }`}
+                        >
                           <span className="truncate flex-1">{l.title}</span>
+                          {checked && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">
+                              ✓ Выбран
+                            </span>
+                          )}
                           <span className="text-zinc-500 shrink-0">#{l.id}</span>
-                        </label>
+                        </button>
                       );
                     })
                 )}
@@ -3202,31 +3215,36 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                     .map((a) => {
                       const checked = (grpModal.account_ids || []).includes(a.id);
                       const otherGrp = a.group_id && a.group_id !== grpModal.id ? groupMap[a.group_id]?.name : null;
+                      const disabled = a.status === "rented" && a.group_id !== grpModal.id;
                       return (
-                        <label
+                        <button
                           key={a.id}
-                          className="flex items-center gap-2 text-[11px] text-zinc-200 py-1 px-1.5 rounded hover:bg-[#18181B] cursor-pointer"
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => {
+                            const prev = grpModal.account_ids || [];
+                            const next = checked ? prev.filter((id) => id !== a.id) : [...new Set([...prev, a.id])];
+                            setGrpModal({ ...grpModal, account_ids: next });
+                          }}
+                          className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition disabled:opacity-45 ${
+                            checked
+                              ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                              : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
+                          }`}
                         >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={a.status === "rented" && a.group_id !== grpModal.id}
-                            onChange={(e) => {
-                              const prev = grpModal.account_ids || [];
-                              const next = e.target.checked
-                                ? [...new Set([...prev, a.id])]
-                                : prev.filter((id) => id !== a.id);
-                              setGrpModal({ ...grpModal, account_ids: next });
-                            }}
-                          />
                           <span className="truncate flex-1 font-medium">
                             {a.login}
                             {a.label && a.label !== a.login ? ` (${a.label})` : ""}
                           </span>
+                          {checked && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">
+                              ✓ Выбран
+                            </span>
+                          )}
                           <span className="text-[10px] text-zinc-500 shrink-0">
                             {otherGrp ? `в «${otherGrp}»` : a.group_id ? "в этой группе" : "без группы"}
                           </span>
-                        </label>
+                        </button>
                       );
                     })
                 )}
@@ -3371,21 +3389,30 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                       .map((l) => {
                         const checked = (accModal.lot_ids || []).some((x) => String(x.id) === String(l.id));
                         return (
-                          <label key={l.id} className="flex items-center gap-2 text-[11px] text-zinc-200 py-1 px-1.5 rounded hover:bg-[#18181B] cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) => {
-                                const prev = accModal.lot_ids || [];
-                                const next = e.target.checked
-                                  ? [...prev, { id: String(l.id), title: l.title }]
-                                  : prev.filter((x) => String(x.id) !== String(l.id));
-                                setAccModal({ ...accModal, lot_ids: next });
-                              }}
-                            />
+                          <button
+                            key={l.id}
+                            type="button"
+                            onClick={() => {
+                              const prev = accModal.lot_ids || [];
+                              const next = checked
+                                ? prev.filter((x) => String(x.id) !== String(l.id))
+                                : [...prev, { id: String(l.id), title: l.title }];
+                              setAccModal({ ...accModal, lot_ids: next });
+                            }}
+                            className={`w-full flex items-center gap-2 text-[11px] py-1.5 px-2.5 rounded-lg border text-left transition ${
+                              checked
+                                ? "border-[#22C55E]/60 bg-[#121C15] text-white"
+                                : "border-transparent bg-transparent text-zinc-200 hover:bg-[#18181B]"
+                            }`}
+                          >
                             <span className="truncate flex-1">{l.title}</span>
+                            {checked && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] bg-[#22C55E]/20 text-[#22C55E] shrink-0">
+                                ✓ Выбран
+                              </span>
+                            )}
                             <span className="text-zinc-500 shrink-0">#{l.id}</span>
-                          </label>
+                          </button>
                         );
                       })
                   )}
@@ -3531,19 +3558,33 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
               placeholder={releaseModal.generatePassword ? "Будет сгенерирован случайный пароль" : "Новый пароль (необязательно)"}
               className={inputCls}
             />
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input type="checkbox" checked={releaseModal.generatePassword} onChange={(e) => setReleaseModal({ ...releaseModal, generatePassword: e.target.checked })} />
-              Сгенерировать случайный пароль
-            </label>
-            <label className={`flex items-center gap-2 text-xs cursor-pointer ${releaseModal.account.has_mafile_secrets ? "text-cyan-300" : "text-zinc-500 opacity-60"}`}>
-              <input
-                type="checkbox"
+            <div
+              onClick={() => setReleaseModal({ ...releaseModal, generatePassword: !releaseModal.generatePassword })}
+              className="flex items-center justify-between gap-2 rounded-xl border border-[#23232A] bg-[#09090B] px-3 py-2 text-xs text-zinc-300 cursor-pointer select-none"
+            >
+              <span>Сгенерировать случайный пароль</span>
+              <Switch
+                checked={releaseModal.generatePassword}
+                onChange={(v) => setReleaseModal({ ...releaseModal, generatePassword: v })}
+              />
+            </div>
+            <div
+              onClick={() => {
+                if (releaseModal.account.has_mafile_secrets) {
+                  setReleaseModal({ ...releaseModal, changeOnSteam: !releaseModal.changeOnSteam });
+                }
+              }}
+              className={`flex items-center justify-between gap-2 rounded-xl border border-[#23232A] bg-[#09090B] px-3 py-2 text-xs select-none ${
+                releaseModal.account.has_mafile_secrets ? "text-cyan-300 cursor-pointer" : "text-zinc-500 opacity-60 cursor-not-allowed"
+              }`}
+            >
+              <span>Сменить пароль реально на самом Steam (через .maFile)</span>
+              <Switch
                 disabled={!releaseModal.account.has_mafile_secrets}
                 checked={Boolean(releaseModal.changeOnSteam)}
-                onChange={(e) => setReleaseModal({ ...releaseModal, changeOnSteam: e.target.checked })}
+                onChange={(v) => setReleaseModal({ ...releaseModal, changeOnSteam: v })}
               />
-              Сменить пароль реально на самом Steam (через .maFile)
-            </label>
+            </div>
             <div className="flex justify-end gap-2 pt-1">
               <button type="button" onClick={() => setReleaseModal(null)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
               <button
@@ -3612,10 +3653,16 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
               <label className="text-[11px] text-zinc-400">ID заказа<input value={manualForm.order_id} onChange={(e) => setManualForm({ ...manualForm, order_id: e.target.value })} className={`${inputCls} mt-1`} /></label>
               <label className="text-[11px] text-zinc-400">Срок (мин.)<input type="number" min={1} value={manualForm.minutes} onChange={(e) => setManualForm({ ...manualForm, minutes: e.target.value === "" ? "" : Number(e.target.value) })} onBlur={(e) => { if (e.target.value === "") setManualForm({ ...manualForm, minutes: 60 }); }} className={`${inputCls} mt-1`} /></label>
             </div>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input type="checkbox" checked={manualForm.notify_chat} onChange={(e) => setManualForm({ ...manualForm, notify_chat: e.target.checked })} />
-              Отправить логин/пароль и инструкцию в чат
-            </label>
+            <div
+              onClick={() => setManualForm({ ...manualForm, notify_chat: !manualForm.notify_chat })}
+              className="flex items-center justify-between gap-2 rounded-xl border border-[#23232A] bg-[#09090B] px-3 py-2 text-xs text-zinc-300 cursor-pointer select-none"
+            >
+              <span>Отправить логин/пароль и инструкцию в чат</span>
+              <Switch
+                checked={manualForm.notify_chat}
+                onChange={(v) => setManualForm({ ...manualForm, notify_chat: v })}
+              />
+            </div>
             <div className="flex justify-end gap-2 pt-1">
               <button type="button" onClick={() => setManualModal(false)} className="px-3.5 py-2 rounded-xl bg-[#18181B] text-xs text-zinc-300">Отмена</button>
               <button
@@ -3724,14 +3771,16 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
             </label>
           </div>
 
-          <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-            <input
-              type="checkbox"
+          <div
+            onClick={() => setEditModal({ ...editModal, notify_chat: !editModal.notify_chat })}
+            className="flex items-center justify-between gap-2 rounded-xl border border-[#23232A] bg-[#09090B] px-3 py-2 text-xs text-zinc-300 cursor-pointer select-none"
+          >
+            <span>Уведомить покупателя в чате об изменениях</span>
+            <Switch
               checked={editModal.notify_chat}
-              onChange={(e) => setEditModal({ ...editModal, notify_chat: e.target.checked })}
+              onChange={(v) => setEditModal({ ...editModal, notify_chat: v })}
             />
-            Уведомить покупателя в чате об изменениях
-          </label>
+          </div>
 
           <div className="flex flex-wrap gap-2 pt-1">
             <button
@@ -3872,43 +3921,64 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
             </div>
             <div className="space-y-2 text-xs">
               <div className="text-[11px] text-zinc-400">Какой Steam-аккаунт использовать:</div>
-              <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
-                <input
-                  type="radio"
-                  name="resetAccMode"
-                  checked={resetModal.accountMode === "keep"}
-                  onChange={() => setResetModal({ ...resetModal, accountMode: "keep", accountId: "" })}
-                />
+              <button
+                type="button"
+                onClick={() => setResetModal({ ...resetModal, accountMode: "keep", accountId: "" })}
+                className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition ${
+                  resetModal.accountMode === "keep"
+                    ? "border-cyan-400/60 bg-cyan-500/10 text-white"
+                    : "border-[#23232A] bg-[#09090B] text-zinc-300 hover:border-zinc-700"
+                }`}
+              >
                 <span>Оставить текущий ({rr.login || "автоподбор свободного"})</span>
-              </label>
+                {resetModal.accountMode === "keep" && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shrink-0">
+                    ✓ Выбран
+                  </span>
+                )}
+              </button>
               {freeSameGroup.length > 0 && (
-                <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
-                  <input
-                    type="radio"
-                    name="resetAccMode"
-                    checked={resetModal.accountMode === "auto_new"}
-                    onChange={() => setResetModal({ ...resetModal, accountMode: "auto_new", accountId: "" })}
-                  />
+                <button
+                  type="button"
+                  onClick={() => setResetModal({ ...resetModal, accountMode: "auto_new", accountId: "" })}
+                  className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition ${
+                    resetModal.accountMode === "auto_new"
+                      ? "border-cyan-400/60 bg-cyan-500/10 text-white"
+                      : "border-[#23232A] bg-[#09090B] text-zinc-300 hover:border-zinc-700"
+                  }`}
+                >
                   <span>Выдать другой свободный из «{rr.group_name || "группы"}»</span>
-                </label>
+                  {resetModal.accountMode === "auto_new" && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shrink-0">
+                      ✓ Выбран
+                    </span>
+                  )}
+                </button>
               )}
               {freeChoices.length > 0 && (
                 <div className="space-y-1.5">
-                  <label className="flex items-center gap-2 text-zinc-200 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="resetAccMode"
-                      checked={resetModal.accountMode === "pick"}
-                      onChange={() =>
-                        setResetModal({
-                          ...resetModal,
-                          accountMode: "pick",
-                          accountId: resetModal.accountId || freeChoices[0]?.id || "",
-                        })
-                      }
-                    />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setResetModal({
+                        ...resetModal,
+                        accountMode: "pick",
+                        accountId: resetModal.accountId || freeChoices[0]?.id || "",
+                      })
+                    }
+                    className={`w-full flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition ${
+                      resetModal.accountMode === "pick"
+                        ? "border-cyan-400/60 bg-cyan-500/10 text-white"
+                        : "border-[#23232A] bg-[#09090B] text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
                     <span>Выбрать конкретный свободный аккаунт</span>
-                  </label>
+                    {resetModal.accountMode === "pick" && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shrink-0">
+                        ✓ Выбран
+                      </span>
+                    )}
+                  </button>
                   {resetModal.accountMode === "pick" && (
                     <select
                       value={resetModal.accountId}
@@ -3925,14 +3995,16 @@ function RentSteamViewInner({ onBack, onPluginToggled } = {}) {
                 </div>
               )}
             </div>
-            <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
+            <div
+              onClick={() => setResetModal({ ...resetModal, notifyChat: !resetModal.notifyChat })}
+              className="flex items-center justify-between gap-2 rounded-xl border border-[#23232A] bg-[#09090B] px-3 py-2 text-xs text-zinc-300 cursor-pointer select-none"
+            >
+              <span>Отправить логин, пароль и инструкцию покупателю в чат FunPay</span>
+              <Switch
                 checked={resetModal.notifyChat}
-                onChange={(e) => setResetModal({ ...resetModal, notifyChat: e.target.checked })}
+                onChange={(v) => setResetModal({ ...resetModal, notifyChat: v })}
               />
-              Отправить логин, пароль и инструкцию покупателю в чат FunPay
-            </label>
+            </div>
             {resetError && (
               <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
                 {resetError}

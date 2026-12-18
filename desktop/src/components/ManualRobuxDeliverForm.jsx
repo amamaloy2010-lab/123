@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { inspectAutoRobuxTarget, manualDeliverAutoRobuxOrder } from "../api/pluginsApi";
+import { DarkSwitch } from "./DarkControls";
 
 function guessOrderedRobux(description = "") {
   const m = String(description || "").match(
@@ -248,37 +249,31 @@ export default function ManualRobuxDeliverForm({
         </div>
       )}
 
-      <div className="space-y-1.5">
-        <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={skipOwnership}
-            onChange={(e) => setSkipOwnership(e.target.checked)}
-            className="accent-[#22C55E] w-3.5 h-3.5"
-          />
-          Не проверять владельца пасса (для чужих игр, напр. Sakadung, и групповых пассов)
-        </label>
+      <div className="space-y-2">
+        <div
+          onClick={() => setSkipOwnership(!skipOwnership)}
+          className="flex items-center justify-between gap-3 rounded-xl border border-[#1F1F24] bg-[#0C0C0E] px-3 py-2 text-[11px] text-zinc-300 cursor-pointer select-none hover:border-zinc-700"
+        >
+          <span>Не проверять владельца пасса (для чужих игр, напр. Sakadung, и групповых пассов)</span>
+          <DarkSwitch checked={skipOwnership} onChange={setSkipOwnership} />
+        </div>
 
-        <label className="flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={notifyBuyer}
-            onChange={(e) => setNotifyBuyer(e.target.checked)}
-            className="accent-[#22C55E] w-3.5 h-3.5"
-          />
-          Оповестить покупателя в чате о постановке в очередь и о поступлении робуксов
-        </label>
+        <div
+          onClick={() => setNotifyBuyer(!notifyBuyer)}
+          className="flex items-center justify-between gap-3 rounded-xl border border-[#1F1F24] bg-[#0C0C0E] px-3 py-2 text-[11px] text-zinc-300 cursor-pointer select-none hover:border-zinc-700"
+        >
+          <span>Оповестить покупателя в чате о постановке в очередь и о поступлении робуксов</span>
+          <DarkSwitch checked={notifyBuyer} onChange={setNotifyBuyer} />
+        </div>
 
         {exactMatches.length > 1 && (
-          <label className="flex items-center gap-2 text-[11px] text-amber-300 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={allowAmbiguous}
-              onChange={(e) => setAllowAmbiguous(e.target.checked)}
-              className="accent-amber-400 w-3.5 h-3.5"
-            />
-            Разрешить покупку при совпадении цен нескольких пассов на этом плейсе
-          </label>
+          <div
+            onClick={() => setAllowAmbiguous(!allowAmbiguous)}
+            className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-300 cursor-pointer select-none hover:border-amber-400/50"
+          >
+            <span>Разрешить покупку при совпадении цен нескольких пассов на этом плейсе</span>
+            <DarkSwitch checked={allowAmbiguous} onChange={setAllowAmbiguous} tone="amber" />
+          </div>
         )}
       </div>
 

@@ -1766,22 +1766,32 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                       eligible.map((o) => {
                         const checked = greetSelectedIds.includes(o.order_id);
                         return (
-                          <label
+                          <div
                             key={o.order_id}
-                            className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 cursor-pointer transition ${
-                              checked ? "border-[#22C55E]/60 bg-[#121C15]" : "border-[#1F1F24] bg-[#0C0C0E]"
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => toggleId(o.order_id)}
+                            onKeyDown={(e) => {
+                              if (e.key === " " || e.key === "Enter") {
+                                e.preventDefault();
+                                toggleId(o.order_id);
+                              }
+                            }}
+                            className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 cursor-pointer select-none transition ${
+                              checked
+                                ? "border-[#22C55E]/70 bg-[#121C15] shadow-[0_0_16px_-8px_rgba(34,197,94,0.5)]"
+                                : "border-[#1F1F24] bg-[#0C0C0E] hover:border-zinc-700"
                             }`}
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleId(o.order_id)}
-                                className="accent-[#22C55E] w-3.5 h-3.5 shrink-0"
-                              />
                               <div className="min-w-0">
-                                <div className="text-white font-semibold">
-                                  #{o.order_id} · {o.buyer_username || "Покупатель"}
+                                <div className="text-white font-semibold flex items-center gap-2">
+                                  <span>#{o.order_id} · {o.buyer_username || "Покупатель"}</span>
+                                  {checked && (
+                                    <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[#22C55E]/20 text-[#22C55E] border border-[#22C55E]/40">
+                                      ✓ Выбран
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] text-zinc-400">
                                   {o.ordered_robux} R$ → {o.provider_robux} R$ · {o.rbx_status || o.state}
@@ -1795,7 +1805,7 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                             >
                               {o.greeted ? "Отправлялось" : "Не отправлено"}
                             </span>
-                          </label>
+                          </div>
                         );
                       })
                     )}
@@ -1906,29 +1916,37 @@ export default function AutoRobuxView({ plugin, onBack, onPluginToggled }) {
                       orders.map((o) => {
                         const checked = clearSelectedIds.includes(o.order_id);
                         return (
-                          <label
+                          <div
                             key={o.order_id}
-                            className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 cursor-pointer transition ${
-                              checked ? "border-red-500/50 bg-red-500/10" : "border-[#1F1F24] bg-[#0C0C0E]"
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => toggleClear(o.order_id)}
+                            onKeyDown={(e) => {
+                              if (e.key === " " || e.key === "Enter") {
+                                e.preventDefault();
+                                toggleClear(o.order_id);
+                              }
+                            }}
+                            className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-2 cursor-pointer select-none transition ${
+                              checked
+                                ? "border-red-500/60 bg-red-500/15 shadow-[0_0_16px_-8px_rgba(239,68,68,0.5)]"
+                                : "border-[#1F1F24] bg-[#0C0C0E] hover:border-zinc-700"
                             }`}
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleClear(o.order_id)}
-                                className="accent-red-500 w-3.5 h-3.5 shrink-0"
-                              />
-                              <div className="min-w-0">
-                                <div className="text-white font-semibold">
-                                  #{o.order_id} · {o.buyer_username || "Покупатель"}
-                                </div>
-                                <div className="text-[11px] text-zinc-400">
-                                  {o.ordered_robux} → {o.provider_robux} R$ · {o.rbx_status || o.state}
-                                </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-white font-semibold flex items-center gap-2">
+                                <span>#{o.order_id} · {o.buyer_username || "Покупатель"}</span>
+                                {checked && (
+                                  <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-red-500/20 text-red-300 border border-red-400/40">
+                                    ✓ К удалению
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-zinc-400">
+                                {o.ordered_robux} → {o.provider_robux} R$ · {o.rbx_status || o.state}
                               </div>
                             </div>
-                          </label>
+                          </div>
                         );
                       })
                     )}

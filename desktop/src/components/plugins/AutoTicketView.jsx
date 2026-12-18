@@ -77,6 +77,7 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
   const [orderSearch, setOrderSearch] = useState("");
   const [orderFilter, setOrderFilter] = useState("all"); // all | eligible | cooldown | excluded
   const [selectedIds, setSelectedIds] = useState([]);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [newCatInput, setNewCatInput] = useState("");
   const [newKwInput, setNewKwInput] = useState("");
   const stateGenRef = useRef(0);
@@ -453,22 +454,30 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
                 return (
                   <div
                     key={o.order_id}
-                    className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-2 text-xs transition ${
-                      picked ? "border-[#22C55E]/60 bg-[#121C15]" : "border-[#1F1F24] bg-[#0C0C0E]"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => toggleSelect(o.order_id)}
+                    onKeyDown={(e) => {
+                      if (e.key === " " || e.key === "Enter") {
+                        e.preventDefault();
+                        toggleSelect(o.order_id);
+                      }
+                    }}
+                    className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-2 text-xs transition cursor-pointer select-none ${
+                      picked
+                        ? "border-cyan-400/70 bg-cyan-500/[0.08] shadow-[0_0_20px_-8px_rgba(34,211,238,0.55)]"
+                        : "border-[#1F1F24] bg-[#0C0C0E] hover:border-zinc-600/80 hover:bg-[#121218]"
                     }`}
                   >
                     <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                      <input
-                        type="checkbox"
-                        checked={picked}
-                        onChange={() => toggleSelect(o.order_id)}
-                        className="mt-1 accent-[#22C55E]"
-                      />
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => openExternal(o.url)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openExternal(o.url);
+                            }}
                             className="font-mono font-bold text-cyan-300 hover:underline"
                           >
                             #{o.order_id} ↗
@@ -477,6 +486,11 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
                             {o.description || "Заказ FunPay"}
                           </span>
                           <span className="text-zinc-400">· {Number(o.price || 0).toFixed(2)} ₽</span>
+                          {picked && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/20 border border-cyan-400/45 text-cyan-200">
+                              ✓ Выбран
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-zinc-400 mt-0.5 flex flex-wrap items-center gap-2">
                           <span>Покупатель: {o.buyer || "—"}</span>
@@ -491,7 +505,7 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
                       {o.excluded ? (
                         <span className="px-2 py-0.5 rounded-full text-[10px] bg-zinc-800 border border-zinc-700 text-zinc-400">
                           Исключён ({o.excluded_reason})
@@ -531,14 +545,17 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
           )}
         </div>
       ) : tab === "settings" ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className={`${cardCls} space-y-3`}>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+          <div className={`${cardCls} space-y-2.5`}>
             <h3 className="text-sm font-semibold text-white">Расписание и лимиты</h3>
 
-            <div className="flex items-center justify-between bg-[#09090B] border border-[#1F1F24] rounded-xl p-3">
+            <div
+              onClick={() => setCfgField("auto_send_enabled", !Boolean(cfg.auto_send_enabled))}
+              className="flex items-center justify-between bg-[#09090B] border border-[#1F1F24] rounded-xl px-3 py-2 cursor-pointer select-none hover:border-zinc-700"
+            >
               <div>
                 <div className="text-xs font-medium text-white">Автоотправка тикетов по расписанию</div>
-                <div className="text-[11px] text-zinc-400">Работает, когда плагин включён тумблером сверху</div>
+                <div className="text-[10px] text-zinc-400">Работает, когда плагин включён тумблером сверху</div>
               </div>
               <Switch
                 checked={Boolean(cfg.auto_send_enabled)}
@@ -546,9 +563,9 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
               <label className="space-y-1">
-                <span className="text-zinc-400">Мин. возраст заказа (ч)</span>
+                <span className="text-[11px] text-zinc-400 block truncate">Мин. возраст (ч)</span>
                 <input
                   type="number"
                   min={1}
@@ -559,7 +576,7 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-zinc-400">Лимит заказов в тикете (1–100)</span>
+                <span className="text-[11px] text-zinc-400 block truncate">Заказов в тикете</span>
                 <input
                   type="number"
                   min={1}
@@ -569,30 +586,8 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
                   className={inputCls}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="text-zinc-400">Интервал проверки (мин)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  value={cfg.check_interval_minutes ?? 5}
-                  onChange={(e) => setCfgField("check_interval_minutes", e.target.value)}
-                  className={inputCls}
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-zinc-400">Интервал автоотправки (мин)</span>
-                <input
-                  type="number"
-                  min={5}
-                  max={10080}
-                  value={cfg.auto_send_interval_minutes ?? 60}
-                  onChange={(e) => setCfgField("auto_send_interval_minutes", e.target.value)}
-                  className={inputCls}
-                />
-              </label>
-              <label className="space-y-1 col-span-2">
-                <span className="text-zinc-400">Антидубль: не повторять заказ повторно в течение (ч)</span>
+              <label className="space-y-1 col-span-2 sm:col-span-1">
+                <span className="text-[11px] text-zinc-400 block truncate">Антидубль (ч)</span>
                 <input
                   type="number"
                   min={1}
@@ -604,44 +599,66 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
               </label>
             </div>
 
-            <div className="bg-[#09090B] border border-[#1F1F24] rounded-xl p-3 space-y-2 text-xs">
-              <div className="font-medium text-white">Уведомления в Telegram</div>
-              <div className="flex flex-wrap gap-4 text-[11px] text-zinc-300">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(cfg.notify_tg)}
-                    onChange={(e) => setCfgField("notify_tg", e.target.checked)}
-                  />
-                  Включить
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(cfg.notify_on_success)}
-                    onChange={(e) => setCfgField("notify_on_success", e.target.checked)}
-                  />
-                  При успешной отправке
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(cfg.notify_on_error)}
-                    onChange={(e) => setCfgField("notify_on_error", e.target.checked)}
-                  />
-                  При ошибке
-                </label>
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <label className="space-y-1">
+                <span className="text-[11px] text-zinc-400 block truncate">Интервал проверки (мин)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={cfg.check_interval_minutes ?? 5}
+                  onChange={(e) => setCfgField("check_interval_minutes", e.target.value)}
+                  className={inputCls}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-zinc-400 block truncate">Интервал автоотправки (мин)</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={10080}
+                  value={cfg.auto_send_interval_minutes ?? 60}
+                  onChange={(e) => setCfgField("auto_send_interval_minutes", e.target.value)}
+                  className={inputCls}
+                />
+              </label>
+            </div>
+
+            <div className="bg-[#09090B] border border-[#1F1F24] rounded-xl px-3 py-2 space-y-2 text-xs">
+              <div className="text-[11px] font-medium text-white">Уведомления в Telegram</div>
+              <div className="grid grid-cols-3 gap-2 text-[11px] text-zinc-300">
+                <div
+                  onClick={() => setCfgField("notify_tg", !Boolean(cfg.notify_tg))}
+                  className="flex items-center justify-between gap-1.5 rounded-lg border border-[#1F1F24] bg-[#111114] px-2.5 py-1.5 cursor-pointer hover:border-zinc-700"
+                >
+                  <span className="truncate">Вкл</span>
+                  <Switch checked={Boolean(cfg.notify_tg)} onChange={(v) => setCfgField("notify_tg", v)} />
+                </div>
+                <div
+                  onClick={() => setCfgField("notify_on_success", !Boolean(cfg.notify_on_success))}
+                  className="flex items-center justify-between gap-1.5 rounded-lg border border-[#1F1F24] bg-[#111114] px-2.5 py-1.5 cursor-pointer hover:border-zinc-700"
+                >
+                  <span className="truncate">Успех</span>
+                  <Switch checked={Boolean(cfg.notify_on_success)} onChange={(v) => setCfgField("notify_on_success", v)} />
+                </div>
+                <div
+                  onClick={() => setCfgField("notify_on_error", !Boolean(cfg.notify_on_error))}
+                  className="flex items-center justify-between gap-1.5 rounded-lg border border-[#1F1F24] bg-[#111114] px-2.5 py-1.5 cursor-pointer hover:border-zinc-700"
+                >
+                  <span className="truncate">Ошибки</span>
+                  <Switch checked={Boolean(cfg.notify_on_error)} onChange={(v) => setCfgField("notify_on_error", v)} />
+                </div>
               </div>
             </div>
           </div>
 
-          <div className={`${cardCls} space-y-3`}>
-            <h3 className="text-sm font-semibold text-white">Текст обращения и исключения</h3>
+          <div className={`${cardCls} space-y-2.5`}>
+            <h3 className="text-sm font-semibold text-white">Текст обращения</h3>
 
             <label className="block space-y-1 text-xs">
-              <span className="text-zinc-400">Шаблон текста тикета</span>
+              <span className="text-[11px] text-zinc-400">Шаблон текста тикета</span>
               <textarea
-                rows={4}
+                rows={3}
                 value={cfg.message_template ?? "1. {order_ids}\n2. Нету"}
                 onChange={(e) => setCfgField("message_template", e.target.value)}
                 className={inputCls}
@@ -658,7 +675,7 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
                   key={token}
                   type="button"
                   onClick={() => setCfgField("message_template", `${cfg.message_template || ""}${cfg.message_template ? " " : ""}${token}`)}
-                  className="px-2 py-1 rounded-lg bg-[#18181B] border border-[#27272A] text-cyan-300 hover:border-cyan-400/50"
+                  className="px-2 py-0.5 rounded-lg bg-[#18181B] border border-[#27272A] text-cyan-300 hover:border-cyan-400/50"
                   title={desc}
                 >
                   {token} · {desc}
@@ -666,90 +683,116 @@ export default function AutoTicketView({ onBack, onPluginToggled } = {}) {
               ))}
             </div>
 
-            <div className="bg-[#09090B] border border-[#1A1A20] rounded-xl p-2.5 text-[11px]">
-              <div className="text-zinc-500 mb-1">Предпросмотр сообщения:</div>
-              <pre className="text-zinc-200 whitespace-pre-wrap font-sans">{previewText}</pre>
+            <div className="bg-[#09090B] border border-[#1A1A20] rounded-xl px-2.5 py-2 text-[11px]">
+              <div className="text-[10px] text-zinc-500 mb-0.5">Предпросмотр сообщения:</div>
+              <pre className="text-zinc-200 whitespace-pre-wrap font-sans leading-snug">{previewText}</pre>
             </div>
 
-            <div className="space-y-2 text-xs pt-1 border-t border-[#1F1F24]">
-              <div className="text-zinc-300 font-medium">Исключённые категории (ID или часть названия)</div>
-              <div className="flex gap-2">
-                <input
-                  value={newCatInput}
-                  onChange={(e) => setNewCatInput(e.target.value)}
-                  placeholder="Напр.: 256 или Steam"
-                  className={inputCls}
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const v = newCatInput.trim();
-                    if (!v) return;
-                    const cur = cfg.excluded_categories || [];
-                    if (!cur.includes(v)) setCfgField("excluded_categories", [...cur, v]);
-                    setNewCatInput("");
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-white shrink-0"
-                >
-                  + Добавить
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(cfg.excluded_categories || []).map((c) => (
-                  <span key={c} className="px-2 py-0.5 rounded-full bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1.5">
-                    {c}
-                    <button
-                      type="button"
-                      onClick={() => setCfgField("excluded_categories", (cfg.excluded_categories || []).filter((x) => x !== c))}
-                      className="text-zinc-400 hover:text-rose-400"
-                    >
-                      ✕
-                    </button>
-                  </span>
-                ))}
-              </div>
+            <div className="rounded-xl border border-[#1F1F24] bg-[#09090B] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-zinc-300 hover:text-white hover:bg-white/[0.03] transition"
+              >
+                <span className="flex items-center gap-2">
+                  <span>Дополнительные настройки</span>
+                  {((cfg.excluded_categories || []).length + (cfg.excluded_keywords || []).length) > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-cyan-500/15 text-cyan-300 border border-cyan-400/30">
+                      {(cfg.excluded_categories || []).length + (cfg.excluded_keywords || []).length}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[11px] text-zinc-500">{showAdvanced ? "▲ Скрыть" : "▼ Исключения"}</span>
+              </button>
+
+              {showAdvanced && (
+                <div className="p-3 pt-2 border-t border-[#1F1F24] space-y-2.5">
+                  <div className="space-y-1.5 text-xs">
+                    <div className="text-[11px] text-zinc-300 font-medium">Исключённые категории (ID или часть названия)</div>
+                    <div className="flex gap-2">
+                      <input
+                        value={newCatInput}
+                        onChange={(e) => setNewCatInput(e.target.value)}
+                        placeholder="Напр.: 256 или Steam"
+                        className={inputCls}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const v = newCatInput.trim();
+                          if (!v) return;
+                          const cur = cfg.excluded_categories || [];
+                          if (!cur.includes(v)) setCfgField("excluded_categories", [...cur, v]);
+                          setNewCatInput("");
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-white shrink-0"
+                      >
+                        + Добавить
+                      </button>
+                    </div>
+                    {(cfg.excluded_categories || []).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {(cfg.excluded_categories || []).map((c) => (
+                          <span key={c} className="px-2 py-0.5 rounded-full bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1.5">
+                            {c}
+                            <button
+                              type="button"
+                              onClick={() => setCfgField("excluded_categories", (cfg.excluded_categories || []).filter((x) => x !== c))}
+                              className="text-zinc-400 hover:text-rose-400"
+                            >
+                              ✕
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="text-[11px] text-zinc-300 font-medium">Исключения по ключевым словам (товар / покупатель)</div>
+                    <div className="flex gap-2">
+                      <input
+                        value={newKwInput}
+                        onChange={(e) => setNewKwInput(e.target.value)}
+                        placeholder="Напр.: Предзаказ"
+                        className={inputCls}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const v = newKwInput.trim();
+                          if (!v) return;
+                          const cur = cfg.excluded_keywords || [];
+                          if (!cur.includes(v)) setCfgField("excluded_keywords", [...cur, v]);
+                          setNewKwInput("");
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-white shrink-0"
+                      >
+                        + Добавить
+                      </button>
+                    </div>
+                    {(cfg.excluded_keywords || []).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {(cfg.excluded_keywords || []).map((kw) => (
+                          <span key={kw} className="px-2 py-0.5 rounded-full bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1.5">
+                            {kw}
+                            <button
+                              type="button"
+                              onClick={() => setCfgField("excluded_keywords", (cfg.excluded_keywords || []).filter((x) => x !== kw))}
+                              className="text-zinc-400 hover:text-rose-400"
+                            >
+                              ✕
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div className="space-y-2 text-xs">
-              <div className="text-zinc-300 font-medium">Исключения по ключевым словам (товар / покупатель)</div>
-              <div className="flex gap-2">
-                <input
-                  value={newKwInput}
-                  onChange={(e) => setNewKwInput(e.target.value)}
-                  placeholder="Напр.: Предзаказ"
-                  className={inputCls}
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const v = newKwInput.trim();
-                    if (!v) return;
-                    const cur = cfg.excluded_keywords || [];
-                    if (!cur.includes(v)) setCfgField("excluded_keywords", [...cur, v]);
-                    setNewKwInput("");
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-[#18181B] border border-[#27272A] text-white shrink-0"
-                >
-                  + Добавить
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(cfg.excluded_keywords || []).map((kw) => (
-                  <span key={kw} className="px-2 py-0.5 rounded-full bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1.5">
-                    {kw}
-                    <button
-                      type="button"
-                      onClick={() => setCfgField("excluded_keywords", (cfg.excluded_keywords || []).filter((x) => x !== kw))}
-                      className="text-zinc-400 hover:text-rose-400"
-                    >
-                      ✕
-                    </button>
-                  </span>
-                ))}
-              </div>
-            </div>
-
-            <div className="pt-2 flex justify-end">
+            <div className="pt-1 flex justify-end">
               <button
                 type="button"
                 disabled={busy}

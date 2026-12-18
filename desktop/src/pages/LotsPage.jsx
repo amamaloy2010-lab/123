@@ -524,7 +524,7 @@ export default function LotsPage() {
                 onClick={() => saveBumpCats(categories.map(([name]) => name))}
                 className="text-sky-400 hover:underline"
               >
-                Выбрать все галочки
+                Выбрать все
               </button>
             </div>
 
@@ -532,25 +532,31 @@ export default function LotsPage() {
               {categories.map(([catName, count]) => {
                 const checked = bumpCats.includes(catName);
                 return (
-                  <label
+                  <button
                     key={catName}
-                    className="flex items-center justify-between bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 cursor-pointer text-xs"
+                    type="button"
+                    onClick={() => {
+                      const next = checked
+                        ? bumpCats.filter((c) => c !== catName)
+                        : [...bumpCats, catName];
+                      saveBumpCats(next);
+                    }}
+                    className={`w-full flex items-center justify-between rounded-xl px-3 py-2 border text-xs transition text-left ${
+                      checked
+                        ? "bg-sky-500/10 border-sky-400/50 text-white"
+                        : "bg-[#09090B] border-[#23232A] text-zinc-300 hover:border-zinc-600"
+                    }`}
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) => {
-                          const next = e.target.checked
-                            ? [...bumpCats, catName]
-                            : bumpCats.filter((c) => c !== catName);
-                          saveBumpCats(next);
-                        }}
-                      />
-                      <span className="text-zinc-200 truncate">{catName}</span>
+                    <span className="truncate pr-2">{catName}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {checked && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/20 border border-sky-400/40 text-sky-200">
+                          ✓ Выбрана
+                        </span>
+                      )}
+                      <span className="text-[11px] text-zinc-500">{count}</span>
                     </div>
-                    <span className="text-[11px] text-zinc-500">{count}</span>
-                  </label>
+                  </button>
                 );
               })}
             </div>

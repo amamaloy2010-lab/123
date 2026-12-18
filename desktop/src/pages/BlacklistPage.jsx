@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { DarkSwitch } from "../components/DarkControls";
 import { usePulse } from "../context/PulseContext";
 
 const CLOUD_API = "https://proc-springfield-eagle-justin.trycloudflare.com";
@@ -567,15 +568,13 @@ export default function BlacklistPage() {
               placeholder="Доказательства для поддержки (номер заказа, описание, ссылки)"
               className="w-full bg-[#09090B] border border-[#23232A] rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-[#22C55E]"
             />
-            <label className="flex items-start gap-2 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={apConsent}
-                onChange={(e) => setApConsent(e.target.checked)}
-                className="mt-0.5 accent-[#22C55E]"
-              />
+            <div
+              onClick={() => setApConsent(!apConsent)}
+              className="flex items-center justify-between gap-3 rounded-xl border border-[#23232A] bg-[#0C0C0E] px-3 py-2 text-xs text-zinc-300 cursor-pointer select-none hover:border-zinc-600"
+            >
               <span>Отправить материалы поддержке и после одобрения добавить профиль в общий список Target</span>
-            </label>
+              <DarkSwitch checked={apConsent} onChange={setApConsent} />
+            </div>
             {apMsg && <div className="text-xs text-rose-400">{apMsg}</div>}
             <div className="flex justify-end gap-2 pt-1">
               <button
